@@ -134,7 +134,11 @@ pub fn encode_key(key: Key, mods: Mods, mode: &TermMode) -> Option<Vec<u8>> {
 
 pub fn encode_paste(text: &str, mode: &TermMode) -> Vec<u8> {
     if mode.bracketed_paste {
-        let clean = text.replace("\x1b[201~", "");
+        // Strip until stable: removing one marker can splice a new one together.
+        let mut clean = text.to_string();
+        while clean.contains("\x1b[201~") {
+            clean = clean.replace("\x1b[201~", "");
+        }
         let mut out = b"\x1b[200~".to_vec();
         out.extend_from_slice(clean.as_bytes());
         out.extend_from_slice(b"\x1b[201~");

@@ -199,3 +199,15 @@ fn mouse_off() {
         None
     );
 }
+
+#[test]
+fn bracketed_paste_strips_nested_end_marker() {
+    let bp = TermMode {
+        bracketed_paste: true,
+        ..mode()
+    };
+    assert_eq!(
+        encode_paste("a\x1b[20\x1b[201~1~b", &bp),
+        b"\x1b[200~ab\x1b[201~"
+    );
+}
