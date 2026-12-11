@@ -14,7 +14,11 @@
 //!
 //! When the session ends the last screen stays visible, dimmed, under a
 //! "Disconnected" banner. Reconnect (⌘R or the banner button) opens a new PTY
-//! to the same `HostSpec` and swaps in a fresh model and channel.
+//! to the same `HostSpec` and swaps in a fresh model and channel. If the
+//! host key is now unknown (say the user removed a changed key's line), the
+//! shared host key prompt opens over the terminal for exactly the presented
+//! key. "Back to connect" (⌘⇧N or the banner button) asks the root to show
+//! the connect screen again.
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -23,12 +27,12 @@ use std::time::Duration;
 
 use gpui::{
     App, AsyncWindowContext, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
-    EntityInputHandler, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
-    ModifiersChangedEvent, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, StatefulInteractiveElement,
-    Styled, Task, UTF16Selection, Window, canvas, div, point, px, size,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ModifiersChangedEvent, MouseButton as GpuiMouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent,
+    StatefulInteractiveElement, Styled, Task, UTF16Selection, Window, canvas, div, point, px, size,
 };
-use xorp_ssh::{HostSpec, PtyChannel};
+use xorp_ssh::{HostSpec, PtyChannel, SshError};
 use xorp_terminal::{
     CellFlags, GridPoint, Key, Mods, MouseAction, MouseButton, SelectionKind, TermEvent, TermSize,
     TerminalModel, encode_key, encode_mouse, encode_paste, url_at,
@@ -41,11 +45,12 @@ use super::input::{
 };
 use super::layout::{CellMetrics, point_to_cell, size_for_bounds};
 use super::pump::{Batch, run_pump};
+use crate::host_key_prompt::{PendingTrust, PromptEvent};
 use crate::keymap::{
-    ClearScrollback, CloseFind, Copy, Find, FindNext, FindPrev, Paste, Reconnect, ScrollPageDown,
-    ScrollPageUp, TERMINAL_CONTEXT, TERMINAL_FIND_CONTEXT,
+    BackToConnect, ClearScrollback, CloseFind, Copy, Find, FindNext, FindPrev, Paste, Reconnect,
+    ScrollPageDown, ScrollPageUp, TERMINAL_CONTEXT, TERMINAL_FIND_CONTEXT,
 };
-use crate::session::{self, error_message};
+use crate::session::{self, OpenFailure, error_message};
 use crate::theme::TerminalTheme;
 
 /// Size the PTY is opened with; the first layout corrects it.
@@ -59,6 +64,14 @@ pub enum TerminalStatus {
     Connecting,
     Connected,
     Disconnected(String),
+}
+
+/// Requests for the window's root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalEvent {
+    /// Leave this (disconnected) session for the connect screen, with `host`
+    /// pre-filled.
+    BackToConnect { host: String },
 }
 
 /// Where the grid is on screen, as last laid out.
@@ -107,9 +120,13 @@ pub struct TerminalView {
     hover_link: Option<HoverLink>,
     /// IME composition in progress (not drawn in M1).
     marked_text: Option<String>,
+    /// The host key prompt, open after a reconnect met an unknown key.
+    host_key: Option<PendingTrust>,
     _pump: Task<()>,
     _reconnect: Option<Task<()>>,
 }
+
+impl EventEmitter<TerminalEvent> for TerminalView {}
 
 impl TerminalView {
     pub fn new(
@@ -137,6 +154,7 @@ impl TerminalView {
             wheel_accum: 0.,
             hover_link: None,
             marked_text: None,
+            host_key: None,
             _pump: pump,
             _reconnect: None,
         }
@@ -165,9 +183,10 @@ impl TerminalView {
         self.start_reconnect(window, cx);
     }
 
-    /// Only from `Disconnected`; shows `Connecting` until the attempt ends.
+    /// Only from `Disconnected` with no prompt open; shows `Connecting`
+    /// until the attempt ends.
     fn start_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.status, TerminalStatus::Disconnected(_)) {
+        if !self.is_disconnected() {
             return;
         }
         let open = session::spawn_open(self.spec.clone(), self.size);
@@ -177,14 +196,72 @@ impl TerminalView {
                 view._reconnect = None;
                 match result {
                     Ok(channel) => view.attach(channel, window, cx),
-                    Err(e) => {
-                        let message = error_message(&e, &view.host);
-                        view.set_status(TerminalStatus::Disconnected(message), cx);
-                    }
+                    Err(e) => view.reconnect_failed(e, window, cx),
                 }
             });
         }));
         self.set_status(TerminalStatus::Connecting, cx);
+    }
+
+    /// Back to the Disconnected banner; an unknown host key also opens the
+    /// prompt. Changed and revoked keys only ever get the banner text.
+    fn reconnect_failed(&mut self, e: SshError, window: &mut Window, cx: &mut Context<Self>) {
+        let message = error_message(&e, &self.host);
+        if let OpenFailure::NeedsTrust { fingerprint, key } = OpenFailure::from_error(e, &self.host)
+        {
+            self.find = None;
+            self.host_key = Some(PendingTrust::open(
+                self.host.clone(),
+                self.spec.clone(),
+                &fingerprint,
+                key,
+                window,
+                cx,
+                Self::on_host_key_answer,
+            ));
+        }
+        self.set_status(TerminalStatus::Disconnected(message), cx);
+    }
+
+    /// Cancel leaves the Disconnected banner; Trust writes the presented key
+    /// to known_hosts and reconnects.
+    fn on_host_key_answer(
+        &mut self,
+        event: PromptEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.host_key.take() else {
+            return;
+        };
+        window.focus(&self.focus_handle, cx);
+        match event {
+            PromptEvent::Cancel => cx.notify(),
+            PromptEvent::Trust => match pending.trust() {
+                Ok(_) => self.start_reconnect(window, cx),
+                Err((host, e)) => {
+                    let message = error_message(&e, &host);
+                    self.set_status(TerminalStatus::Disconnected(message), cx);
+                }
+            },
+        }
+    }
+
+    fn is_disconnected(&self) -> bool {
+        matches!(self.status, TerminalStatus::Disconnected(_)) && self.host_key.is_none()
+    }
+
+    fn back_to_connect(&mut self, _: &BackToConnect, _: &mut Window, cx: &mut Context<Self>) {
+        self.request_connect_screen(cx);
+    }
+
+    /// Only while disconnected: a live session is never dropped this way.
+    fn request_connect_screen(&mut self, cx: &mut Context<Self>) {
+        if self.is_disconnected() {
+            cx.emit(TerminalEvent::BackToConnect {
+                host: self.host.clone(),
+            });
+        }
     }
 
     /// A fresh model and pump for a new channel, at the current grid size.
@@ -782,11 +859,13 @@ impl Render for TerminalView {
         .left_0()
         .size_full();
 
-        let (status, can_reconnect) = match &self.status {
-            TerminalStatus::Connected => (None, false),
-            TerminalStatus::Connecting => (Some("Connecting…".to_string()), false),
-            TerminalStatus::Disconnected(reason) => (Some(format!("Disconnected: {reason}")), true),
+        let status = match &self.status {
+            TerminalStatus::Connected => None,
+            TerminalStatus::Connecting => Some("Connecting…".to_string()),
+            TerminalStatus::Disconnected(reason) => Some(format!("Disconnected: {reason}")),
         };
+        // Hidden while the host key prompt is open: it is the way forward.
+        let actions = self.is_disconnected();
         let veil = status.is_some().then(|| {
             div()
                 .absolute()
@@ -796,7 +875,7 @@ impl Render for TerminalView {
                 .bg(gpui::black().opacity(DIM))
         });
 
-        div()
+        let terminal = div()
             .relative()
             .size_full()
             .bg(self.theme.background)
@@ -813,6 +892,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::scroll_page_up))
             .on_action(cx.listener(Self::scroll_page_down))
             .on_action(cx.listener(Self::reconnect))
+            .on_action(cx.listener(Self::back_to_connect))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_down(GpuiMouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -835,9 +915,9 @@ impl Render for TerminalView {
                     .map(|find| render_find_bar(find, &self.theme)),
             )
             .children(status.map(|text| {
-                let button = can_reconnect.then(|| {
+                let banner_button = |id: &'static str, label: &'static str| {
                     div()
-                        .id("reconnect")
+                        .id(id)
                         .flex_none()
                         .px(px(10.))
                         .py(px(3.))
@@ -845,12 +925,19 @@ impl Render for TerminalView {
                         .bg(self.theme.ansi[4].opacity(0.45))
                         .text_color(self.theme.ansi[15])
                         .cursor_pointer()
-                        .child("Reconnect ⌘R")
+                        .child(label)
                         // Keep the press from starting a selection underneath.
                         .on_mouse_down(GpuiMouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.start_reconnect(window, cx);
-                        }))
+                };
+                let buttons = actions.then(|| {
+                    [
+                        banner_button("back-to-connect", "Back to connect ⌘⇧N").on_click(
+                            cx.listener(|view, _, _, cx| view.request_connect_screen(cx)),
+                        ),
+                        banner_button("reconnect", "Reconnect ⌘R").on_click(
+                            cx.listener(|view, _, window, cx| view.start_reconnect(window, cx)),
+                        ),
+                    ]
                 });
                 div()
                     .absolute()
@@ -871,7 +958,15 @@ impl Render for TerminalView {
                             .flex_1()
                             .children(text.lines().map(|l| div().child(l.to_owned()))),
                     )
-                    .children(button)
-            }))
+                    .children(buttons.into_iter().flatten())
+            }));
+
+        // The prompt sits outside the Terminal key context, so no terminal
+        // binding or key handler sees keys while it is focused.
+        div()
+            .relative()
+            .size_full()
+            .child(terminal)
+            .children(self.host_key.as_ref().map(PendingTrust::prompt))
     }
 }

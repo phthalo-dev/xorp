@@ -1,17 +1,78 @@
-//! Modal asking whether to trust an unknown host key.
+//! Modal asking whether to trust an unknown host key, and [`PendingTrust`],
+//! the one path from that modal to known_hosts, shared by the connect screen
+//! and the terminal's reconnect.
 //!
 //! Focus starts on the dialog itself, not a button, and the dialog binds no
 //! Enter: trusting takes a click, or Tab to **Trust and Connect** and then
 //! Enter/Space on it. Escape cancels.
 
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, div, px,
 };
+use xorp_ssh::{HostSpec, PublicKey, SshError, trust_host_key};
 
 use crate::keymap::{CancelPrompt, FocusNext, FocusPrev, HOST_KEY_PROMPT_CONTEXT};
+use crate::session;
 use crate::theme::TerminalTheme;
+
+/// An open prompt for one presented host key. The owner renders `prompt()`
+/// outside its own key context (so no Enter binding of the screen behind can
+/// fire) and, when the user answers, takes this out and calls [`trust`] only
+/// for [`PromptEvent::Trust`].
+///
+/// [`trust`]: PendingTrust::trust
+pub struct PendingTrust {
+    host: String,
+    spec: HostSpec,
+    key: Box<PublicKey>,
+    prompt: Entity<HostKeyPrompt>,
+    _subscription: Subscription,
+}
+
+impl PendingTrust {
+    /// Show the prompt for `key` (exactly the key the server presented) and
+    /// focus it. `on_answer` gets the user's choice.
+    pub fn open<V: 'static>(
+        host: String,
+        spec: HostSpec,
+        fingerprint: &str,
+        key: Box<PublicKey>,
+        window: &mut Window,
+        cx: &mut Context<V>,
+        on_answer: impl Fn(&mut V, PromptEvent, &mut Window, &mut Context<V>) + 'static,
+    ) -> Self {
+        let prompt = cx.new(|cx| HostKeyPrompt::new(&host, fingerprint, cx));
+        let subscription = cx.subscribe_in(&prompt, window, move |view, _, event, window, cx| {
+            on_answer(view, *event, window, cx);
+        });
+        window.focus(&prompt.focus_handle(cx), cx);
+        Self {
+            host,
+            spec,
+            key,
+            prompt,
+            _subscription: subscription,
+        }
+    }
+
+    pub fn prompt(&self) -> Entity<HostKeyPrompt> {
+        self.prompt.clone()
+    }
+
+    /// Append the presented key to known_hosts: the app's only write to it,
+    /// reached only from a Trust click. `trust_host_key` itself refuses
+    /// changed and revoked keys. Gives back the host and spec to connect to.
+    pub fn trust(self) -> Result<(String, HostSpec), (String, SshError)> {
+        let trusted = session::known_hosts_path()
+            .and_then(|path| trust_host_key(&path, &self.spec, &self.key));
+        match trusted {
+            Ok(()) => Ok((self.host, self.spec)),
+            Err(e) => Err((self.host, e)),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptEvent {

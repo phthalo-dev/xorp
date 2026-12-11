@@ -13,22 +13,32 @@ pub mod text_input;
 pub mod theme;
 
 use connect_view::ConnectView;
-use terminal::TerminalView;
+use terminal::{TerminalEvent, TerminalView};
 
 const APP_TITLE: &str = "Xorp";
 
 enum Screen {
     Connect(Entity<ConnectView>),
-    Terminal(Entity<TerminalView>),
+    Terminal {
+        view: Entity<TerminalView>,
+        _subscription: Subscription,
+    },
 }
 
-/// The window's root: the connect screen, then the terminal once connected.
+/// The window's root: the connect screen, then the terminal once connected,
+/// and back to the connect screen when the terminal asks.
 struct Root {
     screen: Screen,
 }
 
 impl Root {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self {
+            screen: Self::connect_screen(None, window, cx),
+        }
+    }
+
+    fn connect_screen(host: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Screen {
         let root = cx.weak_entity();
         let on_connected: connect_view::OnConnected =
             Box::new(move |host, spec, channel, window, cx| {
@@ -38,10 +48,11 @@ impl Root {
             });
         let connect =
             cx.new(|cx| ConnectView::new(settings::settings_path(), on_connected, window, cx));
-        window.set_window_title(APP_TITLE);
-        Self {
-            screen: Screen::Connect(connect),
+        if let Some(host) = host {
+            connect.update(cx, |view, cx| view.set_host(host, window, cx));
         }
+        window.set_window_title(APP_TITLE);
+        Screen::Connect(connect)
     }
 
     fn show_terminal(
@@ -54,9 +65,28 @@ impl Root {
     ) {
         window.set_window_title(&host);
         let view = cx.new(|cx| TerminalView::new(channel, host, spec, window, cx));
+        let subscription = cx.subscribe_in(&view, window, Self::on_terminal_event);
         window.focus(&view.focus_handle(cx), cx);
-        self.screen = Screen::Terminal(view);
+        self.screen = Screen::Terminal {
+            view,
+            _subscription: subscription,
+        };
         cx.notify();
+    }
+
+    fn on_terminal_event(
+        &mut self,
+        _: &Entity<TerminalView>,
+        event: &TerminalEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TerminalEvent::BackToConnect { host } => {
+                self.screen = Self::connect_screen(Some(host), window, cx);
+                cx.notify();
+            }
+        }
     }
 }
 
@@ -64,7 +94,7 @@ impl Render for Root {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let child: AnyView = match &self.screen {
             Screen::Connect(view) => view.clone().into(),
-            Screen::Terminal(view) => view.clone().into(),
+            Screen::Terminal { view, .. } => view.clone().into(),
         };
         div().size_full().child(child)
     }

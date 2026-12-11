@@ -6,14 +6,14 @@ use std::time::Duration;
 
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Task,
-    Window, div, prelude::FluentBuilder, px,
+    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Task, Window, div,
+    prelude::FluentBuilder, px,
 };
-use xorp_ssh::{HostSpec, PtyChannel, PublicKey, SshError, trust_host_key};
+use xorp_ssh::{HostSpec, PtyChannel, SshError};
 
-use crate::host_key_prompt::{HostKeyPrompt, PromptEvent};
+use crate::host_key_prompt::{PendingTrust, PromptEvent};
 use crate::keymap::{CONNECT_CONTEXT, CancelConnect, Submit};
-use crate::session::{self, error_message};
+use crate::session::{self, OpenFailure, error_message};
 use crate::settings::Settings;
 use crate::terminal::INITIAL_SIZE;
 use crate::text_input::TextInput;
@@ -35,13 +35,7 @@ enum State {
         _spinner: Task<()>,
     },
     Error(String),
-    Prompt {
-        host: String,
-        spec: HostSpec,
-        key: Box<PublicKey>,
-        prompt: Entity<HostKeyPrompt>,
-        _subscription: Subscription,
-    },
+    Prompt(PendingTrust),
 }
 
 pub struct ConnectView {
@@ -75,6 +69,12 @@ impl ConnectView {
             settings_path,
             on_connected,
         }
+    }
+
+    /// Put `host` in the input, e.g. when coming back from a terminal.
+    pub fn set_host(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.input
+            .update(cx, |input, cx| input.set_text(host, window, cx));
     }
 
     pub fn focus_input(&self, window: &mut Window, cx: &mut App) {
@@ -171,61 +171,46 @@ impl ConnectView {
                 self.state = State::Idle;
                 (self.on_connected)(host, spec, channel, window, cx);
             }
-            Err(SshError::UnknownHostKey { fingerprint, key }) => {
-                let prompt = cx.new(|cx| HostKeyPrompt::new(&host, &fingerprint, cx));
-                let subscription = cx.subscribe_in(&prompt, window, Self::on_prompt);
-                window.focus(&prompt.focus_handle(cx), cx);
-                self.state = State::Prompt {
-                    host,
-                    spec,
-                    key,
-                    prompt,
-                    _subscription: subscription,
-                };
-                cx.notify();
-            }
-            Err(e) => self.fail(&e, &host, window, cx),
+            Err(e) => match OpenFailure::from_error(e, &host) {
+                OpenFailure::NeedsTrust { fingerprint, key } => {
+                    let pending = PendingTrust::open(
+                        host,
+                        spec,
+                        &fingerprint,
+                        key,
+                        window,
+                        cx,
+                        Self::on_prompt,
+                    );
+                    self.state = State::Prompt(pending);
+                    cx.notify();
+                }
+                OpenFailure::Failed(message) => self.show_error(message, window, cx),
+            },
         }
     }
 
     fn fail(&mut self, e: &SshError, host: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.state = State::Error(error_message(e, host));
+        self.show_error(error_message(e, host), window, cx);
+    }
+
+    fn show_error(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.state = State::Error(message);
         self.focus_input(window, cx);
         cx.notify();
     }
 
-    fn on_prompt(
-        &mut self,
-        _: &Entity<HostKeyPrompt>,
-        event: &PromptEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let State::Prompt {
-            host, spec, key, ..
-        } = std::mem::replace(&mut self.state, State::Idle)
-        else {
+    fn on_prompt(&mut self, event: PromptEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let State::Prompt(pending) = std::mem::replace(&mut self.state, State::Idle) else {
             return;
         };
+        self.focus_input(window, cx);
         match event {
-            PromptEvent::Cancel => {
-                self.focus_input(window, cx);
-                cx.notify();
-            }
-            PromptEvent::Trust => {
-                // The only place known_hosts is written: after the user chose
-                // Trust and Connect. `trust_host_key` itself refuses changed
-                // and revoked keys.
-                let trusted =
-                    session::known_hosts_path().and_then(|path| trust_host_key(&path, &spec, &key));
-                match trusted {
-                    Ok(()) => {
-                        self.focus_input(window, cx);
-                        self.start(host, spec, window, cx);
-                    }
-                    Err(e) => self.fail(&e, &host, window, cx),
-                }
-            }
+            PromptEvent::Cancel => cx.notify(),
+            PromptEvent::Trust => match pending.trust() {
+                Ok((host, spec)) => self.start(host, spec, window, cx),
+                Err((host, e)) => self.fail(&e, &host, window, cx),
+            },
         }
     }
 }
@@ -254,7 +239,7 @@ impl Render for ConnectView {
                     .text_size(px(13.))
                     .children(message.lines().map(|l| div().child(l.to_owned()))),
             ),
-            State::Idle | State::Prompt { .. } => None,
+            State::Idle | State::Prompt(_) => None,
         };
 
         let recent = self.settings.recent_hosts.clone();
@@ -316,7 +301,7 @@ impl Render for ConnectView {
             .children(recent_list);
 
         let prompt = match &self.state {
-            State::Prompt { prompt, .. } => Some(prompt.clone()),
+            State::Prompt(pending) => Some(pending.prompt()),
             _ => None,
         };
 

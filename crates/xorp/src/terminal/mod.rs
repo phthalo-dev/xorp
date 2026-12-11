@@ -10,4 +10,4 @@ mod view;
 
 pub use element::{TerminalElement, cell_metrics};
 pub use layout::{CellMetrics, StyledRun, layout_row, point_to_cell, size_for_bounds};
-pub use view::{INITIAL_SIZE, TerminalStatus, TerminalView};
+pub use view::{INITIAL_SIZE, TerminalEvent, TerminalStatus, TerminalView};

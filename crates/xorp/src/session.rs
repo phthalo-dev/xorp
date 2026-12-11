@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use xorp_ssh::{HostSpec, PtyChannel, SshConnection, SshError, resolve_host};
+use xorp_ssh::{HostSpec, PtyChannel, PublicKey, SshConnection, SshError, resolve_host};
 use xorp_terminal::TermSize;
 
 use crate::runtime;
@@ -41,6 +41,28 @@ pub fn spawn_open(
     async move {
         rx.await
             .unwrap_or_else(|_| Err(SshError::Protocol("connection task stopped".into())))
+    }
+}
+
+/// Why opening a session failed, as the UI acts on it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OpenFailure {
+    /// The host key is not in known_hosts: ask, with exactly this key. Only
+    /// `UnknownHostKey` lands here; a changed or revoked key never does.
+    NeedsTrust {
+        fingerprint: String,
+        key: Box<PublicKey>,
+    },
+    /// Anything else, as text to show.
+    Failed(String),
+}
+
+impl OpenFailure {
+    pub fn from_error(e: SshError, host: &str) -> Self {
+        match e {
+            SshError::UnknownHostKey { fingerprint, key } => Self::NeedsTrust { fingerprint, key },
+            e => Self::Failed(error_message(&e, host)),
+        }
     }
 }
 
@@ -100,6 +122,45 @@ mod tests {
         let line =
             "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
         Box::new(xorp_ssh::PublicKey::from_openssh(line).unwrap())
+    }
+
+    #[test]
+    fn unknown_host_key_needs_trust_with_the_presented_key() {
+        let key = test_key();
+        let e = SshError::UnknownHostKey {
+            fingerprint: FP.into(),
+            key: key.clone(),
+        };
+        match OpenFailure::from_error(e, "pve1") {
+            OpenFailure::NeedsTrust {
+                fingerprint,
+                key: presented,
+            } => {
+                assert_eq!(fingerprint, FP);
+                assert_eq!(presented, key);
+            }
+            OpenFailure::Failed(msg) => panic!("expected a prompt, got {msg:?}"),
+        }
+    }
+
+    #[test]
+    fn changed_and_revoked_keys_never_reach_the_prompt() {
+        let changed = SshError::HostKeyChanged {
+            known_fingerprint: FP.into(),
+            presented_fingerprint: OTHER.into(),
+            line: 7,
+        };
+        let revoked = SshError::HostKeyRevoked {
+            fingerprint: FP.into(),
+            line: 3,
+        };
+        for e in [changed, revoked] {
+            let expected = error_message(&e, "pve1");
+            assert_eq!(
+                OpenFailure::from_error(e, "pve1"),
+                OpenFailure::Failed(expected)
+            );
+        }
     }
 
     #[test]

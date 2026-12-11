@@ -32,6 +32,7 @@ actions!(
         ScrollPageUp,
         ScrollPageDown,
         Reconnect,
+        BackToConnect,
     ]
 );
 
@@ -74,6 +75,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-pageup", ScrollPageUp, terminal),
         KeyBinding::new("shift-pagedown", ScrollPageDown, terminal),
         KeyBinding::new("cmd-r", Reconnect, terminal),
+        KeyBinding::new("cmd-shift-n", BackToConnect, terminal),
         KeyBinding::new("enter", FindNext, find_bar),
         KeyBinding::new("shift-enter", FindPrev, find_bar),
         KeyBinding::new("escape", CloseFind, find_bar),
@@ -93,7 +95,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-x", InputCut, input),
         KeyBinding::new("enter", Submit, connect),
         KeyBinding::new("escape", CancelConnect, connect),
-        // The prompt is not inside the Connect context and binds no Enter:
+        // The prompt is outside the Connect and Terminal contexts and binds no Enter:
         // trusting takes a click, or Tab to the button and Enter/Space on it.
         KeyBinding::new("escape", CancelPrompt, prompt),
         KeyBinding::new("tab", FocusNext, prompt),
