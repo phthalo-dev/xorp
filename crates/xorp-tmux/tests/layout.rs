@@ -90,3 +90,31 @@ fn panes_in_order() {
     let ids: Vec<u32> = l.panes().iter().map(|(p, _)| p.0).collect();
     assert_eq!(ids, vec![7, 3, 9]);
 }
+
+#[test]
+fn rejects_overflowing_rect() {
+    for s in [
+        "10x10,0,0{65535x1,65535,0,1,1x1,0,0,2}",
+        "65535x1,65535,0,1",
+        "1x65535,0,65535,1",
+    ] {
+        assert!(parse_layout(s).is_err(), "{s:?}");
+    }
+}
+
+#[test]
+fn divider_before_is_first_touching_pane() {
+    let l = parse_layout("10x10,0,0{4x10,0,0[4x5,0,0,1,4x5,0,5,2],5x10,5,0,3}").unwrap();
+    let d = l.dividers();
+    // Outer vertical divider, plus the inner column's horizontal one.
+    assert_eq!(d.len(), 2);
+    assert!(d[0].vertical);
+    assert_eq!((d[0].at, d[0].before), (4, PaneId(1)));
+
+    // First pane in layout order (1) does not touch the gap at x=4; pane 2 does.
+    let l = parse_layout("10x10,0,0{4x10,0,0{2x10,0,0,1,1x10,3,0,2},5x10,5,0,3}").unwrap();
+    let d = l.dividers();
+    assert_eq!(d.len(), 2);
+    assert_eq!((d[0].at, d[0].before), (4, PaneId(2)));
+    assert_eq!((d[1].at, d[1].before), (2, PaneId(1)));
+}

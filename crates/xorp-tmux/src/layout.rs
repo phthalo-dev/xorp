@@ -51,6 +51,8 @@ pub enum LayoutError {
     },
     #[error("number out of range at offset {0}")]
     Number(usize),
+    #[error("rect overflows u16 at offset {0}")]
+    Overflow(usize),
     #[error("trailing input at offset {0}")]
     Trailing(usize),
 }
@@ -120,13 +122,16 @@ impl Parser<'_> {
     }
 
     fn node(&mut self) -> Result<LayoutNode, LayoutError> {
-        let width = self.num()?;
+        let width: u16 = self.num()?;
         self.expect(b'x', "'x'")?;
-        let height = self.num()?;
+        let height: u16 = self.num()?;
         self.expect(b',', "','")?;
-        let x = self.num()?;
+        let x: u16 = self.num()?;
         self.expect(b',', "','")?;
-        let y = self.num()?;
+        let y: u16 = self.num()?;
+        if x.checked_add(width).is_none() || y.checked_add(height).is_none() {
+            return Err(LayoutError::Overflow(self.i));
+        }
         let rect = Rect {
             x,
             y,
