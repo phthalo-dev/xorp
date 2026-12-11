@@ -6775,6 +6775,7 @@ dependencies = [
 name = "xorp-ssh"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "data-encoding",
  "dirs 6.0.0",
  "hmac",
@@ -6784,6 +6785,8 @@ dependencies = [
  "ssh2-config",
  "tempfile",
  "thiserror",
+ "tokio",
+ "xorp-terminal",
 ]
 
 [[package]]

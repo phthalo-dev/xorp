@@ -1,9 +1,13 @@
-//! SSH support for Xorp: host resolution, known_hosts, (later) the russh client.
+//! SSH support for Xorp: host resolution, known_hosts, and the russh client.
 
+pub mod channel;
+pub mod connection;
 pub mod error;
 pub mod host;
 pub mod known_hosts;
 
+pub use channel::{PtyChannel, PtyEvent};
+pub use connection::{ConnectOptions, SshConnection};
 pub use error::SshError;
 pub use host::{HostSpec, resolve_host};
 pub use known_hosts::{HostKeyStatus, check_host_key, fingerprint, trust_host_key};

@@ -23,3 +23,12 @@ pub enum SshError {
     #[error("config error: {0}")]
     Config(String),
 }
+
+impl From<russh::Error> for SshError {
+    fn from(e: russh::Error) -> Self {
+        match e {
+            russh::Error::IO(e) => SshError::Io(e),
+            e => SshError::Protocol(e.to_string()),
+        }
+    }
+}
