@@ -44,7 +44,15 @@ pub fn layout_row(row: &[SnapshotCell], theme: &TerminalTheme) -> Vec<StyledRun>
             std::mem::swap(&mut fg, &mut bg);
         }
         if cell.selected {
+            // Use the un-swapped fg so selected INVERSE cells (vim/less status
+            // bars) stay readable on the selection color.
             bg = theme.selection;
+            let plain_fg = theme.resolve(cell.fg);
+            fg = if plain_fg == theme.background || plain_fg == theme.selection {
+                theme.foreground
+            } else {
+                plain_fg
+            };
         }
         if flags.contains(CellFlags::DIM) {
             fg.a *= DIM_ALPHA;
@@ -94,6 +102,48 @@ fn same_style(a: &StyledRun, b: &StyledRun) -> bool {
 /// Maps a window position to a grid cell in live-screen coordinates
 /// (row 0 = top of the live screen, negative = scrollback), clamped to the
 /// visible grid.
+/// What the cursor covers: its first column, whether it spans a wide char,
+/// and the glyph to redraw under a solid block (`None` for blanks and
+/// `HIDDEN` cells).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorCell {
+    pub col: u16,
+    pub wide: bool,
+    pub glyph: Option<String>,
+}
+
+pub fn cursor_cell(row: &[SnapshotCell], col: u16) -> CursorCell {
+    let is = |c: u16, flag: CellFlags| {
+        row.get(usize::from(c))
+            .is_some_and(|cell| cell.flags.contains(flag))
+    };
+    // A cursor on the right half of a wide char covers the whole char.
+    let col = if col > 0 && is(col, CellFlags::WIDE_SPACER) && is(col - 1, CellFlags::WIDE) {
+        col - 1
+    } else {
+        col
+    };
+    let Some(cell) = row.get(usize::from(col)) else {
+        return CursorCell {
+            col,
+            wide: false,
+            glyph: None,
+        };
+    };
+    let glyph = (!cell.ch.is_whitespace() && !cell.flags.contains(CellFlags::HIDDEN)).then(|| {
+        let mut text = cell.ch.to_string();
+        if let Some(zw) = &cell.zerowidth {
+            text.push_str(zw);
+        }
+        text
+    });
+    CursorCell {
+        col,
+        wide: cell.flags.contains(CellFlags::WIDE),
+        glyph,
+    }
+}
+
 pub fn point_to_cell(
     pos: Point<Pixels>,
     origin: Point<Pixels>,
@@ -291,5 +341,82 @@ mod tests {
             rgb_u8(theme.resolve(TermColor::Indexed(255))),
             (238, 238, 238)
         );
+    }
+
+    #[test]
+    fn selected_inverse_cell_stays_readable() {
+        let theme = TerminalTheme::default_dark();
+        let mut c = cell('v', TermColor::Foreground);
+        c.flags = CellFlags::INVERSE;
+        c.selected = true;
+        let mut red = cell('r', TermColor::Named(1));
+        red.flags = CellFlags::INVERSE;
+        red.selected = true;
+        let mut bg_fg = cell('b', TermColor::Background);
+        bg_fg.flags = CellFlags::INVERSE;
+        bg_fg.selected = true;
+        let runs = layout_row(&[c, red, bg_fg], &theme);
+        assert_eq!(runs.len(), 3);
+        assert!(runs.iter().all(|r| r.bg == Some(theme.selection)));
+        assert_eq!(runs[0].fg, theme.foreground);
+        assert_eq!(runs[1].fg, theme.ansi[1]);
+        // Un-swapped fg is the background color: fall back to foreground.
+        assert_eq!(runs[2].fg, theme.foreground);
+    }
+
+    #[test]
+    fn cursor_cell_plain_and_whitespace() {
+        let row = [
+            cell('x', TermColor::Foreground),
+            cell(' ', TermColor::Foreground),
+        ];
+        assert_eq!(
+            cursor_cell(&row, 0),
+            CursorCell {
+                col: 0,
+                wide: false,
+                glyph: Some("x".into())
+            }
+        );
+        assert_eq!(
+            cursor_cell(&row, 1),
+            CursorCell {
+                col: 1,
+                wide: false,
+                glyph: None
+            }
+        );
+        // Past the row (e.g. a stale snapshot): a plain 1-cell block.
+        assert_eq!(
+            cursor_cell(&row, 5),
+            CursorCell {
+                col: 5,
+                wide: false,
+                glyph: None
+            }
+        );
+    }
+
+    #[test]
+    fn cursor_cell_hidden_has_no_glyph() {
+        let mut c = cell('s', TermColor::Foreground);
+        c.flags = CellFlags::HIDDEN;
+        assert_eq!(cursor_cell(&[c], 0).glyph, None);
+    }
+
+    #[test]
+    fn cursor_cell_on_wide_spacer_snaps_to_wide_char() {
+        let mut wide = cell('中', TermColor::Foreground);
+        wide.flags = CellFlags::WIDE;
+        let mut spacer = cell(' ', TermColor::Foreground);
+        spacer.flags = CellFlags::WIDE_SPACER;
+        let row = [cell('a', TermColor::Foreground), wide, spacer];
+        let expected = CursorCell {
+            col: 1,
+            wide: true,
+            glyph: Some("中".into()),
+        };
+        assert_eq!(cursor_cell(&row, 2), expected);
+        assert_eq!(cursor_cell(&row, 1), expected);
     }
 }

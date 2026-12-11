@@ -6,9 +6,9 @@ use gpui::{
     StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window, fill, font, outline,
     point, px, relative, size,
 };
-use xorp_terminal::{CellFlags, GridSnapshot};
+use xorp_terminal::GridSnapshot;
 
-use super::layout::{CellMetrics, StyledRun, layout_row};
+use super::layout::{CellMetrics, StyledRun, cursor_cell, layout_row};
 use crate::theme::TerminalTheme;
 
 const FONT_FAMILY: &str = "Menlo";
@@ -26,7 +26,12 @@ fn font_size() -> Pixels {
 }
 
 /// Cell size of the terminal font: the advance of `m` in Menlo 13px by
-/// 1.2 × the font size. Task 9 uses this with `size_for_bounds`.
+/// 1.2 × the font size, rounded. Task 9 uses this with `size_for_bounds`.
+/// Line height rounded to whole pixels so row quads don't leave seams.
+fn cell_height() -> Pixels {
+    px((FONT_SIZE * LINE_HEIGHT_FACTOR).round())
+}
+
 pub fn cell_metrics(window: &mut Window) -> CellMetrics {
     let text_system = window.text_system();
     let font_id = text_system.resolve_font(&base_font());
@@ -35,7 +40,7 @@ pub fn cell_metrics(window: &mut Window) -> CellMetrics {
         .unwrap_or(px(FALLBACK_CELL_WIDTH));
     CellMetrics {
         width,
-        height: px(FONT_SIZE * LINE_HEIGHT_FACTOR),
+        height: cell_height(),
     }
 }
 
@@ -147,6 +152,14 @@ impl Element for TerminalElement {
         let cols = self.snapshot.size.cols;
         let mut backgrounds = Vec::new();
         let mut lines = Vec::new();
+        let cursor_target = self.snapshot.cursor.map(|(col, row)| {
+            let cells = self
+                .snapshot
+                .rows
+                .get(usize::from(row))
+                .map_or(&[][..], Vec::as_slice);
+            (cursor_cell(cells, col), row)
+        });
         let mut cursor_run: Option<StyledRun> = None;
 
         for (y, row) in self.snapshot.rows.iter().enumerate() {
@@ -168,39 +181,27 @@ impl Element for TerminalElement {
                         line: shape(window, &run.text, run, run.fg, m),
                     });
                 }
-                if let Some((cx_col, cy)) = self.snapshot.cursor
-                    && usize::from(cy) == y
-                    && (run.start_col..end_col).contains(&cx_col)
+                if let Some((target, cy)) = &cursor_target
+                    && usize::from(*cy) == y
+                    && (run.start_col..end_col).contains(&target.col)
                 {
                     cursor_run = Some(run.clone());
                 }
             }
         }
 
-        let cursor = self.snapshot.cursor.map(|(col, row)| {
-            let cell = self
-                .snapshot
-                .rows
-                .get(usize::from(row))
-                .and_then(|r| r.get(usize::from(col)));
-            let wide = cell.is_some_and(|c| c.flags.contains(CellFlags::WIDE));
-            let width = if wide { m.width * 2. } else { m.width };
+        let cursor = cursor_target.map(|(target, row)| {
+            let width = if target.wide { m.width * 2. } else { m.width };
             let cell_origin = point(
-                origin.x + m.width * f32::from(col),
+                origin.x + m.width * f32::from(target.col),
                 origin.y + m.height * f32::from(row),
             );
             // A solid cursor hides its glyph, so re-draw it in the background color.
-            let glyph = match (self.focused, cell, &cursor_run) {
-                (true, Some(cell), Some(run)) if !cell.ch.is_whitespace() => {
-                    let mut text = cell.ch.to_string();
-                    if let Some(zw) = &cell.zerowidth {
-                        text.push_str(zw);
-                    }
-                    Some(PaintedLine {
-                        origin: cell_origin,
-                        line: shape(window, &text, run, self.theme.background, m),
-                    })
-                }
+            let glyph = match (self.focused, &target.glyph, &cursor_run) {
+                (true, Some(text), Some(run)) => Some(PaintedLine {
+                    origin: cell_origin,
+                    line: shape(window, text, run, self.theme.background, m),
+                }),
                 _ => None,
             };
             Cursor {
@@ -266,5 +267,15 @@ impl Element for TerminalElement {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cell_height_is_whole_pixels() {
+        assert_eq!(cell_height(), px(16.));
     }
 }
