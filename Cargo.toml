@@ -9,3 +9,5 @@ version = "0.1.0"
 [workspace.dependencies]
 gpui = "0.3.0"
 gpui_platform = { version = "0.3.0", features = ["runtime_shaders", "font-kit"] }
+alacritty_terminal = "0.26"
+bitflags = "2"

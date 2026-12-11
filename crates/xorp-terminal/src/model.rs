@@ -1,0 +1,218 @@
+use std::sync::{Arc, Mutex};
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::{Config, Term, TermMode as AlacMode};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
+
+use crate::snapshot::{CellFlags, GridSnapshot, SnapshotCell, TermColor};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Dimensions for TermSize {
+    fn total_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn columns(&self) -> usize {
+        self.cols as usize
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TermEvent {
+    Title(String),
+    ResetTitle,
+    Bell,
+    /// Terminal response (e.g. a DSR reply) that must be sent to the remote side.
+    PtyWrite(Vec<u8>),
+    ClipboardStore(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseMode {
+    Off,
+    Click,
+    Drag,
+    Motion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TermMode {
+    pub app_cursor: bool,
+    pub bracketed_paste: bool,
+    pub mouse_reporting: MouseMode,
+    pub sgr_mouse: bool,
+    pub alt_screen: bool,
+}
+
+#[derive(Clone, Default)]
+struct EventProxy(Arc<Mutex<Vec<Event>>>);
+
+impl EventListener for EventProxy {
+    fn send_event(&self, event: Event) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+pub struct TerminalModel {
+    term: Term<EventProxy>,
+    processor: Processor,
+    events: Arc<Mutex<Vec<Event>>>,
+}
+
+impl TerminalModel {
+    pub fn new(size: TermSize, scrollback: usize) -> Self {
+        let proxy = EventProxy::default();
+        let events = proxy.0.clone();
+        let config = Config { scrolling_history: scrollback, ..Config::default() };
+        Self { term: Term::new(config, &size, proxy), processor: Processor::new(), events }
+    }
+
+    pub fn advance(&mut self, bytes: &[u8]) {
+        self.processor.advance(&mut self.term, bytes);
+    }
+
+    pub fn resize(&mut self, size: TermSize) {
+        self.term.resize(size);
+    }
+
+    /// The visible viewport, including any scroll offset.
+    pub fn snapshot(&self) -> GridSnapshot {
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let rows = grid.screen_lines();
+        let offset = grid.display_offset();
+
+        let blank = SnapshotCell {
+            ch: ' ',
+            zerowidth: None,
+            fg: TermColor::Foreground,
+            bg: TermColor::Background,
+            flags: CellFlags::empty(),
+            selected: false,
+        };
+        let mut out = vec![vec![blank; cols]; rows];
+        for indexed in grid.display_iter() {
+            let line = indexed.point.line.0 + offset as i32;
+            let (Ok(y), x) = (usize::try_from(line), indexed.point.column.0) else { continue };
+            if y < rows && x < cols {
+                out[y][x] = convert_cell(indexed.cell);
+            }
+        }
+
+        let cursor = if self.term.mode().contains(AlacMode::SHOW_CURSOR) {
+            let p = self.term.renderable_content().cursor.point;
+            usize::try_from(p.line.0 + offset as i32)
+                .ok()
+                .filter(|&y| y < rows)
+                .map(|y| (p.column.0 as u16, y as u16))
+        } else {
+            None
+        };
+
+        GridSnapshot {
+            size: TermSize { cols: cols as u16, rows: rows as u16 },
+            rows: out,
+            cursor,
+            display_offset: offset,
+        }
+    }
+
+    pub fn mode(&self) -> TermMode {
+        let m = *self.term.mode();
+        let mouse_reporting = if m.contains(AlacMode::MOUSE_MOTION) {
+            MouseMode::Motion
+        } else if m.contains(AlacMode::MOUSE_DRAG) {
+            MouseMode::Drag
+        } else if m.contains(AlacMode::MOUSE_REPORT_CLICK) {
+            MouseMode::Click
+        } else {
+            MouseMode::Off
+        };
+        TermMode {
+            app_cursor: m.contains(AlacMode::APP_CURSOR),
+            bracketed_paste: m.contains(AlacMode::BRACKETED_PASTE),
+            mouse_reporting,
+            sgr_mouse: m.contains(AlacMode::SGR_MOUSE),
+            alt_screen: m.contains(AlacMode::ALT_SCREEN),
+        }
+    }
+
+    pub fn take_events(&mut self) -> Vec<TermEvent> {
+        let raw = std::mem::take(&mut *self.events.lock().unwrap());
+        raw.into_iter()
+            .filter_map(|e| match e {
+                Event::Title(t) => Some(TermEvent::Title(t)),
+                Event::ResetTitle => Some(TermEvent::ResetTitle),
+                Event::Bell => Some(TermEvent::Bell),
+                Event::PtyWrite(s) => Some(TermEvent::PtyWrite(s.into_bytes())),
+                Event::ClipboardStore(_, s) => Some(TermEvent::ClipboardStore(s)),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+fn convert_cell(cell: &Cell) -> SnapshotCell {
+    let f = cell.flags;
+    let mut flags = CellFlags::empty();
+    for (src, dst) in [
+        (Flags::BOLD, CellFlags::BOLD),
+        (Flags::DIM, CellFlags::DIM),
+        (Flags::ITALIC, CellFlags::ITALIC),
+        (Flags::ALL_UNDERLINES, CellFlags::UNDERLINE),
+        (Flags::STRIKEOUT, CellFlags::STRIKEOUT),
+        (Flags::INVERSE, CellFlags::INVERSE),
+        (Flags::HIDDEN, CellFlags::HIDDEN),
+        (Flags::WIDE_CHAR, CellFlags::WIDE),
+        (Flags::WIDE_CHAR_SPACER, CellFlags::WIDE_SPACER),
+        (Flags::LEADING_WIDE_CHAR_SPACER, CellFlags::WIDE_SPACER),
+    ] {
+        if f.intersects(src) {
+            flags |= dst;
+        }
+    }
+    let zerowidth = cell.zerowidth().filter(|z| !z.is_empty()).map(|z| z.iter().collect());
+    SnapshotCell {
+        ch: cell.c,
+        zerowidth,
+        fg: convert_color(cell.fg),
+        bg: convert_color(cell.bg),
+        flags,
+        selected: false,
+    }
+}
+
+fn convert_color(c: Color) -> TermColor {
+    match c {
+        Color::Spec(rgb) => TermColor::Rgb(rgb.r, rgb.g, rgb.b),
+        Color::Indexed(i) if i < 16 => TermColor::Named(i),
+        Color::Indexed(i) => TermColor::Indexed(i),
+        Color::Named(n) => {
+            use NamedColor::*;
+            match n {
+                Black | Red | Green | Yellow | Blue | Magenta | Cyan | White | BrightBlack
+                | BrightRed | BrightGreen | BrightYellow | BrightBlue | BrightMagenta
+                | BrightCyan | BrightWhite => TermColor::Named(n as u8),
+                DimBlack => TermColor::Named(Black as u8),
+                DimRed => TermColor::Named(Red as u8),
+                DimGreen => TermColor::Named(Green as u8),
+                DimYellow => TermColor::Named(Yellow as u8),
+                DimBlue => TermColor::Named(Blue as u8),
+                DimMagenta => TermColor::Named(Magenta as u8),
+                DimCyan => TermColor::Named(Cyan as u8),
+                DimWhite => TermColor::Named(White as u8),
+                Foreground | BrightForeground | DimForeground => TermColor::Foreground,
+                Background | Cursor => TermColor::Background,
+            }
+        }
+    }
+}

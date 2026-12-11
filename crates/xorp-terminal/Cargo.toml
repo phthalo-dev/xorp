@@ -4,3 +4,5 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+alacritty_terminal.workspace = true
+bitflags.workspace = true
