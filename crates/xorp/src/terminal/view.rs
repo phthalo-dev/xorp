@@ -51,7 +51,6 @@ use crate::theme::TerminalTheme;
 /// Size the PTY is opened with; the first layout corrects it.
 pub const INITIAL_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
 const SCROLLBACK_LINES: usize = 10_000;
-const SESSION_ENDED: &str = "session ended";
 /// Opacity of the black veil over the screen while not connected.
 const DIM: f32 = 0.45;
 
@@ -94,7 +93,6 @@ pub struct TerminalView {
     model: TerminalModel,
     channel: Option<PtyChannel>,
     status: TerminalStatus,
-    title: Option<String>,
     find: Option<FindState>,
     focus_handle: FocusHandle,
     theme: TerminalTheme,
@@ -128,7 +126,6 @@ impl TerminalView {
             model: TerminalModel::new(INITIAL_SIZE, SCROLLBACK_LINES),
             channel: Some(channel),
             status: TerminalStatus::Connected,
-            title: None,
             find: None,
             focus_handle: cx.focus_handle(),
             theme: TerminalTheme::default_dark(),
@@ -162,10 +159,6 @@ impl TerminalView {
             )
             .await;
         })
-    }
-
-    pub fn status(&self) -> &TerminalStatus {
-        &self.status
     }
 
     fn reconnect(&mut self, _: &Reconnect, window: &mut Window, cx: &mut Context<Self>) {
@@ -205,7 +198,6 @@ impl TerminalView {
         self.hover_link = None;
         self.marked_text = None;
         self.wheel_accum = 0.;
-        self.title = None;
         window.set_window_title(&self.host);
         self.set_status(TerminalStatus::Connected, cx);
     }
@@ -213,10 +205,6 @@ impl TerminalView {
     pub fn set_status(&mut self, s: TerminalStatus, cx: &mut Context<Self>) {
         self.status = s;
         cx.notify();
-    }
-
-    pub fn title(&self) -> Option<&str> {
-        self.title.as_deref()
     }
 
     fn apply_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
@@ -227,14 +215,8 @@ impl TerminalView {
         for event in self.model.take_events() {
             match event {
                 TermEvent::PtyWrite(bytes) => self.send(bytes),
-                TermEvent::Title(title) => {
-                    window.set_window_title(&title);
-                    self.title = Some(title);
-                }
-                TermEvent::ResetTitle => {
-                    window.set_window_title(&self.host);
-                    self.title = None;
-                }
+                TermEvent::Title(title) => window.set_window_title(&title),
+                TermEvent::ResetTitle => window.set_window_title(&self.host),
                 TermEvent::Bell => {}
                 // TODO(M2): OSC 52 lets the remote side write the local
                 // clipboard; that needs an opt-in security decision first.
@@ -244,11 +226,6 @@ impl TerminalView {
         if let Some(reason) = batch.closed {
             self.channel = None;
             self.drag = None;
-            let reason = if reason.is_empty() {
-                SESSION_ENDED.into()
-            } else {
-                reason
-            };
             self.status = TerminalStatus::Disconnected(reason);
         }
         cx.notify();
@@ -845,6 +822,8 @@ impl Render for TerminalView {
             .on_mouse_up(GpuiMouseButton::Middle, cx.listener(Self::on_mouse_up))
             .on_mouse_up(GpuiMouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(GpuiMouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(GpuiMouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(GpuiMouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(TerminalElement::new(snapshot, self.theme.clone(), focused))

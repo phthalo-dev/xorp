@@ -6,7 +6,8 @@ use std::future::Future;
 use async_channel::{Receiver, TryRecvError};
 use xorp_ssh::PtyEvent;
 
-const SESSION_ENDED: &str = "session ended";
+/// Banner text for an orderly end of the session.
+pub const SESSION_ENDED: &str = "session ended";
 
 /// Soft cap on one batch. Draining stops after the chunk that reaches it
 /// (chunks are never split); the rest stays queued for the next batch.
@@ -36,8 +37,11 @@ pub async fn next_batch(rx: &Receiver<PtyEvent>) -> Batch {
                     return batch;
                 }
             }
-            Some(PtyEvent::Closed { reason, .. }) => {
-                batch.closed = Some(reason.unwrap_or_else(|| SESSION_ENDED.into()));
+            Some(PtyEvent::Closed {
+                exit_status,
+                reason,
+            }) => {
+                batch.closed = Some(closed_reason(exit_status, reason));
                 return batch;
             }
             // Senders gone without a close event: treat as an orderly end.
@@ -51,6 +55,16 @@ pub async fn next_batch(rx: &Receiver<PtyEvent>) -> Batch {
             Err(TryRecvError::Empty) => return batch,
             Err(TryRecvError::Closed) => None,
         };
+    }
+}
+
+/// What the Disconnected banner says: the channel's reason if it gave one,
+/// else "session ended", with a non-zero exit status appended.
+fn closed_reason(exit_status: Option<u32>, reason: Option<String>) -> String {
+    match (reason.filter(|r| !r.is_empty()), exit_status) {
+        (Some(reason), _) => reason,
+        (None, Some(code)) if code != 0 => format!("{SESSION_ENDED} (exit {code})"),
+        (None, _) => SESSION_ENDED.into(),
     }
 }
 
@@ -137,6 +151,34 @@ mod tests {
         let batch = block_on(next_batch(&rx));
         assert_eq!(batch.data, b"x");
         assert_eq!(batch.closed.as_deref(), Some(SESSION_ENDED));
+    }
+
+    #[test]
+    fn nonzero_exit_status_is_shown() {
+        let (tx, rx) = async_channel::unbounded();
+        tx.try_send(PtyEvent::Closed {
+            exit_status: Some(130),
+            reason: None,
+        })
+        .unwrap();
+        assert_eq!(
+            block_on(next_batch(&rx)).closed.as_deref(),
+            Some("session ended (exit 130)")
+        );
+    }
+
+    #[test]
+    fn empty_reason_says_session_ended() {
+        let (tx, rx) = async_channel::unbounded();
+        tx.try_send(PtyEvent::Closed {
+            exit_status: None,
+            reason: Some(String::new()),
+        })
+        .unwrap();
+        assert_eq!(
+            block_on(next_batch(&rx)).closed.as_deref(),
+            Some(SESSION_ENDED)
+        );
     }
 
     #[test]
