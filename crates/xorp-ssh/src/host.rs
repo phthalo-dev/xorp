@@ -17,6 +17,50 @@ pub struct HostSpec {
     pub port: u16,
     pub user: String,
     pub identity_files: Vec<PathBuf>,
+    /// Where to find the SSH agent (`IdentityAgent` in the config).
+    pub identity_agent: AgentSource,
+}
+
+/// The SSH agent to use, from ssh_config's `IdentityAgent`.
+///
+/// An enum rather than `Option<PathBuf>` because "unset" (use
+/// `$SSH_AUTH_SOCK`) and `none` (no agent at all) are different requests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AgentSource {
+    /// `$SSH_AUTH_SOCK`: no `IdentityAgent`, or `IdentityAgent SSH_AUTH_SOCK`.
+    #[default]
+    Env,
+    /// A Unix socket path, `~` expanded and quotes stripped (1Password,
+    /// Secretive). `$VAR` values resolve here too, or to `None` when unset.
+    Path(PathBuf),
+    /// `IdentityAgent none`: do not use an agent.
+    None,
+}
+
+impl AgentSource {
+    fn from_config(value: &str) -> Self {
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .unwrap_or(value);
+        match value {
+            "" | "SSH_AUTH_SOCK" | "$SSH_AUTH_SOCK" | "${SSH_AUTH_SOCK}" => Self::Env,
+            v if v.eq_ignore_ascii_case("none") => Self::None,
+            v if v.starts_with('$') => {
+                let name = v.trim_start_matches('$');
+                let name = name
+                    .strip_prefix('{')
+                    .and_then(|n| n.strip_suffix('}'))
+                    .unwrap_or(name);
+                match std::env::var_os(name) {
+                    Some(path) if !path.is_empty() => Self::Path(PathBuf::from(path)),
+                    _ => Self::None,
+                }
+            }
+            v => Self::Path(expand_tilde(PathBuf::from(v))),
+        }
+    }
 }
 
 /// Resolve `input` against an optional ssh config file.
@@ -48,6 +92,11 @@ pub fn resolve_host(input: &str, ssh_config: Option<&Path>) -> Result<HostSpec, 
     let user = in_user
         .or_else(|| params.as_ref().and_then(|p| p.user.clone()))
         .unwrap_or_else(|| "root".to_string());
+    let identity_agent = params
+        .as_ref()
+        .and_then(|p| p.identity_agent.as_deref())
+        .map(AgentSource::from_config)
+        .unwrap_or_default();
     let identity_files = params
         .and_then(|p| p.identity_file)
         .unwrap_or_default()
@@ -61,6 +110,7 @@ pub fn resolve_host(input: &str, ssh_config: Option<&Path>) -> Result<HostSpec, 
         port,
         user,
         identity_files,
+        identity_agent,
     })
 }
 

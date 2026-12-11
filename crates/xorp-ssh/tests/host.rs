@@ -1,5 +1,5 @@
 use std::io::Write;
-use xorp_ssh::resolve_host;
+use xorp_ssh::{AgentSource, resolve_host};
 
 fn cfg(text: &str) -> tempfile::NamedTempFile {
     let mut f = tempfile::NamedTempFile::new().unwrap();
@@ -68,4 +68,39 @@ fn malformed_config_is_config_error() {
 #[test]
 fn bad_port_input_is_error() {
     assert!(resolve_host("pve1:abc", None).is_err());
+}
+
+#[test]
+fn no_identity_agent_uses_env() {
+    let s = resolve_host("pve1", None).unwrap();
+    assert_eq!(s.identity_agent, AgentSource::Env);
+}
+
+#[test]
+fn quoted_identity_agent_path_is_unquoted_and_expanded() {
+    let f = cfg(
+        "Host pve1\n  IdentityAgent \"~/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock\"\n",
+    );
+    let s = resolve_host("pve1", Some(f.path())).unwrap();
+    let home = dirs::home_dir().unwrap();
+    assert_eq!(
+        s.identity_agent,
+        AgentSource::Path(
+            home.join("Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock")
+        )
+    );
+}
+
+#[test]
+fn identity_agent_none_disables_agent() {
+    let f = cfg("Host pve1\n  IdentityAgent none\n");
+    let s = resolve_host("pve1", Some(f.path())).unwrap();
+    assert_eq!(s.identity_agent, AgentSource::None);
+}
+
+#[test]
+fn identity_agent_ssh_auth_sock_uses_env() {
+    let f = cfg("Host pve1\n  IdentityAgent SSH_AUTH_SOCK\n");
+    let s = resolve_host("pve1", Some(f.path())).unwrap();
+    assert_eq!(s.identity_agent, AgentSource::Env);
 }

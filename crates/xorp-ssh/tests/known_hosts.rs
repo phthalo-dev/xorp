@@ -2,7 +2,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
-use xorp_ssh::{HostKeyStatus, HostSpec, check_host_key, fingerprint, trust_host_key};
+use xorp_ssh::{AgentSource, HostKeyStatus, HostSpec, check_host_key, fingerprint, trust_host_key};
 
 fn key() -> PublicKey {
     PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
@@ -18,6 +18,7 @@ fn spec(host: &str, port: u16) -> HostSpec {
         port,
         user: "root".into(),
         identity_files: Vec::<PathBuf>::new(),
+        identity_agent: AgentSource::Env,
     }
 }
 

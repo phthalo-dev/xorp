@@ -14,7 +14,9 @@ use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use russh::server::{self, Auth, Msg, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, Pty};
 use tokio::net::TcpListener;
-use xorp_ssh::{ConnectOptions, HostSpec, PtyChannel, PtyEvent, SshConnection, SshError};
+use xorp_ssh::{
+    AgentSource, ConnectOptions, HostSpec, PtyChannel, PtyEvent, SshConnection, SshError,
+};
 use xorp_terminal::TermSize;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -146,6 +148,7 @@ impl Fixture {
             port: self.addr.port(),
             user: "tester".into(),
             identity_files: vec![self.identity.clone()],
+            identity_agent: AgentSource::Env,
         }
     }
 
@@ -430,6 +433,7 @@ async fn loopback_connect_times_out() {
         port,
         user: "tester".into(),
         identity_files: Vec::new(),
+        identity_agent: AgentSource::Env,
     };
     let known_hosts = tempfile::NamedTempFile::new().unwrap();
     let opts = ConnectOptions {

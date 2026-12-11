@@ -11,7 +11,7 @@ use xorp_terminal::TermSize;
 
 use crate::channel::{self, PtyChannel};
 use crate::error::SshError;
-use crate::host::HostSpec;
+use crate::host::{AgentSource, HostSpec};
 use crate::known_hosts::{HostKeyStatus, check_host_key, fingerprint};
 
 /// Send a keepalive after this much silence from the server.
@@ -24,7 +24,8 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectOptions {
-    /// Offer the identities held by the agent at `$SSH_AUTH_SOCK` first.
+    /// Offer the identities held by the SSH agent first: the one named by
+    /// `HostSpec::identity_agent`, by default the one at `$SSH_AUTH_SOCK`.
     pub use_agent: bool,
     /// After `HostSpec::identity_files`, also try `~/.ssh/id_{ed25519,ecdsa,rsa}`.
     pub use_default_identities: bool,
@@ -178,7 +179,7 @@ async fn authenticate(
     let mut rsa_hash: Option<Option<HashAlg>> = None;
 
     if opts.use_agent
-        && let Ok(mut agent) = AgentClient::connect_env().await
+        && let Some(mut agent) = connect_agent(&spec.identity_agent).await
     {
         let identities = agent.request_identities().await.unwrap_or_default();
         for id in identities {
@@ -240,6 +241,15 @@ async fn authenticate(
         }
     }
     Err(SshError::AuthFailed { tried })
+}
+
+/// The agent `source` names, or `None` if there is none or it is unreachable.
+async fn connect_agent(source: &AgentSource) -> Option<AgentClient<tokio::net::UnixStream>> {
+    match source {
+        AgentSource::Env => AgentClient::connect_env().await.ok(),
+        AgentSource::Path(path) => AgentClient::connect_uds(path).await.ok(),
+        AgentSource::None => None,
+    }
 }
 
 async fn rsa_hash_for(
