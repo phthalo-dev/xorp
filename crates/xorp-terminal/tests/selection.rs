@@ -29,6 +29,21 @@ fn scrollback_keeps_history() {
 }
 
 #[test]
+fn clear_scrollback_drops_history_keeps_screen() {
+    let mut m = model(10, 3);
+    write_lines(&mut m, 10);
+    m.scroll_lines(5);
+    m.start_selection(gp(0, -2), SelectionKind::Line);
+    m.clear_scrollback();
+    assert_eq!(m.snapshot().display_offset, 0);
+    assert_eq!(m.line_text(-1), "");
+    assert_eq!(m.line_text(1), "line9");
+    assert_eq!(m.selection_text(), None);
+    m.scroll_lines(5);
+    assert_eq!(m.snapshot().display_offset, 0);
+}
+
+#[test]
 fn selection_copies_text_across_lines() {
     let mut m = model(10, 3);
     m.advance(b"hello\r\nworld");

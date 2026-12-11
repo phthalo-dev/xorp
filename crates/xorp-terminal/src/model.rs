@@ -155,6 +155,14 @@ impl TerminalModel {
         self.term.scroll_display(Scroll::Bottom);
     }
 
+    /// Drop all scrollback history (the live screen is kept) and any
+    /// selection, which may have pointed into it.
+    pub fn clear_scrollback(&mut self) {
+        self.term.scroll_display(Scroll::Bottom);
+        self.term.grid_mut().clear_history();
+        self.term.selection = None;
+    }
+
     pub fn start_selection(&mut self, at: GridPoint, kind: SelectionKind) {
         let ty = match kind {
             SelectionKind::Simple => SelectionType::Simple,
