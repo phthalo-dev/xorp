@@ -17,6 +17,8 @@ pub const TEXT_INPUT_CONTEXT: &str = "TextInput";
 /// Key context of the host key prompt.
 pub const HOST_KEY_PROMPT_CONTEXT: &str = "HostKeyPrompt";
 
+actions!(xorp, [Quit]);
+
 actions!(
     terminal,
     [
@@ -62,6 +64,7 @@ pub fn bind_keys(cx: &mut App) {
     let connect = Some(CONNECT_CONTEXT);
     let prompt = Some(HOST_KEY_PROMPT_CONTEXT);
     cx.bind_keys([
+        KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
         KeyBinding::new("cmd-v", Paste, terminal),
         KeyBinding::new("cmd-f", Find, terminal),
