@@ -1,0 +1,21 @@
+[package]
+name = "xorp-ssh"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+russh.workspace = true
+ssh2-config.workspace = true
+thiserror.workspace = true
+dirs.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+data-encoding.workspace = true
+async-channel.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "net", "macros"] }
+xorp-terminal = { path = "../xorp-terminal" }
+
+[dev-dependencies]
+tempfile.workspace = true
+rand.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }

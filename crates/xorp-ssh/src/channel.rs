@@ -1,0 +1,227 @@
+//! A PTY session channel, driven by tokio tasks and usable from any thread.
+//!
+//! Ownership: `open` splits the russh channel. A reader task owns the read
+//! half and feeds [`PtyChannel::events`]; a writer task owns the write half and
+//! drains the commands sent by [`PtyChannel::write`] / [`PtyChannel::resize`].
+//! Both hold an `Arc` of the russh `Handle`, so the SSH session outlives the
+//! `SshConnection` for as long as a channel is open. The reader stops the
+//! writer when the channel closes; the writer closes the channel when every
+//! `PtyChannel` clone is dropped.
+
+use std::sync::Arc;
+
+use russh::ChannelMsg;
+use russh::client::{Handle, Msg};
+use russh::{Channel, ChannelReadHalf, ChannelWriteHalf};
+use tokio::sync::{mpsc, oneshot};
+use xorp_terminal::TermSize;
+
+use crate::connection::ClientHandler;
+use crate::error::SshError;
+
+const TERM: &str = "xterm-256color";
+/// Chunks buffered for the UI before the session applies backpressure.
+const EVENT_BUFFER: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PtyEvent {
+    /// Output from the remote side (stdout and stderr alike).
+    Data(Vec<u8>),
+    /// The channel is gone; always the last event. `reason` is `None` for an
+    /// orderly close and says what happened otherwise.
+    Closed {
+        exit_status: Option<u32>,
+        reason: Option<String>,
+    },
+}
+
+enum Command {
+    Write(Vec<u8>),
+    Resize(TermSize),
+}
+
+/// Handle to a remote PTY. `Clone + Send`; `write` and `resize` never block
+/// and are silently dropped once the channel has closed. Clones share one
+/// event stream: each event is delivered to only one receiver.
+#[derive(Clone)]
+pub struct PtyChannel {
+    pub events: async_channel::Receiver<PtyEvent>,
+    commands: mpsc::UnboundedSender<Command>,
+}
+
+impl PtyChannel {
+    pub fn write(&self, bytes: Vec<u8>) {
+        let _ = self.commands.send(Command::Write(bytes));
+    }
+
+    pub fn resize(&self, size: TermSize) {
+        let _ = self.commands.send(Command::Resize(size));
+    }
+}
+
+pub(crate) async fn open(
+    handle: Arc<Handle<ClientHandler>>,
+    size: TermSize,
+    command: Option<&str>,
+) -> Result<PtyChannel, SshError> {
+    let mut channel = handle.channel_open_session().await?;
+    let mut early = Vec::new();
+    channel
+        .request_pty(true, TERM, size.cols.into(), size.rows.into(), 0, 0, &[])
+        .await?;
+    await_reply(&mut channel, &mut early, "pty request").await?;
+    match command {
+        None => channel.request_shell(true).await?,
+        Some(cmd) => channel.exec(true, cmd).await?,
+    }
+    await_reply(&mut channel, &mut early, "shell request").await?;
+
+    let (read, write) = channel.split();
+    let (events_tx, events_rx) = async_channel::bounded(EVENT_BUFFER);
+    let (commands_tx, commands_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = oneshot::channel();
+    tokio::spawn(read_loop(read, early, events_tx, stop_tx, handle.clone()));
+    tokio::spawn(write_loop(write, commands_rx, stop_rx, handle));
+    Ok(PtyChannel {
+        events: events_rx,
+        commands: commands_tx,
+    })
+}
+
+/// Wait for the server's answer to a `want_reply` request, keeping any
+/// messages that arrive first.
+async fn await_reply(
+    channel: &mut Channel<Msg>,
+    early: &mut Vec<ChannelMsg>,
+    what: &str,
+) -> Result<(), SshError> {
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Success) => return Ok(()),
+            Some(ChannelMsg::Failure) => {
+                return Err(SshError::Protocol(format!("{what} refused by server")));
+            }
+            Some(msg) => early.push(msg),
+            None => {
+                return Err(SshError::Protocol(format!("channel closed during {what}")));
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Exit {
+    status: Option<u32>,
+    signal: Option<String>,
+}
+
+impl Exit {
+    /// Track exit info; returns the bytes to forward, if any, or `None` once
+    /// the channel is closed.
+    fn handle(&mut self, msg: ChannelMsg) -> Option<Option<Vec<u8>>> {
+        match msg {
+            ChannelMsg::Data { data } => Some(Some(data.to_vec())),
+            ChannelMsg::ExtendedData { data, .. } => Some(Some(data.to_vec())),
+            ChannelMsg::ExitStatus { exit_status } => {
+                self.status = Some(exit_status);
+                Some(None)
+            }
+            ChannelMsg::ExitSignal {
+                signal_name,
+                error_message,
+                ..
+            } => {
+                let mut s = format!("killed by signal {signal_name:?}");
+                if !error_message.is_empty() {
+                    s.push_str(&format!(": {error_message}"));
+                }
+                self.signal = Some(s);
+                Some(None)
+            }
+            ChannelMsg::Close => None,
+            _ => Some(None),
+        }
+    }
+
+    fn closed(self) -> PtyEvent {
+        PtyEvent::Closed {
+            exit_status: self.status,
+            reason: self.signal,
+        }
+    }
+}
+
+async fn read_loop(
+    mut read: ChannelReadHalf,
+    early: Vec<ChannelMsg>,
+    events: async_channel::Sender<PtyEvent>,
+    _stop_writer: oneshot::Sender<()>,
+    _session: Arc<Handle<ClientHandler>>,
+) {
+    let mut exit = Exit::default();
+    let mut early = early.into_iter();
+    let closed = loop {
+        let msg = match early.next() {
+            Some(msg) => Some(msg),
+            None => read.wait().await,
+        };
+        let Some(msg) = msg else {
+            // The session ended without closing this channel.
+            break if exit.status.is_some() || exit.signal.is_some() {
+                exit.closed()
+            } else {
+                PtyEvent::Closed {
+                    exit_status: None,
+                    reason: Some("connection lost".into()),
+                }
+            };
+        };
+        match exit.handle(msg) {
+            None => break exit.closed(),
+            Some(Some(bytes)) => {
+                if events.send(PtyEvent::Data(bytes)).await.is_err() {
+                    return; // Nobody is listening any more.
+                }
+            }
+            Some(None) => {}
+        }
+    };
+    let _ = events.send(closed).await;
+    // Dropping `_stop_writer` ends the writer task.
+}
+
+async fn write_loop(
+    write: ChannelWriteHalf<Msg>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    mut stop: oneshot::Receiver<()>,
+    _session: Arc<Handle<ClientHandler>>,
+) {
+    loop {
+        // Racing the whole step against `stop` also abandons a write that is
+        // waiting for window space on a channel that has since closed.
+        let step = async {
+            match commands.recv().await {
+                Some(Command::Write(bytes)) => write.data_bytes(bytes).await.is_ok(),
+                Some(Command::Resize(size)) => write
+                    .window_change(size.cols.into(), size.rows.into(), 0, 0)
+                    .await
+                    .is_ok(),
+                // Every PtyChannel was dropped.
+                None => false,
+            }
+        };
+        let keep_going = tokio::select! {
+            biased;
+            keep_going = step => keep_going,
+            _ = &mut stop => false,
+        };
+        if !keep_going {
+            break;
+        }
+    }
+    // Always hang up on the way out: covers the last handle being dropped
+    // whichever of `commands` or `stop` noticed first. Errors (the channel is
+    // already closed) are irrelevant.
+    let _ = write.eof().await;
+    let _ = write.close().await;
+}
