@@ -19,8 +19,16 @@ pub enum SshError {
     },
     #[error("host key {fingerprint} is revoked (line {line})")]
     HostKeyRevoked { fingerprint: String, line: usize },
-    #[error("authentication failed (tried: {})", tried.join(", "))]
-    AuthFailed { tried: Vec<String> },
+    /// `server_methods` are the methods the server said it accepts after
+    /// the last rejection (`publickey`, `password`, ...); empty if nothing
+    /// was tried.
+    #[error("authentication failed for {user} (tried: {})", tried.join(", "))]
+    AuthFailed {
+        user: String,
+        port: u16,
+        tried: Vec<String>,
+        server_methods: Vec<String>,
+    },
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("protocol error: {0}")]

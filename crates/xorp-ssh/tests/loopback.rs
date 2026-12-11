@@ -191,6 +191,9 @@ async fn start(accept_client: bool) -> Fixture {
     let config = Arc::new(server::Config {
         auth_rejection_time: Duration::ZERO,
         auth_rejection_time_initial: Some(Duration::ZERO),
+        methods: russh::MethodSet::from(
+            &[russh::MethodKind::PublicKey, russh::MethodKind::Password][..],
+        ),
         keys: vec![host],
         ..Default::default()
     });
@@ -377,10 +380,17 @@ async fn loopback_auth_failure_lists_tried() {
     let fx = start(false).await;
     fx.trust();
     match fx.connect().await {
-        Err(SshError::AuthFailed { tried }) => {
+        Err(SshError::AuthFailed {
+            user,
+            tried,
+            server_methods,
+            ..
+        }) => {
             println!("tried: {tried:?}");
             let id = fx.identity.display().to_string();
             assert_eq!(tried, vec![id], "default identities must not be tried");
+            assert_eq!(user, fx.spec().user);
+            assert_eq!(server_methods, vec!["publickey", "password"]);
         }
         Err(e) => panic!("expected AuthFailed, got {e:?}"),
         Ok(_) => panic!("expected AuthFailed, got a connection"),
@@ -407,7 +417,7 @@ async fn loopback_encrypted_identity_is_skipped() {
     .await
     .expect("connect timed out");
     match result {
-        Err(SshError::AuthFailed { tried }) => {
+        Err(SshError::AuthFailed { tried, .. }) => {
             let marker = format!("{} (encrypted, skipped)", enc_path.display());
             assert!(tried.contains(&marker), "{tried:?}");
         }

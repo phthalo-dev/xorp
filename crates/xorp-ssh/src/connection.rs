@@ -175,6 +175,13 @@ async fn authenticate(
 ) -> Result<(), SshError> {
     let user = spec.user.as_str();
     let mut tried = Vec::new();
+    let mut server_methods = Vec::new();
+    let failed = |tried, server_methods| SshError::AuthFailed {
+        user: spec.user.clone(),
+        port: spec.port,
+        tried,
+        server_methods,
+    };
     // Only an RSA key uses this; asked lazily since it waits for EXT_INFO.
     let mut rsa_hash: Option<Option<HashAlg>> = None;
 
@@ -198,11 +205,16 @@ async fn authenticate(
                 .await
             {
                 Ok(AuthResult::Success) => return Ok(()),
-                Ok(AuthResult::Failure { .. }) => tried.push(label),
+                Ok(AuthResult::Failure {
+                    remaining_methods, ..
+                }) => {
+                    server_methods = method_names(&remaining_methods);
+                    tried.push(label);
+                }
                 Err(e) => tried.push(format!("{label} ({e})")),
             }
             if handle.is_closed() {
-                return Err(SshError::AuthFailed { tried });
+                return Err(failed(tried, server_methods));
             }
         }
     }
@@ -231,7 +243,12 @@ async fn authenticate(
         let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
         match handle.authenticate_publickey(user, key).await {
             Ok(AuthResult::Success) => return Ok(()),
-            Ok(AuthResult::Failure { .. }) => tried.push(shown),
+            Ok(AuthResult::Failure {
+                remaining_methods, ..
+            }) => {
+                server_methods = method_names(&remaining_methods);
+                tried.push(shown);
+            }
             Err(e) => {
                 tried.push(format!("{shown} ({e})"));
                 if handle.is_closed() {
@@ -240,7 +257,11 @@ async fn authenticate(
             }
         }
     }
-    Err(SshError::AuthFailed { tried })
+    Err(failed(tried, server_methods))
+}
+
+fn method_names(methods: &russh::MethodSet) -> Vec<String> {
+    methods.iter().map(String::from).collect()
 }
 
 /// The agent `source` names, or `None` if there is none or it is unreachable.

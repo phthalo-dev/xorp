@@ -86,24 +86,81 @@ pub fn error_message(e: &SshError, host: &str) -> String {
             "The host key for {host} ({fingerprint}) is marked @revoked at known_hosts \
              line {line}. Refusing to connect."
         ),
-        SshError::AuthFailed { tried } => {
-            let mut text = format!("Authentication failed for {host}.\n");
-            if tried.is_empty() {
-                text.push_str("No keys were tried (no agent identities or key files found).\n");
-            } else {
-                text.push_str("Tried:\n");
-                for key in tried {
-                    text.push_str(&format!("  • {key}\n"));
-                }
-            }
-            text.push_str("Add your key to the agent: `ssh-add ~/.ssh/<key>`");
-            text
-        }
+        SshError::AuthFailed {
+            user,
+            port,
+            tried,
+            server_methods,
+        } => auth_failed_message(host, user, *port, tried, server_methods),
         SshError::Protocol(msg) if msg == TIMED_OUT => format!("Timed out connecting to {host}"),
         SshError::Protocol(msg) => format!("Could not connect to {host}: {msg}"),
         SshError::Io(err) => format!("Could not connect to {host}: {err}"),
         SshError::Config(msg) => format!("SSH config error for {host}: {msg}"),
     }
+}
+
+/// Says what was tried and the command that fixes it. `input` is what the
+/// user typed (`pve1`, `root@10.0.0.5:2222`); the command uses the bare host
+/// so it also works for ssh_config aliases.
+fn auth_failed_message(
+    input: &str,
+    user: &str,
+    port: u16,
+    tried: &[String],
+    server_methods: &[String],
+) -> String {
+    let bare = input.rsplit_once('@').map_or(input, |(_, h)| h);
+    let bare = bare.strip_suffix(&format!(":{port}")).unwrap_or(bare);
+    let port_flag = if port == 22 {
+        String::new()
+    } else {
+        format!("-p {port} ")
+    };
+    let copy_id = format!("ssh-copy-id {port_flag}{user}@{bare}");
+    let allows = |m: &str| server_methods.iter().any(|s| s == m);
+
+    let mut text = format!("Authentication failed for {user}@{bare}.\n");
+    if tried.is_empty() {
+        text.push_str(
+            "No SSH keys found (none in the SSH agent or ~/.ssh).\n\
+             Create one, then install it on the server (asks for its password once):\n",
+        );
+        text.push_str(&format!("  ssh-keygen -t ed25519\n  {copy_id}\n"));
+        return text;
+    }
+    text.push_str("Tried:\n");
+    for key in tried {
+        text.push_str(&format!("  • {key}\n"));
+    }
+    let encrypted: Vec<&str> = tried
+        .iter()
+        .filter_map(|t| t.strip_suffix(" (encrypted, skipped)"))
+        .collect();
+    if !server_methods.is_empty() && !allows("publickey") {
+        text.push_str(&format!(
+            "{bare} does not accept key login (it allows: {}).\n\
+             Enable PubkeyAuthentication in its sshd_config.\n",
+            server_methods.join(", ")
+        ));
+        return text;
+    }
+    if encrypted.is_empty() {
+        text.push_str(&format!(
+            "{bare} did not accept any of these keys. \
+             Install your key on it (asks for its password once):\n  {copy_id}\n"
+        ));
+    } else {
+        text.push_str("Passphrase-protected keys are skipped. Add them to the SSH agent:\n");
+        for path in &encrypted {
+            text.push_str(&format!("  ssh-add {path}\n"));
+        }
+    }
+    if allows("password") {
+        text.push_str(&format!(
+            "{bare} also accepts password login, which Xorp doesn't support yet.\n"
+        ));
+    }
+    text
 }
 
 /// The host key prompt's wording.
@@ -202,25 +259,71 @@ mod tests {
         assert!(msg.contains(FP), "{msg}");
     }
 
-    #[test]
-    fn auth_failed_lists_keys_and_hint() {
-        let e = SshError::AuthFailed {
-            tried: vec!["agent: me@mac".into(), "/Users/me/.ssh/id_ed25519".into()],
-        };
-        let msg = error_message(&e, "pve1");
-        assert!(msg.contains("agent: me@mac"), "{msg}");
-        assert!(msg.contains("/Users/me/.ssh/id_ed25519"), "{msg}");
-        assert!(
-            msg.ends_with("Add your key to the agent: `ssh-add ~/.ssh/<key>`"),
-            "{msg}"
-        );
+    fn auth_failed(tried: &[&str], methods: &[&str]) -> SshError {
+        SshError::AuthFailed {
+            user: "root".into(),
+            port: 22,
+            tried: tried.iter().map(|s| s.to_string()).collect(),
+            server_methods: methods.iter().map(|s| s.to_string()).collect(),
+        }
     }
 
     #[test]
-    fn auth_failed_with_nothing_tried_still_hints() {
-        let msg = error_message(&SshError::AuthFailed { tried: vec![] }, "pve1");
-        assert!(msg.contains("No keys were tried"), "{msg}");
-        assert!(msg.contains("ssh-add"), "{msg}");
+    fn auth_failed_lists_keys_and_suggests_ssh_copy_id() {
+        let e = auth_failed(
+            &["agent: me@mac", "/Users/me/.ssh/id_ed25519"],
+            &["publickey", "password"],
+        );
+        let msg = error_message(&e, "100.115.176.126");
+        assert!(
+            msg.starts_with("Authentication failed for root@100.115.176.126."),
+            "{msg}"
+        );
+        assert!(msg.contains("  • agent: me@mac\n"), "{msg}");
+        assert!(msg.contains("  • /Users/me/.ssh/id_ed25519\n"), "{msg}");
+        assert!(msg.contains("ssh-copy-id root@100.115.176.126"), "{msg}");
+        assert!(msg.contains("also accepts password login"), "{msg}");
+        assert!(!msg.contains("ssh-add"), "{msg}");
+    }
+
+    #[test]
+    fn auth_failed_strips_user_and_port_from_input() {
+        let mut e = auth_failed(&["/Users/me/.ssh/id_ed25519"], &["publickey"]);
+        if let SshError::AuthFailed { port, .. } = &mut e {
+            *port = 2222;
+        }
+        let msg = error_message(&e, "root@10.0.0.5:2222");
+        assert!(msg.contains("ssh-copy-id -p 2222 root@10.0.0.5\n"), "{msg}");
+        assert!(!msg.contains("password login"), "{msg}");
+    }
+
+    #[test]
+    fn auth_failed_with_nothing_tried_suggests_ssh_keygen() {
+        let msg = error_message(&auth_failed(&[], &[]), "pve1");
+        assert!(msg.contains("No SSH keys found"), "{msg}");
+        assert!(msg.contains("ssh-keygen -t ed25519"), "{msg}");
+        assert!(msg.contains("ssh-copy-id root@pve1"), "{msg}");
+    }
+
+    #[test]
+    fn auth_failed_when_server_refuses_keys_says_so() {
+        let e = auth_failed(&["/Users/me/.ssh/id_ed25519"], &["password"]);
+        let msg = error_message(&e, "pve1");
+        assert!(
+            msg.contains("pve1 does not accept key login (it allows: password)"),
+            "{msg}"
+        );
+        assert!(!msg.contains("ssh-copy-id"), "{msg}");
+    }
+
+    #[test]
+    fn auth_failed_with_encrypted_key_suggests_ssh_add() {
+        let e = auth_failed(
+            &["/Users/me/.ssh/id_ed25519 (encrypted, skipped)"],
+            &["publickey"],
+        );
+        let msg = error_message(&e, "pve1");
+        assert!(msg.contains("ssh-add /Users/me/.ssh/id_ed25519"), "{msg}");
     }
 
     #[test]
