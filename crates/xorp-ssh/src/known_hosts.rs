@@ -1,0 +1,174 @@
+//! Host key verification against an OpenSSH `known_hosts` file.
+//!
+//! russh's own `known_hosts` helpers miscount line numbers (comment lines are
+//! skipped without advancing the counter) and write a stray blank line into an
+//! empty file, so reading and appending are done here. Supports plain names,
+//! `[host]:port`, comma lists, `*`/`?` globs with `!` negation, and hashed
+//! `|1|salt|hash` entries (HMAC-SHA1, as OpenSSH writes them).
+
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::Path;
+
+use data_encoding::BASE64;
+use hmac::{Hmac, KeyInit, Mac};
+use russh::keys::{HashAlg, PublicKey, parse_public_key_base64};
+use sha1::Sha1;
+
+use crate::error::SshError;
+use crate::host::HostSpec;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostKeyStatus {
+    Trusted,
+    Unknown,
+    Changed {
+        known_fingerprint: String,
+        line: usize,
+    },
+}
+
+/// OpenSSH-style fingerprint: `SHA256:` + unpadded base64.
+pub fn fingerprint(key: &PublicKey) -> String {
+    key.fingerprint(HashAlg::Sha256).to_string()
+}
+
+/// The name OpenSSH matches on: bare host for port 22, else `[host]:port`.
+fn host_token(spec: &HostSpec) -> String {
+    if spec.port == 22 {
+        spec.hostname.clone()
+    } else {
+        format!("[{}]:{}", spec.hostname, spec.port)
+    }
+}
+
+fn glob(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti, mut star, mut mark) = (0, 0, None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi].eq_ignore_ascii_case(&t[ti])) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    p[pi..].iter().all(|&c| c == b'*')
+}
+
+fn hashed_match(entry: &str, host: &str) -> bool {
+    let mut parts = entry.split('|').skip(2);
+    let (Some(salt), Some(hash)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let (Ok(salt), Ok(hash)) = (
+        BASE64.decode(salt.as_bytes()),
+        BASE64.decode(hash.as_bytes()),
+    ) else {
+        return false;
+    };
+    Hmac::<Sha1>::new_from_slice(&salt)
+        .map(|m| m.chain_update(host).verify_slice(&hash).is_ok())
+        .unwrap_or(false)
+}
+
+fn host_field_matches(field: &str, host: &str) -> bool {
+    let mut matched = false;
+    for entry in field.split(',') {
+        if let Some(neg) = entry.strip_prefix('!') {
+            if glob(neg, host) {
+                return false;
+            }
+        } else if entry.starts_with("|1|") {
+            matched |= hashed_match(entry, host);
+        } else {
+            matched |= glob(entry, host);
+        }
+    }
+    matched
+}
+
+/// All `(1-based line, key)` entries in the file that apply to `host`.
+fn matching_keys(path: &Path, host: &str) -> Result<Vec<(usize, PublicKey)>, SshError> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.into()),
+    };
+    let mut out = vec![];
+    for (i, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
+            // @cert-authority / @revoked are not plain host keys.
+            continue;
+        }
+        let mut f = line.split_whitespace();
+        let (Some(hosts), Some(_algo), Some(b64)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        if host_field_matches(hosts, host)
+            && let Ok(key) = parse_public_key_base64(b64)
+        {
+            out.push((i + 1, key));
+        }
+    }
+    Ok(out)
+}
+
+pub fn check_host_key(
+    known_hosts: &Path,
+    spec: &HostSpec,
+    key: &PublicKey,
+) -> Result<HostKeyStatus, SshError> {
+    let entries = matching_keys(known_hosts, &host_token(spec))?;
+    if entries.iter().any(|(_, k)| k == key) {
+        return Ok(HostKeyStatus::Trusted);
+    }
+    // Same algorithm, different key: changed. A different algorithm is just unknown.
+    if let Some((line, known)) = entries
+        .iter()
+        .find(|(_, k)| k.algorithm() == key.algorithm())
+    {
+        return Ok(HostKeyStatus::Changed {
+            known_fingerprint: fingerprint(known),
+            line: *line,
+        });
+    }
+    Ok(HostKeyStatus::Unknown)
+}
+
+/// Append the key to known_hosts. Never rewrites existing lines.
+pub fn trust_host_key(
+    known_hosts: &Path,
+    spec: &HostSpec,
+    key: &PublicKey,
+) -> Result<(), SshError> {
+    if let Some(parent) = known_hosts.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existing = std::fs::read(known_hosts).unwrap_or_default();
+    let mut line = String::new();
+    if !existing.is_empty() && !existing.ends_with(b"\n") {
+        line.push('\n');
+    }
+    let openssh = key
+        .to_openssh()
+        .map_err(|e| SshError::Protocol(e.to_string()))?;
+    line.push_str(&format!("{} {}\n", host_token(spec), openssh));
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(known_hosts)?
+        .write_all(line.as_bytes())?;
+    Ok(())
+}

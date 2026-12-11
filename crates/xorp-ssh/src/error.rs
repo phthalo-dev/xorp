@@ -1,0 +1,23 @@
+//! Errors for the SSH layer.
+
+#[derive(Debug, thiserror::Error)]
+pub enum SshError {
+    #[error("unknown host key {fingerprint}")]
+    UnknownHostKey { fingerprint: String },
+    #[error(
+        "host key changed (line {line}): known {known_fingerprint}, presented {presented_fingerprint}"
+    )]
+    HostKeyChanged {
+        known_fingerprint: String,
+        presented_fingerprint: String,
+        line: usize,
+    },
+    #[error("authentication failed (tried: {})", tried.join(", "))]
+    AuthFailed { tried: Vec<String> },
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("protocol error: {0}")]
+    Protocol(String),
+    #[error("config error: {0}")]
+    Config(String),
+}
