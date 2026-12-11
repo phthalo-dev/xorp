@@ -26,6 +26,10 @@ pub enum HostKeyStatus {
         known_fingerprint: String,
         line: usize,
     },
+    /// The key is listed on an `@revoked` line that applies to this host.
+    Revoked {
+        line: usize,
+    },
 }
 
 /// OpenSSH-style fingerprint: `SHA256:` + unpadded base64.
@@ -96,31 +100,46 @@ fn host_field_matches(field: &str, host: &str) -> bool {
     matched
 }
 
-/// All `(1-based line, key)` entries in the file that apply to `host`.
-fn matching_keys(path: &Path, host: &str) -> Result<Vec<(usize, PublicKey)>, SshError> {
+type Entries = Vec<(usize, PublicKey)>;
+
+/// `(normal, revoked)` `(1-based line, key)` entries that apply to `host`.
+fn matching_keys(path: &Path, host: &str) -> Result<(Entries, Entries), SshError> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((vec![], vec![])),
         Err(e) => return Err(e.into()),
     };
     let mut out = vec![];
+    let mut revoked = vec![];
     for (i, raw) in text.lines().enumerate() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
-            // @cert-authority / @revoked are not plain host keys.
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut f = line.split_whitespace();
+        let mut f = line.split_whitespace().peekable();
+        let is_revoked = match f.peek() {
+            Some(&"@revoked") => {
+                f.next();
+                true
+            }
+            // @cert-authority is not a plain host key.
+            Some(m) if m.starts_with('@') => continue,
+            _ => false,
+        };
         let (Some(hosts), Some(_algo), Some(b64)) = (f.next(), f.next(), f.next()) else {
             continue;
         };
         if host_field_matches(hosts, host)
             && let Ok(key) = parse_public_key_base64(b64)
         {
-            out.push((i + 1, key));
+            if is_revoked {
+                revoked.push((i + 1, key));
+            } else {
+                out.push((i + 1, key));
+            }
         }
     }
-    Ok(out)
+    Ok((out, revoked))
 }
 
 pub fn check_host_key(
@@ -128,7 +147,11 @@ pub fn check_host_key(
     spec: &HostSpec,
     key: &PublicKey,
 ) -> Result<HostKeyStatus, SshError> {
-    let entries = matching_keys(known_hosts, &host_token(spec))?;
+    let (entries, revoked) = matching_keys(known_hosts, &host_token(spec))?;
+    // Revoked wins over everything, wherever it appears in the file.
+    if let Some((line, _)) = revoked.iter().find(|(_, k)| k == key) {
+        return Ok(HostKeyStatus::Revoked { line: *line });
+    }
     if entries.iter().any(|(_, k)| k == key) {
         return Ok(HostKeyStatus::Trusted);
     }
@@ -151,6 +174,27 @@ pub fn trust_host_key(
     spec: &HostSpec,
     key: &PublicKey,
 ) -> Result<(), SshError> {
+    // Never offer a one-click accept of a changed or revoked key.
+    match check_host_key(known_hosts, spec, key)? {
+        HostKeyStatus::Revoked { line } => {
+            return Err(SshError::HostKeyRevoked {
+                fingerprint: fingerprint(key),
+                line,
+            });
+        }
+        HostKeyStatus::Changed {
+            known_fingerprint,
+            line,
+        } => {
+            return Err(SshError::HostKeyChanged {
+                known_fingerprint,
+                presented_fingerprint: fingerprint(key),
+                line,
+            });
+        }
+        HostKeyStatus::Trusted => return Ok(()),
+        HostKeyStatus::Unknown => {}
+    }
     if let Some(parent) = known_hosts.parent()
         && !parent.as_os_str().is_empty()
     {

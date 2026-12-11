@@ -12,6 +12,8 @@ pub enum SshError {
         presented_fingerprint: String,
         line: usize,
     },
+    #[error("host key {fingerprint} is revoked (line {line})")]
+    HostKeyRevoked { fingerprint: String, line: usize },
     #[error("authentication failed (tried: {})", tried.join(", "))]
     AuthFailed { tried: Vec<String> },
     #[error("io error: {0}")]

@@ -120,3 +120,72 @@ fn fingerprint_is_openssh_format() {
     assert!(!fp.ends_with('='));
     assert_eq!(fp.len(), 7 + 43);
 }
+
+fn file_with(text: &str) -> tempfile::NamedTempFile {
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    f.write_all(text.as_bytes()).unwrap();
+    f
+}
+
+#[test]
+fn revoked_key_is_refused_even_if_also_listed() {
+    let k = key();
+    let o = k.to_openssh().unwrap();
+    // Revoked line comes after the trusting line: still Revoked.
+    let f = file_with(&format!("pve1 {o}\n@revoked * {o}\n"));
+    assert_eq!(
+        check_host_key(f.path(), &spec("pve1", 22), &k).unwrap(),
+        HostKeyStatus::Revoked { line: 2 }
+    );
+    // And before.
+    let f = file_with(&format!("@revoked * {o}\npve1 {o}\n"));
+    assert_eq!(
+        check_host_key(f.path(), &spec("pve1", 22), &k).unwrap(),
+        HostKeyStatus::Revoked { line: 1 }
+    );
+}
+
+#[test]
+fn revoked_only_is_revoked_not_unknown() {
+    let k = key();
+    let f = file_with(&format!("@revoked pve1 {}\n", k.to_openssh().unwrap()));
+    assert_eq!(
+        check_host_key(f.path(), &spec("pve1", 22), &k).unwrap(),
+        HostKeyStatus::Revoked { line: 1 }
+    );
+    // Different host and different key are unaffected.
+    assert_eq!(
+        check_host_key(f.path(), &spec("pve2", 22), &k).unwrap(),
+        HostKeyStatus::Unknown
+    );
+    assert_eq!(
+        check_host_key(f.path(), &spec("pve1", 22), &key()).unwrap(),
+        HostKeyStatus::Unknown
+    );
+}
+
+#[test]
+fn trust_refuses_changed_host() {
+    let s = spec("pve1", 22);
+    let f = file_with(&format!("pve1 {}\n", key().to_openssh().unwrap()));
+    let before = std::fs::read_to_string(f.path()).unwrap();
+    let err = trust_host_key(f.path(), &s, &key()).unwrap_err();
+    assert!(
+        matches!(err, xorp_ssh::SshError::HostKeyChanged { line: 1, .. }),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read_to_string(f.path()).unwrap(), before);
+}
+
+#[test]
+fn trust_refuses_revoked_key() {
+    let k = key();
+    let f = file_with(&format!("@revoked * {}\n", k.to_openssh().unwrap()));
+    let before = std::fs::read_to_string(f.path()).unwrap();
+    let err = trust_host_key(f.path(), &spec("pve1", 22), &k).unwrap_err();
+    assert!(
+        matches!(err, xorp_ssh::SshError::HostKeyRevoked { line: 1, .. }),
+        "{err:?}"
+    );
+    assert_eq!(std::fs::read_to_string(f.path()).unwrap(), before);
+}
