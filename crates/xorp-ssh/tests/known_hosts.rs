@@ -189,3 +189,39 @@ fn trust_refuses_revoked_key() {
     );
     assert_eq!(std::fs::read_to_string(f.path()).unwrap(), before);
 }
+
+#[test]
+fn hashed_entry_matches_uppercase_input() {
+    // `ssh-keygen -H` hashes the lowercased name; OpenSSH lowercases the
+    // host before matching, so `PVE1` must hit an entry hashed from `pve1`.
+    use hmac::{Hmac, KeyInit, Mac};
+    let salt = [7u8; 20];
+    let hash = Hmac::<sha1::Sha1>::new_from_slice(&salt)
+        .unwrap()
+        .chain_update(b"pve1")
+        .finalize()
+        .into_bytes();
+    let b64 = |b: &[u8]| data_encoding::BASE64.encode(b);
+    let k = key();
+    let mut f = tempfile::NamedTempFile::new().unwrap();
+    writeln!(
+        f,
+        "|1|{}|{} {}",
+        b64(&salt),
+        b64(&hash),
+        k.to_openssh().unwrap()
+    )
+    .unwrap();
+    assert_eq!(
+        check_host_key(f.path(), &spec("PVE1", 22), &k).unwrap(),
+        HostKeyStatus::Trusted
+    );
+}
+
+#[test]
+fn trust_writes_lowercase_host() {
+    let f = tempfile::NamedTempFile::new().unwrap();
+    trust_host_key(f.path(), &spec("PVE1", 22), &key()).unwrap();
+    let text = std::fs::read_to_string(f.path()).unwrap();
+    assert!(text.starts_with("pve1 "), "{text:?}");
+}

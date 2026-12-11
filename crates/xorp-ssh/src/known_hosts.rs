@@ -38,11 +38,14 @@ pub fn fingerprint(key: &PublicKey) -> String {
 }
 
 /// The name OpenSSH matches on: bare host for port 22, else `[host]:port`.
+/// Lowercased, as OpenSSH does before matching, hashing and writing, so a
+/// hashed `|1|` entry (always hashed from the lowercase name) still matches.
 fn host_token(spec: &HostSpec) -> String {
+    let host = spec.hostname.to_ascii_lowercase();
     if spec.port == 22 {
-        spec.hostname.clone()
+        host
     } else {
-        format!("[{}]:{}", spec.hostname, spec.port)
+        format!("[{host}]:{}", spec.port)
     }
 }
 
