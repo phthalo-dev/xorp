@@ -25,13 +25,14 @@ fn font_size() -> Pixels {
     px(FONT_SIZE)
 }
 
-/// Cell size of the terminal font: the advance of `m` in Menlo 13px by
-/// 1.2 × the font size, rounded. Task 9 uses this with `size_for_bounds`.
 /// Line height rounded to whole pixels so row quads don't leave seams.
 fn cell_height() -> Pixels {
     px((FONT_SIZE * LINE_HEIGHT_FACTOR).round())
 }
 
+/// Cell size of the terminal font: the advance of `m` in Menlo 13px by
+/// 1.2 × the font size, rounded. `TerminalView` uses this with
+/// `size_for_bounds` and `point_to_cell`.
 pub fn cell_metrics(window: &mut Window) -> CellMetrics {
     let text_system = window.text_system();
     let font_id = text_system.resolve_font(&base_font());

@@ -99,9 +99,6 @@ fn same_style(a: &StyledRun, b: &StyledRun) -> bool {
         && a.strikeout == b.strikeout
 }
 
-/// Maps a window position to a grid cell in live-screen coordinates
-/// (row 0 = top of the live screen, negative = scrollback), clamped to the
-/// visible grid.
 /// What the cursor covers: its first column, whether it spans a wide char,
 /// and the glyph to redraw under a solid block (`None` for blanks and
 /// `HIDDEN` cells).
@@ -144,6 +141,9 @@ pub fn cursor_cell(row: &[SnapshotCell], col: u16) -> CursorCell {
     }
 }
 
+/// Maps a window position to a grid cell in live-screen coordinates
+/// (row 0 = top of the live screen, negative = scrollback), clamped to the
+/// visible grid.
 pub fn point_to_cell(
     pos: Point<Pixels>,
     origin: Point<Pixels>,
