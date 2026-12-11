@@ -72,7 +72,10 @@ async fn exit_reports_closed() {
 async fn unknown_host_errors() {
     let Some(spec) = target() else { return };
     let empty = tempfile::NamedTempFile::new().unwrap();
-    match SshConnection::connect(&spec, empty.path()).await {
+    let result = tokio::time::timeout(TIMEOUT, SshConnection::connect(&spec, empty.path()))
+        .await
+        .expect("connect timed out");
+    match result {
         Err(SshError::UnknownHostKey { fingerprint }) => println!("presented {fingerprint}"),
         Err(e) => panic!("expected UnknownHostKey, got {e:?}"),
         Ok(_) => panic!("expected UnknownHostKey, got a connection"),

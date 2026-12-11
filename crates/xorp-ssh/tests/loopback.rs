@@ -5,6 +5,7 @@
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,8 +17,13 @@ use tokio::net::TcpListener;
 use xorp_ssh::{ConnectOptions, HostSpec, PtyChannel, PtyEvent, SshConnection, SshError};
 use xorp_terminal::TermSize;
 
-const NO_AGENT: ConnectOptions = ConnectOptions { use_agent: false };
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// Hermetic: no agent, no `~/.ssh/id_*`; only the fixture's identity file.
+const NO_AGENT: ConnectOptions = ConnectOptions {
+    use_agent: false,
+    use_default_identities: false,
+    connect_timeout: TIMEOUT,
+};
 
 fn random_key() -> PrivateKey {
     PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()
@@ -28,6 +34,8 @@ struct TestServer {
     /// The only client key accepted; `None` rejects everything.
     accept: Option<PublicKey>,
     sizes: Arc<Mutex<Vec<(u32, u32)>>>,
+    /// Session channels the client closed.
+    closes: Arc<AtomicUsize>,
 }
 
 impl server::Handler for TestServer {
@@ -91,6 +99,15 @@ impl server::Handler for TestServer {
         Ok(())
     }
 
+    async fn channel_close(
+        &mut self,
+        _channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.closes.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
     async fn data(
         &mut self,
         channel: ChannelId,
@@ -118,6 +135,7 @@ struct Fixture {
     known_hosts: PathBuf,
     identity: PathBuf,
     sizes: Arc<Mutex<Vec<(u32, u32)>>>,
+    closes: Arc<AtomicUsize>,
 }
 
 impl Fixture {
@@ -174,9 +192,11 @@ async fn start(accept_client: bool) -> Fixture {
         ..Default::default()
     });
     let sizes = Arc::new(Mutex::new(Vec::new()));
+    let closes = Arc::new(AtomicUsize::new(0));
     let handler = TestServer {
         accept: accept_client.then(|| client.public_key().clone()),
         sizes: sizes.clone(),
+        closes: closes.clone(),
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -199,6 +219,7 @@ async fn start(accept_client: bool) -> Fixture {
         known_hosts,
         identity,
         sizes,
+        closes,
     }
 }
 
@@ -343,7 +364,7 @@ async fn loopback_auth_failure_lists_tried() {
         Err(SshError::AuthFailed { tried }) => {
             println!("tried: {tried:?}");
             let id = fx.identity.display().to_string();
-            assert!(tried.iter().any(|t| t == &id), "{tried:?}");
+            assert_eq!(tried, vec![id], "default identities must not be tried");
         }
         Err(e) => panic!("expected AuthFailed, got {e:?}"),
         Ok(_) => panic!("expected AuthFailed, got a connection"),
@@ -363,7 +384,13 @@ async fn loopback_encrypted_identity_is_skipped() {
     std::fs::write(enc_path, enc.as_bytes()).unwrap();
     let mut spec = fx.spec();
     spec.identity_files = vec![enc_path.to_path_buf()];
-    match SshConnection::connect_with(&spec, &fx.known_hosts, NO_AGENT).await {
+    let result = tokio::time::timeout(
+        TIMEOUT,
+        SshConnection::connect_with(&spec, &fx.known_hosts, NO_AGENT),
+    )
+    .await
+    .expect("connect timed out");
+    match result {
         Err(SshError::AuthFailed { tried }) => {
             let marker = format!("{} (encrypted, skipped)", enc_path.display());
             assert!(tried.contains(&marker), "{tried:?}");
@@ -371,4 +398,66 @@ async fn loopback_encrypted_identity_is_skipped() {
         Err(e) => panic!("expected AuthFailed, got {e:?}"),
         Ok(_) => panic!("expected AuthFailed, got a connection"),
     }
+}
+
+#[tokio::test]
+async fn loopback_connect_times_out() {
+    // Accepts TCP, never speaks SSH.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = listener.accept().await {
+            held.push(stream);
+        }
+    });
+    let spec = HostSpec {
+        alias: "silent".into(),
+        hostname: "127.0.0.1".into(),
+        port,
+        user: "tester".into(),
+        identity_files: Vec::new(),
+    };
+    let known_hosts = tempfile::NamedTempFile::new().unwrap();
+    let opts = ConnectOptions {
+        connect_timeout: Duration::from_millis(300),
+        ..NO_AGENT
+    };
+    let started = std::time::Instant::now();
+    let result = tokio::time::timeout(
+        TIMEOUT,
+        SshConnection::connect_with(&spec, known_hosts.path(), opts),
+    )
+    .await
+    .expect("connect_timeout was not honoured");
+    match result {
+        Err(SshError::Protocol(msg)) => assert_eq!(msg, "connection timed out"),
+        Err(e) => panic!("expected timeout, got {e:?}"),
+        Ok(_) => panic!("expected timeout, got a connection"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn loopback_dropping_last_handle_closes_channel() {
+    let fx = start(true).await;
+    let (conn, pty) = open(&fx).await;
+    let clone = pty.clone();
+    drop(pty);
+    assert_eq!(
+        fx.closes.load(Ordering::SeqCst),
+        0,
+        "a clone is still alive"
+    );
+    drop(clone);
+    // Keep the session itself up, so only the channel close can be observed.
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while fx.closes.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "channel never closed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(conn);
 }

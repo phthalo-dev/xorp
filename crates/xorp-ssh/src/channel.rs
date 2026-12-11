@@ -206,17 +206,22 @@ async fn write_loop(
                     .window_change(size.cols.into(), size.rows.into(), 0, 0)
                     .await
                     .is_ok(),
-                None => {
-                    // Every PtyChannel was dropped: hang up.
-                    let _ = write.eof().await;
-                    let _ = write.close().await;
-                    false
-                }
+                // Every PtyChannel was dropped.
+                None => false,
             }
         };
-        tokio::select! {
-            _ = &mut stop => return,
-            keep_going = step => if !keep_going { return },
+        let keep_going = tokio::select! {
+            biased;
+            keep_going = step => keep_going,
+            _ = &mut stop => false,
+        };
+        if !keep_going {
+            break;
         }
     }
+    // Always hang up on the way out: covers the last handle being dropped
+    // whichever of `commands` or `stop` noticed first. Errors (the channel is
+    // already closed) are irrelevant.
+    let _ = write.eof().await;
+    let _ = write.close().await;
 }

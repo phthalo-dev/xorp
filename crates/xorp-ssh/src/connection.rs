@@ -20,16 +20,25 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const KEEPALIVE_MAX: usize = 3;
 /// Defaults tried after `HostSpec::identity_files`, relative to the home dir.
 const DEFAULT_IDENTITIES: [&str; 3] = [".ssh/id_ed25519", ".ssh/id_ecdsa", ".ssh/id_rsa"];
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConnectOptions {
     /// Offer the identities held by the agent at `$SSH_AUTH_SOCK` first.
     pub use_agent: bool,
+    /// After `HostSpec::identity_files`, also try `~/.ssh/id_{ed25519,ecdsa,rsa}`.
+    pub use_default_identities: bool,
+    /// Limit on TCP connect, handshake and authentication together.
+    pub connect_timeout: Duration,
 }
 
 impl Default for ConnectOptions {
     fn default() -> Self {
-        Self { use_agent: true }
+        Self {
+            use_agent: true,
+            use_default_identities: true,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+        }
     }
 }
 
@@ -99,7 +108,22 @@ impl SshConnection {
         Self::connect_with(spec, known_hosts, ConnectOptions::default()).await
     }
 
+    /// Errors with `Protocol("connection timed out")` once
+    /// `opts.connect_timeout` has passed.
     pub async fn connect_with(
+        spec: &HostSpec,
+        known_hosts: &Path,
+        opts: ConnectOptions,
+    ) -> Result<Self, SshError> {
+        tokio::time::timeout(
+            opts.connect_timeout,
+            Self::connect_untimed(spec, known_hosts, opts),
+        )
+        .await
+        .unwrap_or_else(|_| Err(SshError::Protocol("connection timed out".into())))
+    }
+
+    async fn connect_untimed(
         spec: &HostSpec,
         known_hosts: &Path,
         opts: ConnectOptions,
@@ -181,7 +205,7 @@ async fn authenticate(
         }
     }
 
-    for path in identity_paths(spec) {
+    for path in identity_paths(spec, opts.use_default_identities) {
         if !path.exists() {
             continue;
         }
@@ -229,9 +253,10 @@ async fn rsa_hash_for(
     cache.flatten()
 }
 
-/// `identity_files`, then the OpenSSH defaults, without duplicates.
-fn identity_paths(spec: &HostSpec) -> Vec<PathBuf> {
+/// `identity_files`, then (if wanted) the OpenSSH defaults, without duplicates.
+fn identity_paths(spec: &HostSpec, with_defaults: bool) -> Vec<PathBuf> {
     let defaults: Vec<PathBuf> = dirs::home_dir()
+        .filter(|_| with_defaults)
         .map(|home| DEFAULT_IDENTITIES.iter().map(|p| home.join(p)).collect())
         .unwrap_or_default();
     let mut out: Vec<PathBuf> = Vec::new();
