@@ -15,13 +15,14 @@
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::time::Duration;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, ModifiersChangedEvent,
-    MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement,
-    Pixels, Point, Render, ScrollEvent, Styled, Task, UTF16Selection, Window, canvas, div, point,
-    px, size,
+    App, AsyncWindowContext, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
+    EntityInputHandler, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    ModifiersChangedEvent, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Task, UTF16Selection,
+    Window, canvas, div, point, px, size,
 };
 use xorp_ssh::PtyChannel;
 use xorp_terminal::{
@@ -35,7 +36,7 @@ use super::input::{
     MouseRoute, WheelRoute, map_keystroke, mouse_route, term_mods, wheel_lines, wheel_route,
 };
 use super::layout::{CellMetrics, point_to_cell, size_for_bounds};
-use super::pump::{Batch, next_batch};
+use super::pump::{Batch, run_pump};
 use crate::keymap::{
     ClearScrollback, CloseFind, Copy, Find, FindNext, FindPrev, Paste, ScrollPageDown,
     ScrollPageUp, TERMINAL_CONTEXT, TERMINAL_FIND_CONTEXT,
@@ -106,16 +107,19 @@ impl TerminalView {
     pub fn new(channel: PtyChannel, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let events = channel.events.clone();
         let pump = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                let batch = next_batch(&events).await;
-                let closed = batch.closed.is_some();
-                let applied = this.update_in(cx, |view, window, cx| {
-                    view.apply_batch(batch, window, cx);
-                });
-                if closed || applied.is_err() {
-                    break;
-                }
-            }
+            let (apply_cx, yield_cx) = (cx.clone(), cx.clone());
+            run_pump(
+                &events,
+                move |batch| {
+                    let mut cx = apply_cx.clone();
+                    this.update_in(&mut cx, |view, window, cx| {
+                        view.apply_batch(batch, window, cx);
+                    })
+                    .is_ok()
+                },
+                move || yield_to_ui(yield_cx.clone()),
+            )
+            .await;
         });
         Self {
             model: TerminalModel::new(INITIAL_SIZE, SCROLLBACK_LINES),
@@ -545,6 +549,32 @@ impl TerminalView {
             size(g.metrics.width, g.metrics.height),
         ))
     }
+}
+
+/// Upper bound on the wait for a frame, so output keeps flowing while the
+/// window is hidden and the display link is paused.
+const FRAME_WAIT_FALLBACK: Duration = Duration::from_millis(16);
+
+/// Wait until the next frame has started (so the batch just applied gets
+/// painted, and input queued meanwhile is handled), or `FRAME_WAIT_FALLBACK`,
+/// whichever comes first. Paces the pump at the display rate during a flood.
+async fn yield_to_ui(mut cx: AsyncWindowContext) {
+    let (tx, rx) = async_channel::bounded::<()>(1);
+    let frame_tx = tx.clone();
+    let scheduled = cx.update(|window, _| {
+        window.on_next_frame(move |_, _| {
+            let _ = frame_tx.try_send(());
+        });
+    });
+    if scheduled.is_err() {
+        return; // window gone; the next apply fails and stops the pump
+    }
+    let timer = cx.background_executor().timer(FRAME_WAIT_FALLBACK);
+    let _fallback = cx.background_executor().spawn(async move {
+        timer.await;
+        let _ = tx.try_send(());
+    });
+    let _ = rx.recv().await;
 }
 
 impl Focusable for TerminalView {

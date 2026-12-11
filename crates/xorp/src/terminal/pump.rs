@@ -1,28 +1,41 @@
-//! Output pump batching: one UI update per burst of PTY output.
+//! Output pump batching: one UI update per burst of PTY output, with a yield
+//! to the UI between updates so a flood cannot starve input and painting.
+
+use std::future::Future;
 
 use async_channel::{Receiver, TryRecvError};
 use xorp_ssh::PtyEvent;
 
 const SESSION_ENDED: &str = "session ended";
 
+/// Soft cap on one batch. Draining stops after the chunk that reaches it
+/// (chunks are never split); the rest stays queued for the next batch.
+pub const MAX_BATCH_BYTES: usize = 1 << 20;
+
 /// Everything that arrived since the last batch.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Batch {
-    /// All pending output, in order.
+    /// Pending output, in order.
     pub data: Vec<u8>,
     /// Set once the session is over, with the reason to show.
     pub closed: Option<String>,
 }
 
-/// Wait for the next event, then drain every chunk already queued behind it
-/// without waiting again, so a flood of output costs one model update and
-/// one repaint rather than one per chunk. Stops at the close event.
+/// Wait for the next event, then drain the chunks already queued behind it
+/// without waiting again (up to `MAX_BATCH_BYTES`), so a flood of output
+/// costs one model update and one repaint per batch rather than per chunk.
+/// Stops at the close event, which is always reported after earlier data.
 pub async fn next_batch(rx: &Receiver<PtyEvent>) -> Batch {
     let mut batch = Batch::default();
     let mut event = rx.recv().await.ok();
     loop {
         match event {
-            Some(PtyEvent::Data(bytes)) => batch.data.extend_from_slice(&bytes),
+            Some(PtyEvent::Data(bytes)) => {
+                batch.data.extend_from_slice(&bytes);
+                if batch.data.len() >= MAX_BATCH_BYTES {
+                    return batch;
+                }
+            }
             Some(PtyEvent::Closed { reason, .. }) => {
                 batch.closed = Some(reason.unwrap_or_else(|| SESSION_ENDED.into()));
                 return batch;
@@ -38,6 +51,26 @@ pub async fn next_batch(rx: &Receiver<PtyEvent>) -> Batch {
             Err(TryRecvError::Empty) => return batch,
             Err(TryRecvError::Closed) => None,
         };
+    }
+}
+
+/// The pump loop: batch, `apply` (returns `false` once the consumer is
+/// gone), then await `yield_to_ui` before the next batch. `recv` resolves
+/// immediately while output is queued and the GPUI executor has no
+/// cooperative budget, so without the yield a flood would never let a frame
+/// or an input event through.
+pub async fn run_pump<Y: Future<Output = ()>>(
+    rx: &Receiver<PtyEvent>,
+    mut apply: impl FnMut(Batch) -> bool,
+    mut yield_to_ui: impl FnMut() -> Y,
+) {
+    loop {
+        let batch = next_batch(rx).await;
+        let closed = batch.closed.is_some();
+        if !apply(batch) || closed {
+            return;
+        }
+        yield_to_ui().await;
     }
 }
 
@@ -119,5 +152,92 @@ mod tests {
             tx.send(data("late")).await.unwrap();
         });
         assert_eq!(rt.block_on(next_batch(&rx)).data, b"late");
+    }
+
+    #[test]
+    fn next_batch_respects_byte_cap() {
+        const CHUNK: usize = 64 * 1024;
+        let chunks = 3 * MAX_BATCH_BYTES / CHUNK;
+        let (tx, rx) = async_channel::unbounded();
+        for i in 0..chunks {
+            tx.try_send(PtyEvent::Data(vec![i as u8; CHUNK])).unwrap();
+        }
+        let mut seen = Vec::new();
+        while seen.len() < chunks * CHUNK {
+            let batch = block_on(next_batch(&rx));
+            assert!(!batch.data.is_empty());
+            assert!(batch.data.len() <= MAX_BATCH_BYTES + CHUNK);
+            assert_eq!(batch.data.len() % CHUNK, 0, "a chunk was split");
+            seen.extend(batch.data);
+        }
+        assert!(rx.is_empty());
+        let expected: Vec<u8> = (0..chunks).flat_map(|i| vec![i as u8; CHUNK]).collect();
+        assert!(seen == expected, "chunks reordered or lost");
+    }
+
+    #[test]
+    fn next_batch_keeps_order_and_closed_last() {
+        let (tx, rx) = async_channel::unbounded();
+        let big = vec![b'x'; MAX_BATCH_BYTES];
+        tx.try_send(PtyEvent::Data(big.clone())).unwrap();
+        tx.try_send(data("tail")).unwrap();
+        tx.try_send(PtyEvent::Closed {
+            exit_status: Some(0),
+            reason: None,
+        })
+        .unwrap();
+        let first = block_on(next_batch(&rx));
+        assert_eq!(first.data, big);
+        assert_eq!(first.closed, None, "close jumped ahead of queued data");
+        let second = block_on(next_batch(&rx));
+        assert_eq!(second.data, b"tail");
+        assert_eq!(second.closed.as_deref(), Some(SESSION_ENDED));
+    }
+
+    #[test]
+    fn pump_yields_between_batches_under_continuous_output() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (tx, rx) = async_channel::bounded(256);
+        let stop = Arc::new(AtomicBool::new(false));
+        let producer = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    if tx.send_blocking(data("y\n")).is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let (apply_log, yield_log) = (log.clone(), log.clone());
+        block_on(run_pump(
+            &rx,
+            move |batch| {
+                assert!(!batch.data.is_empty());
+                apply_log.borrow_mut().push("apply");
+                apply_log.borrow().len() < 41
+            },
+            move || {
+                yield_log.borrow_mut().push("yield");
+                async {}
+            },
+        ));
+        stop.store(true, Ordering::Relaxed);
+        drop(rx);
+        producer.join().unwrap();
+        let log = log.borrow();
+        // 21 batches applied (the last one stops the pump), a yield between each.
+        assert_eq!(log.len(), 41);
+        assert!(
+            log.iter()
+                .enumerate()
+                .all(|(i, e)| *e == if i % 2 == 0 { "apply" } else { "yield" }),
+            "{log:?}"
+        );
     }
 }
