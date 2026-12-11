@@ -6804,6 +6804,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "xorp-tmux"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "y4m"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

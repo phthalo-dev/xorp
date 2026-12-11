@@ -1,0 +1,12 @@
+# tmux 3.8a
+%begin 1797029885 313 0
+%end 1797029885 313 0
+%sessions-changed
+%session-changed $0 xorp
+%window-renamed @0 tmux
+%output %0 \033[?1034h$ 
+%begin 1797029886 315 1
+parse error: unknown command: no-such-command
+%error 1797029886 315 1
+%window-renamed @0 bash
+%exit
