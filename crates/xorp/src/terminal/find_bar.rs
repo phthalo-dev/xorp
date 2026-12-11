@@ -7,6 +7,13 @@ use xorp_terminal::SearchMatch;
 
 use crate::theme::TerminalTheme;
 
+/// Direction to step through matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Toward {
+    Older,
+    Newer,
+}
+
 #[derive(Debug, Default)]
 pub struct FindState {
     pub query: String,
@@ -34,18 +41,19 @@ impl FindState {
         self.matches = matches;
     }
 
-    /// Move to the next (newer, `forward`) or previous match, wrapping.
-    pub fn step(&mut self, forward: bool) -> Option<SearchMatch> {
+    /// Move one match toward older or newer output, wrapping. Matches are
+    /// kept oldest first, so older is a lower index.
+    pub fn step(&mut self, toward: Toward) -> Option<SearchMatch> {
         let n = self.matches.len();
         if n == 0 {
             self.current = None;
             return None;
         }
-        let i = match (self.current, forward) {
-            (None, true) => 0,
-            (None, false) => n - 1,
-            (Some(i), true) => (i + 1) % n,
-            (Some(i), false) => (i + n - 1) % n,
+        let i = match (self.current, toward) {
+            (None, Toward::Older) => n - 1,
+            (None, Toward::Newer) => 0,
+            (Some(i), Toward::Older) => (i + n - 1) % n,
+            (Some(i), Toward::Newer) => (i + 1) % n,
         };
         self.current = Some(i);
         self.current()
@@ -113,12 +121,20 @@ mod tests {
     }
 
     #[test]
+    fn next_steps_toward_older_from_the_newest() {
+        let mut f = FindState::default();
+        f.set_matches(vec![m(-5), m(-1), m(3)]);
+        assert_eq!(f.step(Toward::Older), Some(m(-1)));
+        assert_eq!(f.step(Toward::Older), Some(m(-5)));
+    }
+
+    #[test]
     fn step_wraps_both_ways() {
         let mut f = FindState::default();
         f.set_matches(vec![m(-5), m(-1), m(3)]);
-        assert_eq!(f.step(true), Some(m(-5)));
-        assert_eq!(f.step(false), Some(m(3)));
-        assert_eq!(f.step(false), Some(m(-1)));
+        assert_eq!(f.step(Toward::Newer), Some(m(-5)));
+        assert_eq!(f.step(Toward::Older), Some(m(3)));
+        assert_eq!(f.step(Toward::Older), Some(m(-1)));
     }
 
     #[test]
@@ -127,7 +143,7 @@ mod tests {
         assert_eq!(f.status(), "");
         f.query = "zz".into();
         f.set_matches(vec![]);
-        assert_eq!(f.step(true), None);
+        assert_eq!(f.step(Toward::Older), None);
         assert_eq!(f.status(), "no matches");
     }
 
@@ -135,7 +151,7 @@ mod tests {
     fn refresh_keeps_the_same_match_or_clamps() {
         let mut f = FindState::default();
         f.set_matches(vec![m(-5), m(-1), m(3)]);
-        f.step(false);
+        f.step(Toward::Older);
         assert_eq!(f.current(), Some(m(-1)));
         f.refresh_matches(vec![m(-9), m(-5), m(-1), m(3)]);
         assert_eq!(f.current(), Some(m(-1)));

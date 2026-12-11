@@ -35,7 +35,7 @@ use xorp_terminal::{
 };
 
 use super::element::{TerminalElement, cell_metrics};
-use super::find_bar::{FindState, render_find_bar};
+use super::find_bar::{FindState, Toward, render_find_bar};
 use super::input::{
     MouseRoute, WheelRoute, map_keystroke, mouse_route, term_mods, wheel_lines, wheel_route,
 };
@@ -371,12 +371,15 @@ impl TerminalView {
         cx.notify();
     }
 
+    /// Enter / ⌘G: the next match up, toward older output (as in iTerm2 and
+    /// Terminal.app, since a new query starts at the newest).
     fn find_next(&mut self, _: &FindNext, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_find(true, cx);
+        self.step_find(Toward::Older, cx);
     }
 
+    /// ⇧Enter / ⇧⌘G: back down toward newer output.
     fn find_prev(&mut self, _: &FindPrev, _: &mut Window, cx: &mut Context<Self>) {
-        self.step_find(false, cx);
+        self.step_find(Toward::Newer, cx);
     }
 
     /// New query: search and jump to the newest match.
@@ -391,14 +394,14 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn step_find(&mut self, forward: bool, cx: &mut Context<Self>) {
+    fn step_find(&mut self, toward: Toward, cx: &mut Context<Self>) {
         let Some(find) = &mut self.find else {
             return;
         };
         // Output since the last search shifts rows; re-run before moving.
         let matches = self.model.search(&find.query);
         find.refresh_matches(matches);
-        let current = find.step(forward);
+        let current = find.step(toward);
         self.highlight(current);
         cx.notify();
     }
