@@ -11,3 +11,8 @@ xorp-ssh = { path = "../xorp-ssh" }
 tokio.workspace = true
 async-channel.workspace = true
 dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

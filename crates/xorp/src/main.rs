@@ -1,102 +1,72 @@
 use gpui::*;
 use gpui_platform::application;
-use xorp_ssh::{PtyChannel, SshConnection, SshError, resolve_host};
+use xorp_ssh::{HostSpec, PtyChannel};
 
+pub mod connect_view;
+pub mod host_key_prompt;
 pub mod keymap;
 pub mod runtime;
+pub mod session;
+pub mod settings;
 pub mod terminal;
+pub mod text_input;
 pub mod theme;
 
-use terminal::{INITIAL_SIZE, TerminalView};
-use theme::TerminalTheme;
+use connect_view::ConnectView;
+use terminal::TerminalView;
 
-const HOST_ENV: &str = "XORP_HOST";
-const NO_HOST_HINT: &str = "Set XORP_HOST=<host> to connect";
+const APP_TITLE: &str = "Xorp";
 
 enum Screen {
-    Message(SharedString),
+    Connect(Entity<ConnectView>),
     Terminal(Entity<TerminalView>),
 }
 
-/// Temporary root until Task 10's connect UI: connects to `$XORP_HOST` and
-/// shows the terminal, or a centered message.
+/// The window's root: the connect screen, then the terminal once connected.
 struct Root {
     screen: Screen,
-    _connect: Option<Task<()>>,
 }
 
 impl Root {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let host = std::env::var(HOST_ENV)
-            .ok()
-            .map(|h| h.trim().to_owned())
-            .filter(|h| !h.is_empty());
-        let Some(host) = host else {
-            eprintln!("xorp: {NO_HOST_HINT}");
-            return Self {
-                screen: Screen::Message(NO_HOST_HINT.into()),
-                _connect: None,
-            };
-        };
-
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let target = host.clone();
-        runtime::tokio().spawn(async move {
-            let _ = tx.send(open_session(&target).await);
-        });
-        let connecting = format!("Connecting to {host}…").into();
-        let connect = cx.spawn_in(window, async move |this, cx| {
-            let result = rx
-                .await
-                .unwrap_or_else(|_| Err(SshError::Protocol("connection task stopped".into())));
-            let _ = this.update_in(cx, |root, window, cx| {
-                root.screen = match result {
-                    Ok(channel) => {
-                        let view = cx.new(|cx| TerminalView::new(channel, window, cx));
-                        window.focus(&view.focus_handle(cx), cx);
-                        window.set_window_title(&host);
-                        Screen::Terminal(view)
-                    }
-                    Err(e) => {
-                        let message = format!("Could not connect to {host}: {e}");
-                        eprintln!("xorp: {message}");
-                        Screen::Message(message.into())
-                    }
-                };
-                cx.notify();
+        let root = cx.weak_entity();
+        let on_connected: connect_view::OnConnected =
+            Box::new(move |host, spec, channel, window, cx| {
+                let _ = root.update(cx, |root, cx| {
+                    root.show_terminal(host, spec, channel, window, cx);
+                });
             });
-        });
+        let connect =
+            cx.new(|cx| ConnectView::new(settings::settings_path(), on_connected, window, cx));
+        window.set_window_title(APP_TITLE);
         Self {
-            screen: Screen::Message(connecting),
-            _connect: Some(connect),
+            screen: Screen::Connect(connect),
         }
     }
-}
 
-async fn open_session(host: &str) -> Result<PtyChannel, SshError> {
-    let home = dirs::home_dir().ok_or_else(|| SshError::Config("no home directory".into()))?;
-    let spec = resolve_host(host, Some(&home.join(".ssh/config")))?;
-    let connection = SshConnection::connect(&spec, &home.join(".ssh/known_hosts")).await?;
-    connection.open_pty(INITIAL_SIZE, None).await
+    fn show_terminal(
+        &mut self,
+        host: String,
+        spec: HostSpec,
+        channel: PtyChannel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.set_window_title(&host);
+        let view = cx.new(|cx| TerminalView::new(channel, host, spec, window, cx));
+        window.focus(&view.focus_handle(cx), cx);
+        self.screen = Screen::Terminal(view);
+        cx.notify();
+    }
 }
 
 impl Render for Root {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        match &self.screen {
-            Screen::Terminal(view) => div().size_full().child(view.clone()),
-            Screen::Message(text) => {
-                let theme = TerminalTheme::default_dark();
-                div()
-                    .size_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .p(px(24.))
-                    .bg(theme.background)
-                    .text_color(theme.foreground)
-                    .child(text.clone())
-            }
-        }
+        let child: AnyView = match &self.screen {
+            Screen::Connect(view) => view.clone().into(),
+            Screen::Terminal(view) => view.clone().into(),
+        };
+        div().size_full().child(child)
     }
 }
 
@@ -108,7 +78,7 @@ fn main() {
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Xorp".into()),
+                    title: Some(APP_TITLE.into()),
                     ..Default::default()
                 }),
                 ..Default::default()

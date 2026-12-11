@@ -11,6 +11,10 @@
 //!
 //! Typed text arrives through `EntityInputHandler` (IME, dead keys); the
 //! key-down listener only encodes keys `map_keystroke` claims.
+//!
+//! When the session ends the last screen stays visible, dimmed, under a
+//! "Disconnected" banner. Reconnect (⌘R or the banner button) opens a new PTY
+//! to the same `HostSpec` and swaps in a fresh model and channel.
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -21,10 +25,10 @@ use gpui::{
     App, AsyncWindowContext, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
     EntityInputHandler, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
     ModifiersChangedEvent, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Task, UTF16Selection,
-    Window, canvas, div, point, px, size,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, StatefulInteractiveElement,
+    Styled, Task, UTF16Selection, Window, canvas, div, point, px, size,
 };
-use xorp_ssh::PtyChannel;
+use xorp_ssh::{HostSpec, PtyChannel};
 use xorp_terminal::{
     CellFlags, GridPoint, Key, Mods, MouseAction, MouseButton, SelectionKind, TermEvent, TermSize,
     TerminalModel, encode_key, encode_mouse, encode_paste, url_at,
@@ -38,16 +42,18 @@ use super::input::{
 use super::layout::{CellMetrics, point_to_cell, size_for_bounds};
 use super::pump::{Batch, run_pump};
 use crate::keymap::{
-    ClearScrollback, CloseFind, Copy, Find, FindNext, FindPrev, Paste, ScrollPageDown,
+    ClearScrollback, CloseFind, Copy, Find, FindNext, FindPrev, Paste, Reconnect, ScrollPageDown,
     ScrollPageUp, TERMINAL_CONTEXT, TERMINAL_FIND_CONTEXT,
 };
+use crate::session::{self, error_message};
 use crate::theme::TerminalTheme;
 
 /// Size the PTY is opened with; the first layout corrects it.
 pub const INITIAL_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
 const SCROLLBACK_LINES: usize = 10_000;
-const DEFAULT_TITLE: &str = "Xorp";
 const SESSION_ENDED: &str = "session ended";
+/// Opacity of the black veil over the screen while not connected.
+const DIM: f32 = 0.45;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalStatus {
@@ -82,6 +88,9 @@ struct HoverLink {
 }
 
 pub struct TerminalView {
+    /// The host as the user typed it, for messages and the window title.
+    host: String,
+    spec: HostSpec,
     model: TerminalModel,
     channel: Option<PtyChannel>,
     status: TerminalStatus,
@@ -101,27 +110,21 @@ pub struct TerminalView {
     /// IME composition in progress (not drawn in M1).
     marked_text: Option<String>,
     _pump: Task<()>,
+    _reconnect: Option<Task<()>>,
 }
 
 impl TerminalView {
-    pub fn new(channel: PtyChannel, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let events = channel.events.clone();
-        let pump = cx.spawn_in(window, async move |this, cx| {
-            let (apply_cx, yield_cx) = (cx.clone(), cx.clone());
-            run_pump(
-                &events,
-                move |batch| {
-                    let mut cx = apply_cx.clone();
-                    this.update_in(&mut cx, |view, window, cx| {
-                        view.apply_batch(batch, window, cx);
-                    })
-                    .is_ok()
-                },
-                move || yield_to_ui(yield_cx.clone()),
-            )
-            .await;
-        });
+    pub fn new(
+        channel: PtyChannel,
+        host: String,
+        spec: HostSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let pump = Self::start_pump(&channel, window, cx);
         Self {
+            host,
+            spec,
             model: TerminalModel::new(INITIAL_SIZE, SCROLLBACK_LINES),
             channel: Some(channel),
             status: TerminalStatus::Connected,
@@ -138,7 +141,73 @@ impl TerminalView {
             hover_link: None,
             marked_text: None,
             _pump: pump,
+            _reconnect: None,
         }
+    }
+
+    fn start_pump(channel: &PtyChannel, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let events = channel.events.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let (apply_cx, yield_cx) = (cx.clone(), cx.clone());
+            run_pump(
+                &events,
+                move |batch| {
+                    let mut cx = apply_cx.clone();
+                    this.update_in(&mut cx, |view, window, cx| {
+                        view.apply_batch(batch, window, cx);
+                    })
+                    .is_ok()
+                },
+                move || yield_to_ui(yield_cx.clone()),
+            )
+            .await;
+        })
+    }
+
+    pub fn status(&self) -> &TerminalStatus {
+        &self.status
+    }
+
+    fn reconnect(&mut self, _: &Reconnect, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_reconnect(window, cx);
+    }
+
+    /// Only from `Disconnected`; shows `Connecting` until the attempt ends.
+    fn start_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.status, TerminalStatus::Disconnected(_)) {
+            return;
+        }
+        let open = session::spawn_open(self.spec.clone(), self.size);
+        self._reconnect = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = open.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view._reconnect = None;
+                match result {
+                    Ok(channel) => view.attach(channel, window, cx),
+                    Err(e) => {
+                        let message = error_message(&e, &view.host);
+                        view.set_status(TerminalStatus::Disconnected(message), cx);
+                    }
+                }
+            });
+        }));
+        self.set_status(TerminalStatus::Connecting, cx);
+    }
+
+    /// A fresh model and pump for a new channel, at the current grid size.
+    fn attach(&mut self, channel: PtyChannel, window: &mut Window, cx: &mut Context<Self>) {
+        self._pump = Self::start_pump(&channel, window, cx);
+        self.model = TerminalModel::new(self.size, SCROLLBACK_LINES);
+        channel.resize(self.size);
+        self.channel = Some(channel);
+        self.find = None;
+        self.drag = None;
+        self.hover_link = None;
+        self.marked_text = None;
+        self.wheel_accum = 0.;
+        self.title = None;
+        window.set_window_title(&self.host);
+        self.set_status(TerminalStatus::Connected, cx);
     }
 
     pub fn set_status(&mut self, s: TerminalStatus, cx: &mut Context<Self>) {
@@ -163,7 +232,7 @@ impl TerminalView {
                     self.title = Some(title);
                 }
                 TermEvent::ResetTitle => {
-                    window.set_window_title(DEFAULT_TITLE);
+                    window.set_window_title(&self.host);
                     self.title = None;
                 }
                 TermEvent::Bell => {}
@@ -733,11 +802,19 @@ impl Render for TerminalView {
         .left_0()
         .size_full();
 
-        let status = match &self.status {
-            TerminalStatus::Connected => None,
-            TerminalStatus::Connecting => Some("Connecting…".to_string()),
-            TerminalStatus::Disconnected(reason) => Some(format!("Disconnected: {reason}")),
+        let (status, can_reconnect) = match &self.status {
+            TerminalStatus::Connected => (None, false),
+            TerminalStatus::Connecting => (Some("Connecting…".to_string()), false),
+            TerminalStatus::Disconnected(reason) => (Some(format!("Disconnected: {reason}")), true),
         };
+        let veil = status.is_some().then(|| {
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .bg(gpui::black().opacity(DIM))
+        });
 
         div()
             .relative()
@@ -755,6 +832,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::clear_scrollback))
             .on_action(cx.listener(Self::scroll_page_up))
             .on_action(cx.listener(Self::scroll_page_down))
+            .on_action(cx.listener(Self::reconnect))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_down(GpuiMouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -768,23 +846,50 @@ impl Render for TerminalView {
             .on_scroll(cx.listener(Self::on_scroll))
             .child(TerminalElement::new(snapshot, self.theme.clone(), focused))
             .child(layout)
+            .children(veil)
             .children(
                 self.find
                     .as_ref()
                     .map(|find| render_find_bar(find, &self.theme)),
             )
             .children(status.map(|text| {
+                let button = can_reconnect.then(|| {
+                    div()
+                        .id("reconnect")
+                        .flex_none()
+                        .px(px(10.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .bg(self.theme.ansi[4].opacity(0.45))
+                        .text_color(self.theme.ansi[15])
+                        .cursor_pointer()
+                        .child("Reconnect ⌘R")
+                        // Keep the press from starting a selection underneath.
+                        .on_mouse_down(GpuiMouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.start_reconnect(window, cx);
+                        }))
+                });
                 div()
                     .absolute()
                     .bottom_0()
                     .left_0()
                     .right_0()
                     .px(px(10.))
-                    .py(px(4.))
+                    .py(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
                     .bg(self.theme.selection)
                     .text_color(self.theme.foreground)
                     .text_size(px(13.))
-                    .child(text)
+                    .cursor(CursorStyle::Arrow)
+                    .child(
+                        div()
+                            .flex_1()
+                            .children(text.lines().map(|l| div().child(l.to_owned()))),
+                    )
+                    .children(button)
             }))
     }
 }
