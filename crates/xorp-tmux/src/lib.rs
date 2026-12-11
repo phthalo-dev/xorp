@@ -1,9 +1,14 @@
 //! tmux control-mode client pieces for Xorp. No GPUI, tokio or SSH here: bytes
 //! in, events out, command strings out.
 
+pub mod command;
 pub mod layout;
 pub mod protocol;
 
+pub use command::{
+    Axis, SEND_KEYS_CHUNK, capture_pane, kill_pane, list_panes, list_windows, new_window, quote,
+    refresh_client_size, resize_pane, select_pane, send_keys, set_window_size_latest, split_window,
+};
 pub use layout::{Divider, LayoutError, LayoutNode, Rect, parse_layout};
 
 pub use protocol::{
