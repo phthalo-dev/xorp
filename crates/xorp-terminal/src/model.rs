@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Boundary, Column, Direction, Point, Side};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::search::{RegexIter, RegexSearch};
@@ -212,6 +212,45 @@ impl TerminalModel {
         self.term.scroll_display(Scroll::Delta(target - offset));
     }
 
+    /// Plain text of one row (0 = top of the live screen, negative =
+    /// scrollback). Wide-char spacer cells and zero-width marks are skipped and
+    /// trailing blanks trimmed; out-of-range rows give an empty string.
+    pub fn line_text(&self, row: i32) -> String {
+        let Some(cells) = self.row_cells(row) else {
+            return String::new();
+        };
+        let mut s: String = cells
+            .iter()
+            .filter(|c| !is_spacer(c))
+            .map(|c| c.c)
+            .collect();
+        s.truncate(s.trim_end_matches(' ').len());
+        s
+    }
+
+    /// Map a grid column to the char index into `line_text(row)`. A column on
+    /// the spacer half of a wide char maps to that char.
+    pub fn col_to_char_index(&self, row: i32, col: u16) -> usize {
+        let Some(cells) = self.row_cells(row) else {
+            return col as usize;
+        };
+        let col = col as usize;
+        let before = cells.iter().take(col).filter(|c| !is_spacer(c)).count();
+        match cells.get(col) {
+            Some(c) if is_spacer(c) => before.saturating_sub(1),
+            _ => before,
+        }
+    }
+
+    fn row_cells(&self, row: i32) -> Option<Vec<&Cell>> {
+        let grid = self.term.grid();
+        if row < self.term.topmost_line().0 || row > self.term.bottommost_line().0 {
+            return None;
+        }
+        let line = &grid[Line(row)];
+        Some((0..grid.columns()).map(|c| &line[Column(c)]).collect())
+    }
+
     fn clamp(&self, p: GridPoint) -> Point {
         let mut pt = p.to_point();
         pt.line = pt.line.grid_clamp(&self.term, Boundary::Grid);
@@ -252,6 +291,11 @@ impl TerminalModel {
             })
             .collect()
     }
+}
+
+fn is_spacer(c: &Cell) -> bool {
+    c.flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
 }
 
 fn regex_escape(s: &str) -> String {
