@@ -1,0 +1,248 @@
+//! Parser for tmux layout strings (`%layout-change` payloads) and divider
+//! geometry. Pure data: no GPUI, no I/O.
+
+use crate::protocol::PaneId;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LayoutNode {
+    Pane {
+        pane: PaneId,
+        rect: Rect,
+    },
+    /// `{...}`: children side by side.
+    Row {
+        rect: Rect,
+        children: Vec<LayoutNode>,
+    },
+    /// `[...]`: children stacked.
+    Column {
+        rect: Rect,
+        children: Vec<LayoutNode>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Divider {
+    pub vertical: bool,
+    pub at: u16,
+    pub from: u16,
+    pub to: u16,
+    /// Resize target: the pane left of / above the divider.
+    pub before: PaneId,
+}
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum LayoutError {
+    #[error("unexpected end of layout string")]
+    Eof,
+    #[error("unexpected {found:?} at offset {at}, expected {expected}")]
+    Unexpected {
+        at: usize,
+        found: char,
+        expected: &'static str,
+    },
+    #[error("number out of range at offset {0}")]
+    Number(usize),
+    #[error("trailing input at offset {0}")]
+    Trailing(usize),
+}
+
+pub fn parse_layout(s: &str) -> Result<LayoutNode, LayoutError> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    let start = if b.len() > 5 && b[4] == b',' && b[..4].iter().all(u8::is_ascii_hexdigit) {
+        5
+    } else {
+        0
+    };
+    let mut p = Parser { s: b, i: start };
+    let node = p.node()?;
+    if p.i != b.len() {
+        return Err(LayoutError::Trailing(p.i));
+    }
+    Ok(node)
+}
+
+struct Parser<'a> {
+    s: &'a [u8],
+    i: usize,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> Option<u8> {
+        self.s.get(self.i).copied()
+    }
+
+    fn expect(&mut self, c: u8, expected: &'static str) -> Result<(), LayoutError> {
+        match self.peek() {
+            Some(x) if x == c => {
+                self.i += 1;
+                Ok(())
+            }
+            Some(x) => Err(LayoutError::Unexpected {
+                at: self.i,
+                found: x as char,
+                expected,
+            }),
+            None => Err(LayoutError::Eof),
+        }
+    }
+
+    fn num<T: TryFrom<u64>>(&mut self) -> Result<T, LayoutError> {
+        let start = self.i;
+        let mut v: u64 = 0;
+        while let Some(c @ b'0'..=b'9') = self.peek() {
+            v = v
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(u64::from(c - b'0')))
+                .ok_or(LayoutError::Number(start))?;
+            self.i += 1;
+        }
+        if self.i == start {
+            return Err(match self.peek() {
+                Some(x) => LayoutError::Unexpected {
+                    at: start,
+                    found: x as char,
+                    expected: "a number",
+                },
+                None => LayoutError::Eof,
+            });
+        }
+        T::try_from(v).map_err(|_| LayoutError::Number(start))
+    }
+
+    fn node(&mut self) -> Result<LayoutNode, LayoutError> {
+        let width = self.num()?;
+        self.expect(b'x', "'x'")?;
+        let height = self.num()?;
+        self.expect(b',', "','")?;
+        let x = self.num()?;
+        self.expect(b',', "','")?;
+        let y = self.num()?;
+        let rect = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        match self.peek() {
+            Some(b',') => {
+                self.i += 1;
+                let id: u32 = self.num()?;
+                Ok(LayoutNode::Pane {
+                    pane: PaneId(id),
+                    rect,
+                })
+            }
+            Some(open @ (b'{' | b'[')) => {
+                self.i += 1;
+                let close = if open == b'{' { b'}' } else { b']' };
+                let mut children = vec![self.node()?];
+                while self.peek() == Some(b',') {
+                    self.i += 1;
+                    children.push(self.node()?);
+                }
+                self.expect(close, "closing bracket")?;
+                Ok(if open == b'{' {
+                    LayoutNode::Row { rect, children }
+                } else {
+                    LayoutNode::Column { rect, children }
+                })
+            }
+            Some(x) => Err(LayoutError::Unexpected {
+                at: self.i,
+                found: x as char,
+                expected: "',', '{' or '['",
+            }),
+            None => Err(LayoutError::Eof),
+        }
+    }
+}
+
+impl LayoutNode {
+    pub fn rect(&self) -> Rect {
+        match self {
+            LayoutNode::Pane { rect, .. }
+            | LayoutNode::Row { rect, .. }
+            | LayoutNode::Column { rect, .. } => *rect,
+        }
+    }
+
+    /// Panes in layout order.
+    pub fn panes(&self) -> Vec<(PaneId, Rect)> {
+        let mut out = Vec::new();
+        self.collect_panes(&mut out);
+        out
+    }
+
+    fn collect_panes(&self, out: &mut Vec<(PaneId, Rect)>) {
+        match self {
+            LayoutNode::Pane { pane, rect } => out.push((*pane, *rect)),
+            LayoutNode::Row { children, .. } | LayoutNode::Column { children, .. } => {
+                for c in children {
+                    c.collect_panes(out);
+                }
+            }
+        }
+    }
+
+    pub fn size(&self) -> (u16, u16) {
+        let r = self.rect();
+        (r.width, r.height)
+    }
+
+    pub fn dividers(&self) -> Vec<Divider> {
+        let mut out = Vec::new();
+        self.collect_dividers(&mut out);
+        out
+    }
+
+    fn collect_dividers(&self, out: &mut Vec<Divider>) {
+        let (rect, children, vertical) = match self {
+            LayoutNode::Pane { .. } => return,
+            LayoutNode::Row { rect, children } => (*rect, children, true),
+            LayoutNode::Column { rect, children } => (*rect, children, false),
+        };
+        for pair in children.windows(2) {
+            let prev = pair[0].rect();
+            let (at, from, to) = if vertical {
+                (prev.x + prev.width, rect.y, rect.y + rect.height)
+            } else {
+                (prev.y + prev.height, rect.x, rect.x + rect.width)
+            };
+            let panes = pair[0].panes();
+            let touches = |r: &Rect| {
+                if vertical {
+                    r.x + r.width == at
+                } else {
+                    r.y + r.height == at
+                }
+            };
+            let before = panes
+                .iter()
+                .find(|(_, r)| touches(r))
+                .or(panes.last())
+                .map(|(id, _)| *id);
+            if let Some(before) = before {
+                out.push(Divider {
+                    vertical,
+                    at,
+                    from,
+                    to,
+                    before,
+                });
+            }
+        }
+        for c in children {
+            c.collect_dividers(out);
+        }
+    }
+}
