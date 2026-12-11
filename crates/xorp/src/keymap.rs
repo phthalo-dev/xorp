@@ -6,6 +6,10 @@ use gpui::{App, KeyBinding, actions};
 pub const TERMINAL_CONTEXT: &str = "Terminal";
 /// Key context of a `TerminalView` whose find bar is open.
 pub const TERMINAL_FIND_CONTEXT: &str = "Terminal FindBar";
+/// Binding predicate matching [`TERMINAL_FIND_CONTEXT`]. A context lists
+/// identifiers with spaces but a predicate needs `&&` (a space would parse as
+/// an error), so the two strings differ; a test keeps them in step.
+const TERMINAL_FIND_PREDICATE: &str = "Terminal && FindBar";
 /// Key context of the connect screen.
 pub const CONNECT_CONTEXT: &str = "Connect";
 /// Key context of the single-line text input.
@@ -53,7 +57,7 @@ actions!(host_key_prompt, [CancelPrompt, FocusNext, FocusPrev]);
 
 pub fn bind_keys(cx: &mut App) {
     let terminal = Some(TERMINAL_CONTEXT);
-    let find_bar = Some("Terminal && FindBar");
+    let find_bar = Some(TERMINAL_FIND_PREDICATE);
     let input = Some(TEXT_INPUT_CONTEXT);
     let connect = Some(CONNECT_CONTEXT);
     let prompt = Some(HOST_KEY_PROMPT_CONTEXT);
@@ -92,4 +96,19 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("tab", FocusNext, prompt),
         KeyBinding::new("shift-tab", FocusPrev, prompt),
     ]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{KeyBindingContextPredicate, KeyContext};
+
+    #[test]
+    fn find_predicate_matches_find_context_only() {
+        let pred = KeyBindingContextPredicate::parse(TERMINAL_FIND_PREDICATE).unwrap();
+        let find = KeyContext::parse(TERMINAL_FIND_CONTEXT).unwrap();
+        let plain = KeyContext::parse(TERMINAL_CONTEXT).unwrap();
+        assert!(pred.eval(&[find]));
+        assert!(!pred.eval(&[plain]));
+    }
 }
