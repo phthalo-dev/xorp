@@ -100,3 +100,72 @@ fn snapshot_marks_selected_cells_and_clear_removes_them() {
     assert_eq!(m.selection_text(), None);
     assert!(m.snapshot().rows[0].iter().all(|c| !c.selected));
 }
+
+#[test]
+fn backward_drag_same_row() {
+    let mut m = model(20, 3);
+    m.advance(b"hello world");
+    m.start_selection(gp(4, 0), SelectionKind::Simple);
+    m.extend_selection(gp(0, 0));
+    assert_eq!(m.selection_text(), Some("hello".to_string()));
+}
+
+#[test]
+fn backward_drag_across_rows() {
+    let mut m = model(10, 3);
+    m.advance(b"hello\r\nworld");
+    m.start_selection(gp(4, 1), SelectionKind::Simple);
+    m.extend_selection(gp(0, 0));
+    assert_eq!(m.selection_text(), Some("hello\nworld".to_string()));
+}
+
+#[test]
+fn backward_drag_ending_on_wide_char() {
+    let mut m = model(10, 3);
+    m.advance("a界b".as_bytes());
+    m.start_selection(gp(3, 0), SelectionKind::Simple);
+    m.extend_selection(gp(1, 0));
+    assert_eq!(m.selection_text(), Some("界b".to_string()));
+}
+
+#[test]
+fn forward_then_backward_past_anchor() {
+    let mut m = model(20, 3);
+    m.advance(b"hello world");
+    m.start_selection(gp(4, 0), SelectionKind::Simple);
+    m.extend_selection(gp(8, 0));
+    assert_eq!(m.selection_text(), Some("o wor".to_string()));
+    m.extend_selection(gp(1, 0));
+    assert_eq!(m.selection_text(), Some("ello".to_string()));
+    m.extend_selection(gp(4, 0));
+    assert_eq!(m.selection_text(), Some("o".to_string()));
+}
+
+#[test]
+fn backward_word_selection_covers_both_words() {
+    let mut m = model(20, 3);
+    m.advance(b"foo bar baz");
+    m.start_selection(gp(9, 0), SelectionKind::Word);
+    m.extend_selection(gp(5, 0));
+    assert_eq!(m.selection_text(), Some("bar baz".to_string()));
+}
+
+#[test]
+fn backward_line_selection_covers_both_lines() {
+    let mut m = model(10, 3);
+    m.advance(b"one\r\ntwo");
+    m.start_selection(gp(1, 1), SelectionKind::Line);
+    m.extend_selection(gp(2, 0));
+    assert_eq!(m.selection_text(), Some("one\ntwo\n".to_string()));
+}
+
+#[test]
+fn backward_drag_after_output_scrolls_anchor() {
+    let mut m = model(10, 3);
+    m.advance(b"hello");
+    m.start_selection(gp(4, 0), SelectionKind::Simple);
+    m.advance(b"\r\none\r\ntwo\r\nsix");
+    // "hello" is now row -1; the anchor moved with it.
+    m.extend_selection(gp(1, -1));
+    assert_eq!(m.selection_text(), Some("ello".to_string()));
+}

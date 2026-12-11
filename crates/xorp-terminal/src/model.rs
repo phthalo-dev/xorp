@@ -172,11 +172,17 @@ impl TerminalModel {
         self.term.selection = Some(Selection::new(ty, self.clamp(at), Side::Left));
     }
 
-    /// Extend the selection to `to`, inclusive of that cell.
+    /// Extend the selection to `to`, inclusive of that cell and of the anchor
+    /// cell, in either direction.
     pub fn extend_selection(&mut self, to: GridPoint) {
         let to = self.clamp(to);
         if let Some(sel) = self.term.selection.as_mut() {
             sel.update(to, Side::Right);
+            // Re-side both ends by their order: Left/Right when dragging
+            // forward, Right/Left when dragging back past the anchor. This
+            // keeps the anchor alacritty already tracks (and rotates as output
+            // scrolls) rather than a copy of it that would go stale.
+            sel.include_all();
         }
     }
 
