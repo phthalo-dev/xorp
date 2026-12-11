@@ -1,0 +1,10 @@
+[package]
+name = "xorp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+xorp-terminal = { path = "../xorp-terminal" }
+xorp-ssh = { path = "../xorp-ssh" }
