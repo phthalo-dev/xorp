@@ -58,7 +58,10 @@ fn dsr_produces_pty_write() {
     let mut m = model(10, 3);
     m.advance(b"\x1b[6n");
     let ev = m.take_events();
-    assert!(ev.iter().any(|e| matches!(e, TermEvent::PtyWrite(b) if b.starts_with(b"\x1b["))));
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, TermEvent::PtyWrite(b) if b.starts_with(b"\x1b[")))
+    );
 }
 
 #[test]
@@ -81,13 +84,22 @@ fn hidden_cursor_reports_none() {
 #[test]
 #[ignore = "throughput; run with --release"]
 fn large_output_throughput() {
-    let mut m = TerminalModel::new(TermSize { cols: 120, rows: 40 }, 10_000);
+    let mut m = TerminalModel::new(
+        TermSize {
+            cols: 120,
+            rows: 40,
+        },
+        10_000,
+    );
     let mut data = Vec::new();
     let mut i = 0u32;
     while data.len() < 5 * 1024 * 1024 {
         data.extend_from_slice(
-            format!("\x1b[3{}mline {i} the quick brown fox jumps over the lazy dog\x1b[0m\r\n", i % 8)
-                .as_bytes(),
+            format!(
+                "\x1b[3{}mline {i} the quick brown fox jumps over the lazy dog\x1b[0m\r\n",
+                i % 8
+            )
+            .as_bytes(),
         );
         i += 1;
     }

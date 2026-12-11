@@ -18,7 +18,10 @@ impl GridPoint {
     }
 
     pub(crate) fn from_point(p: Point) -> Self {
-        Self { col: p.column.0 as u16, row: p.line.0 }
+        Self {
+            col: p.column.0 as u16,
+            row: p.line.0,
+        }
     }
 }
 

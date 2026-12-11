@@ -6,6 +6,6 @@ mod selection;
 mod snapshot;
 
 pub use model::{MouseMode, TermEvent, TermMode, TermSize, TerminalModel};
-pub use snapshot::{CellFlags, GridSnapshot, SnapshotCell, TermColor};
 pub use search::SearchMatch;
 pub use selection::{GridPoint, SelectionKind};
+pub use snapshot::{CellFlags, GridSnapshot, SnapshotCell, TermColor};

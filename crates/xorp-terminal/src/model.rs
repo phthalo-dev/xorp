@@ -4,8 +4,8 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Boundary, Column, Direction, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::search::{RegexIter, RegexSearch};
 use alacritty_terminal::term::{Config, Term, TermMode as AlacMode};
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Processor};
 
@@ -82,7 +82,11 @@ impl TerminalModel {
             semantic_escape_chars: WORD_SEPARATORS.to_owned(),
             ..Config::default()
         };
-        Self { term: Term::new(config, &size, proxy), processor: Processor::new(), events }
+        Self {
+            term: Term::new(config, &size, proxy),
+            processor: Processor::new(),
+            events,
+        }
     }
 
     pub fn advance(&mut self, bytes: &[u8]) {
@@ -112,7 +116,9 @@ impl TerminalModel {
         let mut out = vec![vec![blank; cols]; rows];
         for indexed in grid.display_iter() {
             let line = indexed.point.line.0 + offset as i32;
-            let (Ok(y), x) = (usize::try_from(line), indexed.point.column.0) else { continue };
+            let (Ok(y), x) = (usize::try_from(line), indexed.point.column.0) else {
+                continue;
+            };
             if y < rows && x < cols {
                 out[y][x] = convert_cell(indexed.cell);
                 out[y][x].selected = selection.is_some_and(|r| r.contains(indexed.point));
@@ -130,7 +136,10 @@ impl TerminalModel {
         };
 
         GridSnapshot {
-            size: TermSize { cols: cols as u16, rows: rows as u16 },
+            size: TermSize {
+                cols: cols as u16,
+                rows: rows as u16,
+            },
             rows: out,
             cursor,
             display_offset: offset,
@@ -178,7 +187,9 @@ impl TerminalModel {
             return Vec::new();
         }
         // RegexSearch applies the smart-case rule itself.
-        let Ok(mut regex) = RegexSearch::new(&regex_escape(query)) else { return Vec::new() };
+        let Ok(mut regex) = RegexSearch::new(&regex_escape(query)) else {
+            return Vec::new();
+        };
         let start = Point::new(self.term.topmost_line(), Column(0));
         let end = Point::new(self.term.bottommost_line(), self.term.last_column());
         RegexIter::new(start, end, Direction::Right, &self.term, &mut regex)
@@ -273,7 +284,10 @@ fn convert_cell(cell: &Cell) -> SnapshotCell {
             flags |= dst;
         }
     }
-    let zerowidth = cell.zerowidth().filter(|z| !z.is_empty()).map(|z| z.iter().collect());
+    let zerowidth = cell
+        .zerowidth()
+        .filter(|z| !z.is_empty())
+        .map(|z| z.iter().collect());
     SnapshotCell {
         ch: cell.c,
         zerowidth,
