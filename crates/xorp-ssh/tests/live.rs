@@ -14,8 +14,12 @@ fn ssh_dir() -> PathBuf {
     dirs::home_dir().expect("home dir").join(".ssh")
 }
 
+/// The host to test against, or `None` (and a note on stderr) to skip.
 fn target() -> Option<HostSpec> {
-    let host = std::env::var("XORP_TEST_SSH_HOST").ok()?;
+    let Ok(host) = std::env::var("XORP_TEST_SSH_HOST") else {
+        eprintln!("skipped: XORP_TEST_SSH_HOST not set");
+        return None;
+    };
     Some(resolve_host(&host, Some(&ssh_dir().join("config"))).expect("resolve host"))
 }
 

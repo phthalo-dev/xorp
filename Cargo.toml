@@ -24,3 +24,8 @@ tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 async-channel = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Optimise dependencies (alacritty, russh, gpui) in dev builds so `cargo run`
+# flood checks reflect real performance; workspace crates stay quick to build.
+[profile.dev.package."*"]
+opt-level = 2
