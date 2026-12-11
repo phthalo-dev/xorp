@@ -101,23 +101,33 @@ fn format_fields(fields: &[&str]) -> String {
         .iter()
         .map(|f| format!("#{{{f}}}"))
         .collect::<Vec<_>>()
-        .join("\t");
+        .join(" ");
     quote(&joined)
 }
 
+/// Fields, space-separated: `window_id window_index window_layout window_active
+/// window_name`. The name is last so it may contain spaces (parse with
+/// `splitn(5, ' ')`). Space, not TAB: tmux replaces control characters in `-F`
+/// output with `_`.
 pub fn list_windows() -> String {
     format!(
         "list-windows -t xorp -F {}",
         format_fields(&[
             "window_id",
             "window_index",
-            "window_name",
             "window_layout",
             "window_active",
+            "window_name",
         ])
     )
 }
 
+/// Fields, space-separated, in this order: `pane_id window_id cursor_x cursor_y
+/// alternate_on cursor_flag keypad_cursor_flag keypad_flag insert_flag
+/// wrap_flag mouse_standard_flag mouse_button_flag mouse_any_flag
+/// mouse_sgr_flag scroll_region_upper scroll_region_lower`. All are ids or
+/// numbers. Space, not TAB: tmux replaces control characters in `-F` output
+/// with `_`.
 pub fn list_panes() -> String {
     format!(
         "list-panes -s -t xorp -F {}",

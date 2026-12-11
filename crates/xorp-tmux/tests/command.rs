@@ -102,14 +102,14 @@ fn resize_and_split_shapes() {
 }
 
 #[test]
-fn list_formats_use_tabs() {
+fn list_formats_use_spaces() {
     assert_eq!(
         list_windows(),
-        "list-windows -t xorp -F '#{window_id}\t#{window_index}\t#{window_name}\t#{window_layout}\t#{window_active}'"
+        "list-windows -t xorp -F '#{window_id} #{window_index} #{window_layout} #{window_active} #{window_name}'"
     );
     let p = list_panes();
-    assert!(p.starts_with("list-panes -s -t xorp -F '#{pane_id}\t#{window_id}\t#{cursor_x}"));
-    assert!(p.ends_with("#{scroll_region_upper}\t#{scroll_region_lower}'"));
+    assert!(p.starts_with("list-panes -s -t xorp -F '#{pane_id} #{window_id} #{cursor_x}"));
+    assert!(p.ends_with("#{scroll_region_upper} #{scroll_region_lower}'"));
     assert_eq!(p.matches("#{").count(), 16);
-    assert!(!p.contains("\\t"));
+    assert!(!p.contains('\t'));
 }
