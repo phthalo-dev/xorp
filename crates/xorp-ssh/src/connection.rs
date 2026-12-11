@@ -62,6 +62,7 @@ impl ClientHandler {
             HostKeyStatus::Trusted => Ok(()),
             HostKeyStatus::Unknown => Err(SshError::UnknownHostKey {
                 fingerprint: fingerprint(key),
+                key: Box::new(key.clone()),
             }),
             HostKeyStatus::Changed {
                 known_fingerprint,

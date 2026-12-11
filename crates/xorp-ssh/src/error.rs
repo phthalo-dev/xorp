@@ -2,8 +2,13 @@
 
 #[derive(Debug, thiserror::Error)]
 pub enum SshError {
+    /// `key` is the presented key, so the caller can pass it to
+    /// `trust_host_key` once the user has accepted it.
     #[error("unknown host key {fingerprint}")]
-    UnknownHostKey { fingerprint: String },
+    UnknownHostKey {
+        fingerprint: String,
+        key: Box<russh::keys::PublicKey>,
+    },
     #[error(
         "host key changed (line {line}): known {known_fingerprint}, presented {presented_fingerprint}"
     )]

@@ -248,12 +248,25 @@ async fn next_event(pty: &PtyChannel) -> PtyEvent {
 async fn loopback_unknown_host_errors() {
     let fx = start(true).await;
     match fx.connect().await {
-        Err(SshError::UnknownHostKey { fingerprint }) => {
+        Err(SshError::UnknownHostKey { fingerprint, key }) => {
             assert_eq!(fingerprint, xorp_ssh::fingerprint(&fx.host_key));
+            assert_eq!(*key, fx.host_key);
         }
         Err(e) => panic!("expected UnknownHostKey, got {e:?}"),
         Ok(_) => panic!("expected UnknownHostKey, got a connection"),
     }
+}
+
+#[tokio::test]
+async fn loopback_trusting_presented_key_connects() {
+    let fx = start(true).await;
+    let key = match fx.connect().await {
+        Err(SshError::UnknownHostKey { key, .. }) => key,
+        Err(e) => panic!("expected UnknownHostKey, got {e:?}"),
+        Ok(_) => panic!("expected UnknownHostKey, got a connection"),
+    };
+    xorp_ssh::trust_host_key(&fx.known_hosts, &fx.spec(), &key).expect("trust");
+    fx.connect().await.expect("connect after trusting");
 }
 
 #[tokio::test]

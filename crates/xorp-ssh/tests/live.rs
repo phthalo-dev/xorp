@@ -76,7 +76,7 @@ async fn unknown_host_errors() {
         .await
         .expect("connect timed out");
     match result {
-        Err(SshError::UnknownHostKey { fingerprint }) => println!("presented {fingerprint}"),
+        Err(SshError::UnknownHostKey { fingerprint, .. }) => println!("presented {fingerprint}"),
         Err(e) => panic!("expected UnknownHostKey, got {e:?}"),
         Ok(_) => panic!("expected UnknownHostKey, got a connection"),
     }
