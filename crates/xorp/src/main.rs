@@ -1,6 +1,9 @@
 use gpui::*;
 use gpui_platform::application;
 
+pub mod terminal;
+pub mod theme;
+
 struct Root;
 
 impl Render for Root {
