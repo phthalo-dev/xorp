@@ -46,7 +46,8 @@ impl HostKeyPrompt {
 
     /// Cycle within the dialog only; the screen behind it is inert.
     fn focus_step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let order = [&self.trust_focus, &self.cancel_focus];
+        // Cancel first: Tab must never land on Trust before the safe choice.
+        let order = [&self.cancel_focus, &self.trust_focus];
         let current = order.iter().position(|h| h.is_focused(window));
         let next = match (current, forward) {
             (None, true) | (Some(1), true) => 0,
