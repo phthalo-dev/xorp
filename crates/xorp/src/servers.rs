@@ -58,6 +58,16 @@ pub enum ServersEvent {
     /// The server's certificate was refused; it stops polling until it is
     /// trusted ([`Servers::trust_presented`]) or edited.
     CertProblem(String, CertProblem),
+    /// The server was removed, or edited to another endpoint: its actions
+    /// in flight are forgotten and none of its tasks will report again.
+    Reset(String),
+    /// A power action for guest `vmid` on server `server` became task
+    /// `upid`, which is now tracked.
+    ActionStarted {
+        server: String,
+        vmid: u32,
+        upid: Upid,
+    },
     /// A power action for guest `vmid` on server `server` failed before
     /// it became a task; `message` is the error's UI text.
     ActionFailed {
@@ -871,7 +881,7 @@ fn build_client(
         .map_err(ServerError::Api)
 }
 
-pub use crate::address::ssh_address;
+pub use crate::tree_shell::ssh_address;
 
 /// The registry of configured servers. Created once at app start.
 pub struct Servers {
@@ -925,6 +935,20 @@ impl Servers {
         ssh_address(&state.config, &state.nodes, node)
     }
 
+    /// `node`'s SSH address override, and its address without one, for the
+    /// "Set SSH address…" form. `None` if the server is gone.
+    pub fn address_parts(
+        &self,
+        server_id: &str,
+        node: &str,
+    ) -> Option<(Option<String>, Option<String>)> {
+        let state = self.state(server_id)?;
+        Some((
+            state.config.node_overrides.get(node).cloned(),
+            crate::tree_shell::derived_address(&state.config, &state.nodes, node),
+        ))
+    }
+
     /// Sets (or, with `None` or a blank one, clears) the SSH address of
     /// `node` of server `id`, and saves it. Polling goes on as it was.
     pub fn set_node_override(
@@ -975,7 +999,8 @@ impl Servers {
         let Some(state) = self.state_mut(&id) else {
             return;
         };
-        if state.config.endpoint() != config.endpoint() {
+        let moved = state.config.endpoint() != config.endpoint();
+        if moved {
             // Another server, perhaps: don't show the old one's data.
             state.resources.clear();
             state.nodes.clear();
@@ -986,6 +1011,9 @@ impl Servers {
         state.config = config.clone();
         self.save_settings(|s| s.upsert_server(config));
         self.connect(&id, secret, cx);
+        if moved {
+            cx.emit(ServersEvent::Reset(id.clone()));
+        }
         cx.emit(ServersEvent::Changed(id));
         cx.notify();
     }
@@ -1009,11 +1037,13 @@ impl Servers {
         self.save_settings(|s| {
             s.remove_server(id);
         });
+        cx.emit(ServersEvent::Reset(id.to_owned()));
         cx.emit(ServersEvent::Changed(id.to_owned()));
         cx.notify();
     }
 
     /// The user trusts the certificate `fp`: pin it, save, and reconnect.
+    /// Only after a probe pinned to `fp` succeeded ([`retrust_pin`]).
     pub fn trust_presented(&mut self, id: &str, fp: Fingerprint, cx: &mut Context<Self>) {
         let Some(state) = self.state_mut(id) else {
             return;
@@ -1110,7 +1140,12 @@ impl Servers {
             return;
         };
         match answer {
-            Ok(_) => {
+            Ok(upid) => {
+                cx.emit(ServersEvent::ActionStarted {
+                    server: id.to_owned(),
+                    vmid: call.vmid,
+                    upid,
+                });
                 // The task's status is asked for on the next ticks.
                 self.poll_now(id, PollKind::Resources, cx);
             }
@@ -1189,6 +1224,31 @@ impl Servers {
 
     fn state_mut(&mut self, id: &str) -> Option<&mut ServerState> {
         self.servers.iter_mut().find(|s| s.config.id == id)
+    }
+
+    /// Tests: changes server `id`'s state in place.
+    #[cfg(test)]
+    pub(crate) fn edit_state_for_test(
+        &mut self,
+        id: &str,
+        edit: impl FnOnce(&mut ServerState),
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.state_mut(id) {
+            edit(state);
+            cx.notify();
+        }
+    }
+
+    /// Tests: server `id` halted on `problem`.
+    #[cfg(test)]
+    pub(crate) fn set_cert_problem_for_test(
+        &mut self,
+        id: &str,
+        problem: CertProblem,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_state_for_test(id, |s| s.cert_problem = Some(problem), cx);
     }
 
     /// Tests: stores `resources` as server `id`'s last poll answer.
@@ -1516,6 +1576,39 @@ pub fn probe(
         client.probe().await
     });
     async move { work.await.unwrap_or_else(|| Err(task_stopped(host))) }
+}
+
+/// What "Trust new certificate…" offers for a server halted on
+/// `problem`: the expected and presented fingerprints of a changed
+/// certificate. Never an untrusted one: an added server's certificate is
+/// pinned or was system-trusted, so a refusal is always a mismatch
+/// (downgrade protection), and an `Untrusted` here would mean the server
+/// lost its record, which only the edit form's prompt may trust.
+pub fn retrust_offer(problem: Option<&CertProblem>) -> Option<(Fingerprint, Fingerprint)> {
+    match problem? {
+        CertProblem::Mismatch {
+            expected,
+            presented,
+        } => Some((*expected, *presented)),
+        CertProblem::Untrusted { .. } => None,
+    }
+}
+
+/// The certificate to pin after "Trust new certificate…": `shown`, the
+/// presented fingerprint the prompt showed, once a probe pinned to it
+/// succeeded (`probed`, else its error text). A probe that saw another
+/// certificate pins nothing.
+pub fn retrust_pin(
+    shown: Fingerprint,
+    probed: Result<ObservedTrust, String>,
+) -> Result<Fingerprint, String> {
+    let observed = probed?;
+    match observed.presented {
+        Some(fp) if fp != shown => Err(format!(
+            "The server presented {fp}, not the certificate shown ({shown}). Nothing was trusted."
+        )),
+        _ => Ok(shown),
+    }
 }
 
 fn task_stopped(host: String) -> ApiError {
@@ -2585,5 +2678,192 @@ mod tests {
             servers.read_with(&cx, |s, _| s.ssh_address("gone", "pve2")),
             None
         );
+    }
+
+    fn fp(byte: u8) -> Fingerprint {
+        vec![format!("{byte:02X}"); 32].join(":").parse().unwrap()
+    }
+
+    /// A settings file holding `config` and a `Servers` over it with no
+    /// secret, so it never connects.
+    fn offline(
+        config: ServerConfig,
+        cx: &mut gpui::TestAppContext,
+    ) -> (tempfile::TempDir, PathBuf, gpui::Entity<Servers>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.upsert_server(config);
+        settings.save(&path).unwrap();
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let servers = cx.new(|cx| Servers::new(Some(path.clone()), store, cx));
+        cx.run_until_parked();
+        (dir, path, servers)
+    }
+
+    fn events(
+        servers: &gpui::Entity<Servers>,
+        cx: &mut gpui::TestAppContext,
+    ) -> std::rc::Rc<std::cell::RefCell<Vec<ServersEvent>>> {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        cx.update(|cx| {
+            cx.subscribe(servers, move |_, e: &ServersEvent, _| {
+                sink.borrow_mut().push(e.clone())
+            })
+            .detach()
+        });
+        seen
+    }
+
+    #[test]
+    fn trust_presented_pins_and_clears_system() {
+        let mut c = config("x");
+        c.record_trust(fp(0x11), true);
+        assert_eq!(c.trust(), CertTrust::System { last: fp(0x11) });
+        let mut cx = gpui::TestAppContext::single();
+        let (_dir, path, servers) = offline(c, &mut cx);
+        servers.update(&mut cx, |s, cx| {
+            s.set_cert_problem_for_test(
+                "x",
+                CertProblem::Mismatch {
+                    expected: fp(0x11),
+                    presented: fp(0x22),
+                },
+                cx,
+            )
+        });
+
+        servers.update(&mut cx, |s, cx| s.trust_presented("x", fp(0x22), cx));
+        cx.run_until_parked();
+        servers.read_with(&cx, |s, _| {
+            let state = s.state("x").unwrap();
+            assert_eq!(state.config.trust(), CertTrust::Pinned(fp(0x22)));
+            assert!(!state.config.cert_system_trusted);
+            assert_eq!(state.cert_problem, None, "polling restarts");
+        });
+        let saved = &Settings::load(&path).unwrap().servers[0];
+        assert_eq!(saved.cert_sha256, Some(fp(0x22).to_string()));
+        assert!(!saved.cert_system_trusted);
+    }
+
+    /// The edit chain with the secret left blank: the form gives no secret,
+    /// `update` passes none on, and the connect reads the stored one back
+    /// without writing over it.
+    #[test]
+    fn edit_keeps_secret_when_blank() {
+        let secrets = MemorySecrets::new();
+        secrets.set("x", &Secret::new("kept")).unwrap();
+        let mut edited = config("x");
+        edited.label = "Renamed".into();
+        assert!(build_client(&edited, &secrets, None).is_ok());
+        assert_eq!(secrets.get("x").unwrap().unwrap().expose(), "kept");
+
+        let mut cx = gpui::TestAppContext::single();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        // A port nothing listens on, on this machine: never a real host.
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut c = config("x");
+        c.host = "127.0.0.1".into();
+        c.port = port;
+        settings.upsert_server(c.clone());
+        settings.save(&path).unwrap();
+        let store = Arc::new(MemorySecrets::new());
+        store.set("x", &Secret::new("kept")).unwrap();
+        let dyn_store: Arc<dyn SecretStore> = store.clone();
+        let servers = cx.new(|cx| Servers::new(Some(path.clone()), dyn_store, cx));
+        cx.run_until_parked();
+        c.label = "Renamed".into();
+        servers.update(&mut cx, |s, cx| s.update(c.clone(), None, cx));
+        cx.run_until_parked();
+        assert_eq!(store.get("x").unwrap().unwrap().expose(), "kept");
+        assert_eq!(Settings::load(&path).unwrap().servers[0].label, "Renamed");
+        servers.update(&mut cx, |s, cx| {
+            s.update(c.clone(), Some(Secret::new("new")), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(store.get("x").unwrap().unwrap().expose(), "new");
+        // Stop its poll loop before the test ends.
+        servers.update(&mut cx, |s, cx| s.remove("x", cx));
+        cx.run_until_parked();
+    }
+
+    /// Trust new certificate… is offered for a changed certificate only:
+    /// an untrusted one on an added server never is (downgrade protection
+    /// turns a system-trusted server's untrusted certificate into a
+    /// mismatch upstream).
+    #[test]
+    fn retrust_offered_only_on_mismatch() {
+        let mismatch = CertProblem::Mismatch {
+            expected: fp(0x11),
+            presented: fp(0x22),
+        };
+        assert_eq!(retrust_offer(Some(&mismatch)), Some((fp(0x11), fp(0x22))));
+        let untrusted = CertProblem::Untrusted {
+            presented: fp(0x22),
+        };
+        assert_eq!(retrust_offer(Some(&untrusted)), None);
+        assert_eq!(retrust_offer(None), None);
+    }
+
+    /// The pin is the fingerprint shown, and only after a probe pinned to it
+    /// succeeded.
+    #[test]
+    fn retrust_pins_exactly_the_shown_fingerprint() {
+        let pinned = |presented| ObservedTrust {
+            presented,
+            problem: None,
+            accepted_by_system: false,
+        };
+        assert_eq!(
+            retrust_pin(fp(0x22), Ok(pinned(Some(fp(0x22))))),
+            Ok(fp(0x22))
+        );
+        assert_eq!(retrust_pin(fp(0x22), Ok(pinned(None))), Ok(fp(0x22)));
+        // Never another certificate than the one shown.
+        assert!(retrust_pin(fp(0x22), Ok(pinned(Some(fp(0x33))))).is_err());
+        // A failed probe pins nothing and says why.
+        let e = ApiError::Cert {
+            host: "pve.lan".into(),
+            problem: CertProblem::Mismatch {
+                expected: fp(0x22),
+                presented: fp(0x33),
+            },
+        };
+        assert_eq!(retrust_pin(fp(0x22), Err(e.message())), Err(e.message()));
+    }
+
+    /// Removing a server, or pointing it elsewhere, tells the workspace
+    /// its actions are gone (start waits are purged on it); a label edit
+    /// doesn't.
+    #[test]
+    fn remove_and_endpoint_change_emit_reset() {
+        let mut cx = gpui::TestAppContext::single();
+        let (_dir, _path, servers) = offline(config("x"), &mut cx);
+        let seen = events(&servers, &mut cx);
+        let resets = |seen: &std::cell::RefCell<Vec<ServersEvent>>| {
+            seen.borrow()
+                .iter()
+                .filter(|e| matches!(e, ServersEvent::Reset(id) if id == "x"))
+                .count()
+        };
+        let mut relabelled = config("x");
+        relabelled.label = "Lab 2".into();
+        servers.update(&mut cx, |s, cx| s.update(relabelled, None, cx));
+        cx.run_until_parked();
+        assert_eq!(resets(&seen), 0);
+        let mut moved = config("x");
+        moved.port = 8007;
+        servers.update(&mut cx, |s, cx| s.update(moved, None, cx));
+        cx.run_until_parked();
+        assert_eq!(resets(&seen), 1);
+        servers.update(&mut cx, |s, cx| s.remove("x", cx));
+        cx.run_until_parked();
+        assert_eq!(resets(&seen), 2);
     }
 }

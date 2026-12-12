@@ -151,6 +151,37 @@ pub fn failure(e: &ApiError) -> Failure {
     }
 }
 
+/// The config to save for `form`: a new server, or `editing` with its id
+/// and node overrides kept. A new host or port forgets the certificate (its
+/// trust becomes Unknown), so the probe decides it again.
+pub fn config_for(editing: Option<&ServerConfig>, form: &ValidForm) -> ServerConfig {
+    let mut config = match editing {
+        Some(existing) => {
+            let mut c = existing.clone();
+            if (c.host.as_str(), c.port) != (form.host.as_str(), form.port) {
+                c.cert_sha256 = None;
+                c.cert_system_trusted = false;
+            }
+            c
+        }
+        None => ServerConfig {
+            id: new_server_id(),
+            label: String::new(),
+            host: String::new(),
+            port: DEFAULT_PORT,
+            token_id: String::new(),
+            cert_sha256: None,
+            cert_system_trusted: false,
+            node_overrides: Default::default(),
+        },
+    };
+    config.label = form.label.clone();
+    config.host = form.host.clone();
+    config.port = form.port;
+    config.token_id = form.token_id.clone();
+    config
+}
+
 /// `base` with the trust a successful probe established: the certificate
 /// the user trusted at the prompt (pinned), else one the system accepted.
 pub fn with_probed_trust(
@@ -409,7 +440,7 @@ impl AddServer {
             Ok(form) => form,
             Err(message) => return self.show_error(message, cx),
         };
-        let config = self.config_for(&form);
+        let config = config_for(self.editing.as_ref(), &form);
         self.return_focus = window.focused(cx);
         let trust = config.trust();
         match form.secret {
@@ -423,36 +454,6 @@ impl AddServer {
             }
             None => self.probe_with_stored_secret(config, trust, window, cx),
         }
-    }
-
-    /// The config to save for `form`: a new server, or the edited one with
-    /// its id and node overrides kept. A new address forgets the certificate.
-    fn config_for(&self, form: &ValidForm) -> ServerConfig {
-        let mut config = match &self.editing {
-            Some(existing) => {
-                let mut c = existing.clone();
-                if (c.host.as_str(), c.port) != (form.host.as_str(), form.port) {
-                    c.cert_sha256 = None;
-                    c.cert_system_trusted = false;
-                }
-                c
-            }
-            None => ServerConfig {
-                id: new_server_id(),
-                label: String::new(),
-                host: String::new(),
-                port: DEFAULT_PORT,
-                token_id: String::new(),
-                cert_sha256: None,
-                cert_system_trusted: false,
-                node_overrides: Default::default(),
-            },
-        };
-        config.label = form.label.clone();
-        config.host = form.host.clone();
-        config.port = form.port;
-        config.token_id = form.token_id.clone();
-        config
     }
 
     /// Editing with the secret left blank: reads the stored one (Keychain,
@@ -1053,6 +1054,55 @@ mod tests {
             accepted_by_system: false,
         };
         assert_eq!(with_probed_trust(pinned.clone(), &still, None), pinned);
+    }
+
+    /// Deferred from Task 6: editing keeps the stored certificate only
+    /// while the host and port stay the same.
+    #[test]
+    fn config_for_keeps_the_pin_only_at_the_same_address() {
+        let mut existing = config();
+        existing.record_trust(fp(0xAA), false);
+        existing
+            .node_overrides
+            .insert("pve2".into(), "pve2.lan".into());
+        let form = |host: &str, port: u16, label: &str| ValidForm {
+            host: host.into(),
+            port,
+            token_id: "root@pam!other".into(),
+            label: label.into(),
+            secret: None,
+        };
+
+        let same = config_for(Some(&existing), &form("pve1.lan", 8006, "Lab"));
+        assert_eq!(same.cert_sha256, Some(fp(0xAA).to_string()));
+        assert_eq!(same.trust(), CertTrust::Pinned(fp(0xAA)));
+        assert_eq!(same.id, existing.id, "the id is kept");
+        assert_eq!(same.label, "Lab", "the label is edited");
+        assert_eq!(same.token_id, "root@pam!other");
+        assert_eq!(same.node_overrides, existing.node_overrides);
+
+        let host = config_for(Some(&existing), &form("pve2.lan", 8006, "Lab"));
+        assert_eq!(host.cert_sha256, None);
+        assert!(!host.cert_system_trusted);
+        assert_eq!(host.trust(), CertTrust::Unknown);
+        assert_eq!(host.id, existing.id);
+
+        let port = config_for(Some(&existing), &form("pve1.lan", 8007, "Lab"));
+        assert_eq!(port.cert_sha256, None);
+        assert_eq!(port.trust(), CertTrust::Unknown);
+
+        let mut system = config();
+        system.record_trust(fp(0xBB), true);
+        let moved = config_for(Some(&system), &form("pve2.lan", 8006, "Lab"));
+        assert!(
+            !moved.cert_system_trusted,
+            "a system trust is forgotten too"
+        );
+        assert_eq!(moved.trust(), CertTrust::Unknown);
+
+        let new = config_for(None, &form("pve9.lan", 8006, "pve9.lan"));
+        assert_eq!(new.trust(), CertTrust::Unknown);
+        assert_eq!(new.id.len(), 12);
     }
 }
 

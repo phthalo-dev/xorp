@@ -11,7 +11,7 @@ use proxmox_api::Endpoint;
 use proxmox_api::tls::{CertTrust, Fingerprint};
 use serde::{Deserialize, Serialize};
 
-use crate::workspace::host_key;
+use crate::tree_shell::host_key;
 
 /// Most recent hosts kept.
 pub const MAX_RECENT: usize = 10;

@@ -44,12 +44,12 @@ use xorp_tmux::{
     resize_pane, select_pane, split_window,
 };
 
-use crate::address::NodeOrigin;
 use crate::plain_shell::PlainShell;
 use crate::session::{self, NodeOpen, error_message, node_failure, plain_hint};
 use crate::terminal::pump::{Batch, run_pump, yield_to_ui};
 use crate::terminal::{INITIAL_SIZE, PaneIo, TerminalPane, TmuxSink};
-use crate::workspace::host_key;
+use crate::tree_shell::NodeOrigin;
+use crate::tree_shell::host_key;
 
 pub use crate::session::{TmuxSupport, parse_tmux_version};
 

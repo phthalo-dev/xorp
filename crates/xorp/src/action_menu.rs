@@ -15,16 +15,18 @@ use gpui::{
     Styled, Window, div, prelude::FluentBuilder, px,
 };
 use proxmox_api::PowerAction;
+use proxmox_api::tls::Fingerprint;
 
-use crate::address::GuestInfo;
 use crate::host_key_prompt::button;
 use crate::keymap::{
     ACTION_MENU_CONTEXT, FocusNext, FocusPrev, MenuClose, MenuDown, MenuEnter, MenuReboot,
     MenuShutdown, MenuStart, MenuStop, MenuUp,
 };
-use crate::servers::Servers;
+use crate::servers::{ServerState, Servers, retrust_offer};
+use crate::settings::ServerConfig;
 use crate::theme::TerminalTheme;
 use crate::tree::{RowKey, guest_label};
+use crate::tree_shell::GuestInfo;
 
 const MENU_WIDTH: f32 = 220.;
 const CONFIRM_WIDTH: f32 = 280.;
@@ -39,11 +41,11 @@ pub enum MenuItem {
     Shell,
     /// A node's SSH address override.
     SetSshAddress,
-    /// Task 11.
+    /// The add-server form, editing the server.
     EditServer,
-    /// Task 11. Enabled only on a certificate mismatch.
+    /// Enabled only on a certificate mismatch.
     TrustNewCertificate,
-    /// Task 11.
+    /// Asks first.
     RemoveServer,
 }
 
@@ -145,15 +147,48 @@ pub fn menu_for(row: &RowKey, servers: &Servers) -> Option<(String, Vec<(MenuIte
         RowKey::Server(_) => (state.config.label.clone(), None, false, false, false),
         RowKey::StorageGroup { .. } | RowKey::Storage { .. } => return None,
     };
-    let mismatch = matches!(
-        state.cert_problem,
-        Some(proxmox_api::tls::CertProblem::Mismatch { .. })
-    );
+    let mismatch = retrust_offer(state.cert_problem.as_ref()).is_some();
     let items = menu_items(row, guest_status, template, pending, mismatch, lxc);
     if items.is_empty() && !matches!(row, RowKey::Guest { .. }) {
         return None;
     }
     Some((title, items))
+}
+
+/// What a server row's item does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerAction {
+    /// The add-server form in edit mode, prefilled with this config.
+    Edit(ServerConfig),
+    /// The changed-certificate prompt for `host`: these two fingerprints,
+    /// and on Trust a probe pinned to `presented`.
+    TrustNew {
+        host: String,
+        expected: Fingerprint,
+        presented: Fingerprint,
+    },
+    /// Remove the server (already confirmed).
+    Remove,
+}
+
+/// What choosing `item` on a server's row does as the server stands now
+/// (`state`): `None` for a non-server item, and for Trust new
+/// certificate… unless the server is halted on a changed certificate
+/// ([`retrust_offer`]); never for an untrusted one.
+pub fn server_action(item: MenuItem, state: &ServerState) -> Option<ServerAction> {
+    match item {
+        MenuItem::EditServer => Some(ServerAction::Edit(state.config.clone())),
+        MenuItem::TrustNewCertificate => {
+            let (expected, presented) = retrust_offer(state.cert_problem.as_ref())?;
+            Some(ServerAction::TrustNew {
+                host: state.config.host.clone(),
+                expected,
+                presented,
+            })
+        }
+        MenuItem::RemoveServer => Some(ServerAction::Remove),
+        _ => None,
+    }
 }
 
 /// Whether choosing `item` asks first: Stop, Reboot and Remove.
@@ -818,5 +853,122 @@ mod view_tests {
         vcx.simulate_keystrokes("s d t r enter");
         assert!(events.borrow().is_empty());
         assert!(view.read_with(&vcx, |m, _| m.confirming().is_none()));
+    }
+
+    fn fp(byte: u8) -> proxmox_api::tls::Fingerprint {
+        vec![format!("{byte:02X}"); 32].join(":").parse().unwrap()
+    }
+
+    /// The server row's menu and what each item does, per server state:
+    /// connected, a changed certificate, an untrusted one, connecting.
+    #[test]
+    fn server_menu_dispatch_per_state() {
+        use proxmox_api::tls::CertProblem;
+        let mut cx = TestAppContext::single();
+        let servers = lab(&mut cx);
+        let key = RowKey::Server("s1".into());
+        let mismatch = CertProblem::Mismatch {
+            expected: fp(0x11),
+            presented: fp(0x22),
+        };
+        let untrusted = CertProblem::Untrusted {
+            presented: fp(0x22),
+        };
+        let states: [(&str, Option<CertProblem>, bool); 4] = [
+            ("connected", None, false),
+            ("mismatch", Some(mismatch), false),
+            ("untrusted", Some(untrusted), false),
+            ("connecting", None, true),
+        ];
+        for (name, problem, connecting) in states {
+            servers.update(&mut cx, |s, cx| {
+                s.edit_state_for_test(
+                    "s1",
+                    |state| {
+                        state.cert_problem = problem.clone();
+                        state.connecting = connecting;
+                    },
+                    cx,
+                )
+            });
+            let (title, items, actions) = servers.read_with(&cx, |s, _| {
+                let (title, items) = menu_for(&key, s).unwrap();
+                let state = s.state("s1").unwrap();
+                let actions: Vec<_> = items
+                    .iter()
+                    .map(|&(item, _)| server_action(item, state))
+                    .collect();
+                (title, items, actions)
+            });
+            assert_eq!(title, "Lab", "{name}");
+            let is_mismatch = name == "mismatch";
+            assert_eq!(
+                items,
+                vec![
+                    (MenuItem::EditServer, true),
+                    (MenuItem::TrustNewCertificate, is_mismatch),
+                    (MenuItem::RemoveServer, true)
+                ],
+                "{name}"
+            );
+            let config = servers.read_with(&cx, |s, _| s.state("s1").unwrap().config.clone());
+            assert_eq!(actions[0], Some(ServerAction::Edit(config)), "{name}");
+            let trust = is_mismatch.then(|| ServerAction::TrustNew {
+                host: "pve.invalid".into(),
+                expected: fp(0x11),
+                presented: fp(0x22),
+            });
+            assert_eq!(actions[1], trust, "{name}: never on an untrusted cert");
+            assert_eq!(actions[2], Some(ServerAction::Remove), "{name}");
+        }
+        // Not a server item: no server action.
+        servers.read_with(&cx, |s, _| {
+            let state = s.state("s1").unwrap();
+            assert_eq!(server_action(MenuItem::Shell, state), None);
+        });
+    }
+
+    /// Remove asks first, with the copy table's text, Cancel focused.
+    #[test]
+    fn remove_asks_with_the_exact_copy() {
+        let mut cx = TestAppContext::single();
+        let items = menu_items(
+            &RowKey::Server("s1".into()),
+            None,
+            false,
+            false,
+            false,
+            false,
+        );
+        cx.update(crate::keymap::bind_keys);
+        let window = cx.add_window(|_, cx| ActionMenu::new("Lab".into(), items, cx));
+        let view = window.root(&mut cx).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, e: &ActionMenuEvent, _| {
+                seen.borrow_mut().push(*e)
+            })
+            .detach()
+        });
+        window
+            .update(&mut cx, |m, window, cx| {
+                window.focus(&m.focus_handle(cx), cx);
+                m.choose(MenuItem::TrustNewCertificate, window, cx);
+                assert!(m.confirming().is_none(), "disabled: nothing");
+                m.choose(MenuItem::RemoveServer, window, cx);
+            })
+            .unwrap();
+        assert_eq!(
+            view.read_with(&cx, |m, _| m.confirming().map(str::to_owned)),
+            Some("Remove Lab? Its API token is deleted from Keychain.".to_owned())
+        );
+        assert!(events.borrow().is_empty());
+        let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+        vcx.simulate_keystrokes("tab enter");
+        assert_eq!(
+            *events.borrow(),
+            vec![ActionMenuEvent::Run(MenuItem::RemoveServer)]
+        );
     }
 }

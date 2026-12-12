@@ -2,23 +2,35 @@
 //! reached at ([`ssh_address`]), what a node session is ([`NodeOrigin`]),
 //! what Enter on a row does ([`primary_action`]), when a restored node that
 //! waits for its server opens ([`wait_step`]), which saved nodes come back
-//! ([`restorable`]) and when "Start and enter" enters ([`start_finished`]).
+//! ([`restore_list`]), what a node's queued containers do as its connect
+//! ends ([`queued_step`]), what removing a server does to the open nodes
+//! ([`removal_plan`]) and when "Start and enter" enters ([`start_finished`]).
 
-use proxmox_api::{ClusterNode, GuestKind, Resource};
+use proxmox_api::{ClusterNode, GuestKind, Resource, Upid};
 
 use crate::container_picker::Container;
 use crate::node::NodeState;
 use crate::servers::TaskOutcome;
-use crate::settings::{OpenNode, ServerConfig};
+use crate::settings::{OpenNode, ServerConfig, Settings};
 use crate::tree::RowKey;
-use crate::workspace::host_key;
+
+/// Hosts compare as typed, trimmed and lowercased: `PVE1 ` is `pve1`.
+pub fn host_key(host: &str) -> String {
+    host.trim().to_lowercase()
+}
 
 /// The SSH address for `node` of a server: the override, else the server's
 /// own host for the node it is (`local`), else the node's cluster IP.
 pub fn ssh_address(config: &ServerConfig, nodes: &[ClusterNode], node: &str) -> Option<String> {
-    if let Some(host) = config.node_overrides.get(node) {
-        return Some(host.clone());
+    match config.node_overrides.get(node) {
+        Some(host) => Some(host.clone()),
+        None => derived_address(config, nodes, node),
     }
+}
+
+/// The SSH address for `node` without its override: the server's own host
+/// for the node it is (`local`), else the node's cluster IP.
+pub fn derived_address(config: &ServerConfig, nodes: &[ClusterNode], node: &str) -> Option<String> {
     let entry = nodes.iter().find(|n| n.name == node)?;
     if entry.local {
         Some(config.host.clone())
@@ -132,26 +144,34 @@ pub struct GuestInfo<'a> {
 }
 
 impl<'a> GuestInfo<'a> {
-    /// Guest `vmid` among `resources`.
-    pub fn find(resources: &'a [Resource], vmid: u32) -> Option<GuestInfo<'a>> {
-        resources.iter().find_map(|r| match r {
+    /// `resource`'s data, if it is a guest.
+    pub fn of(resource: &'a Resource) -> Option<GuestInfo<'a>> {
+        match resource {
             Resource::Guest {
                 kind,
-                vmid: v,
+                vmid,
                 node,
                 name,
                 status,
                 template,
-            } if *v == vmid => Some(GuestInfo {
+            } => Some(GuestInfo {
                 kind: *kind,
-                vmid,
+                vmid: *vmid,
                 node,
                 name: name.as_deref(),
                 status,
                 template: *template,
             }),
             _ => None,
-        })
+        }
+    }
+
+    /// Guest `vmid` among `resources`.
+    pub fn find(resources: &'a [Resource], vmid: u32) -> Option<GuestInfo<'a>> {
+        resources
+            .iter()
+            .filter_map(GuestInfo::of)
+            .find(|g| g.vmid == vmid)
     }
 
     /// As the container picker lists it.
@@ -217,6 +237,17 @@ pub fn restorable(saved: &[OpenNode], server_exists: impl Fn(&str) -> bool) -> V
         .collect()
 }
 
+/// The open nodes to bring back on launch from `saved`, in order: a host
+/// listed twice (a hand-edited file) once, and tree nodes only of servers
+/// in that same file's `servers`.
+pub fn restore_list(saved: &Settings) -> Vec<NodeOrigin> {
+    let mut deduped = Settings::default();
+    deduped.set_open_nodes(&saved.open_nodes);
+    restorable(&deduped.open_nodes, |id| {
+        saved.servers.iter().any(|s| s.id == id)
+    })
+}
+
 /// The open nodes to save, in tab order.
 pub fn open_nodes<'a>(origins: impl IntoIterator<Item = &'a NodeOrigin>) -> Vec<OpenNode> {
     origins.into_iter().map(NodeOrigin::open_node).collect()
@@ -227,16 +258,69 @@ pub fn open_nodes<'a>(origins: impl IntoIterator<Item = &'a NodeOrigin>) -> Vec<
 pub fn tree_containers(resources: &[Resource], node: &str) -> Vec<Container> {
     resources
         .iter()
-        .filter_map(|r| match r {
-            Resource::Guest {
-                kind: GuestKind::Lxc,
-                vmid,
-                template: false,
-                ..
-            } => GuestInfo::find(resources, *vmid).filter(|g| g.node == node),
-            _ => None,
-        })
+        .filter_map(GuestInfo::of)
+        .filter(|g| g.kind == GuestKind::Lxc && !g.template && g.node == node)
         .map(|g| g.container())
+        .collect()
+}
+
+/// What a node's queued containers (entered once it attaches) do when its
+/// state changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueStep {
+    /// Attached: open them now.
+    Open,
+    /// A plain shell: they can't open; say why, and drop them.
+    Blocked,
+    /// The connect ended (disconnected, or tmux exited): drop them.
+    Drop,
+    /// Still on the way (waiting, connecting, or stopped at a host key
+    /// that the connect overlay is about to confirm): keep them.
+    Keep,
+}
+
+/// See [`QueueStep`]; `needs_trust`: [`crate::node::NodeSession::needs_trust`].
+pub fn queued_step(state: &NodeState, needs_trust: bool) -> QueueStep {
+    match state {
+        NodeState::Attached => QueueStep::Open,
+        NodeState::Plain { .. } => QueueStep::Blocked,
+        NodeState::Disconnected { .. } if needs_trust => QueueStep::Keep,
+        NodeState::Disconnected { .. } | NodeState::Ended { .. } => QueueStep::Drop,
+        NodeState::Waiting { .. } | NodeState::Connecting => QueueStep::Keep,
+    }
+}
+
+/// What removing a server does to one open node session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Removal {
+    /// Not one of the server's nodes.
+    Keep,
+    /// One of its tree nodes with no shell yet (waiting for an address):
+    /// closed.
+    Close,
+    /// One of its tree nodes with a shell: stays open, as an SSH-only node
+    /// at this address (its current one), so no shell is killed.
+    Ssh(String),
+}
+
+/// [`Removal`] for each open node, given as its origin, state and current
+/// SSH host, when server `server` is removed.
+pub fn removal_plan<'a>(
+    nodes: impl IntoIterator<Item = (&'a NodeOrigin, &'a NodeState, &'a str)>,
+    server: &str,
+) -> Vec<Removal> {
+    nodes
+        .into_iter()
+        .map(|(origin, state, host)| match origin {
+            NodeOrigin::Tree { server: s, .. } if s == server => {
+                if matches!(state, NodeState::Waiting { .. }) || host.trim().is_empty() {
+                    Removal::Close
+                } else {
+                    Removal::Ssh(host.to_owned())
+                }
+            }
+            _ => Removal::Keep,
+        })
         .collect()
 }
 
@@ -246,23 +330,54 @@ pub struct StartWait {
     pub server: String,
     pub node: String,
     pub container: Container,
+    /// The Start task, once its call answered ([`start_begun`]).
+    pub upid: Option<Upid>,
 }
 
-/// A Start task for guest `vmid` of `server` ended (or its call failed,
-/// `outcome` then [`TaskOutcome::Failed`]): its wait is dropped, and
-/// returned if the task ended OK (with or without warnings), to enter.
+/// The Start call for guest `vmid` of `server` answered with task `upid`:
+/// the guest's wait (one still without a task) follows that task.
+pub fn start_begun(waits: &mut [StartWait], server: &str, vmid: u32, upid: &Upid) {
+    if let Some(wait) = waits
+        .iter_mut()
+        .find(|w| w.server == server && w.container.vmid == vmid && w.upid.is_none())
+    {
+        wait.upid = Some(upid.clone());
+    }
+}
+
+/// A task of `server` ended: `upid`, for guest `vmid` (or a power call for
+/// `vmid` failed before it became a task: no `upid`, `outcome`
+/// [`TaskOutcome::Failed`]). The wait it settles, the one following that
+/// task, else one for `vmid` still without a task, is dropped, and returned
+/// if the task ended OK (with or without warnings), to enter.
 pub fn start_finished(
     waits: &mut Vec<StartWait>,
     server: &str,
+    upid: Option<&Upid>,
     vmid: Option<u32>,
     outcome: &TaskOutcome,
 ) -> Option<StartWait> {
-    let vmid = vmid?;
-    let i = waits
-        .iter()
-        .position(|w| w.server == server && w.container.vmid == vmid)?;
+    let ours = |w: &StartWait| w.server == server;
+    let i = upid
+        .and_then(|upid| {
+            waits
+                .iter()
+                .position(|w| ours(w) && w.upid.as_ref() == Some(upid))
+        })
+        .or_else(|| {
+            let vmid = vmid?;
+            waits
+                .iter()
+                .position(|w| ours(w) && w.upid.is_none() && w.container.vmid == vmid)
+        })?;
     let wait = waits.remove(i);
     matches!(outcome, TaskOutcome::Ok | TaskOutcome::Warnings(_)).then_some(wait)
+}
+
+/// Server `server` was removed, or edited to another endpoint: its tasks
+/// will never report, so its waits are dropped.
+pub fn forget_waits(waits: &mut Vec<StartWait>, server: &str) {
+    waits.retain(|w| w.server != server);
 }
 
 #[cfg(test)]
@@ -327,6 +442,16 @@ mod tests {
         // An override works before the cluster status is read.
         assert_eq!(ssh_address(&c, &[], "pve3").as_deref(), Some("pve3.lan"));
         assert_eq!(ssh_address(&c, &[], "pve1"), None);
+        // Without the override: what the cluster says.
+        assert_eq!(
+            derived_address(&c, &nodes, "pve3").as_deref(),
+            Some("10.0.0.3")
+        );
+        assert_eq!(
+            derived_address(&c, &nodes, "pve5").as_deref(),
+            Some("100.64.0.1")
+        );
+        assert_eq!(derived_address(&c, &nodes, "pve4"), None);
     }
 
     #[test]
@@ -561,9 +686,8 @@ mod tests {
         assert_eq!(GuestInfo::find(&resources, 999), None);
     }
 
-    #[test]
-    fn start_and_enter_waits_for_an_ok_start() {
-        let wait = |server: &str, vmid| StartWait {
+    fn wait(server: &str, vmid: u32) -> StartWait {
+        StartWait {
             server: server.into(),
             node: "pve1".into(),
             container: Container {
@@ -571,20 +695,31 @@ mod tests {
                 status: "stopped".into(),
                 name: "web".into(),
             },
-        };
+            upid: None,
+        }
+    }
+
+    fn upid(vmid: u32, n: u32) -> Upid {
+        Upid(format!(
+            "UPID:pve1:0000{n:04X}:00000000:00000000:vzstart:{vmid}:root@pam:"
+        ))
+    }
+
+    #[test]
+    fn start_and_enter_waits_for_an_ok_start() {
         let mut waits = vec![wait("s1", 101), wait("s2", 101), wait("s1", 102)];
         // Another guest's task, or another server's: nothing.
         assert_eq!(
-            start_finished(&mut waits, "s1", Some(103), &TaskOutcome::Ok),
+            start_finished(&mut waits, "s1", None, Some(103), &TaskOutcome::Ok),
             None
         );
         assert_eq!(
-            start_finished(&mut waits, "s3", Some(101), &TaskOutcome::Ok),
+            start_finished(&mut waits, "s3", None, Some(101), &TaskOutcome::Ok),
             None
         );
         assert_eq!(waits.len(), 3);
         assert_eq!(
-            start_finished(&mut waits, "s1", Some(101), &TaskOutcome::Ok),
+            start_finished(&mut waits, "s1", None, Some(101), &TaskOutcome::Ok),
             Some(wait("s1", 101))
         );
         assert_eq!(waits.len(), 2);
@@ -592,6 +727,7 @@ mod tests {
             start_finished(
                 &mut waits,
                 "s1",
+                None,
                 Some(102),
                 &TaskOutcome::Warnings("WARNINGS: 1".into())
             ),
@@ -603,6 +739,7 @@ mod tests {
             start_finished(
                 &mut waits,
                 "s2",
+                None,
                 Some(101),
                 &TaskOutcome::Failed("boom".into())
             ),
@@ -611,15 +748,172 @@ mod tests {
         assert!(waits.is_empty());
         let mut waits = vec![wait("s1", 101)];
         assert_eq!(
-            start_finished(&mut waits, "s1", Some(101), &TaskOutcome::Unknown),
+            start_finished(&mut waits, "s1", None, Some(101), &TaskOutcome::Unknown),
             None
         );
         assert!(waits.is_empty(), "unknown: given up");
         let mut waits = vec![wait("s1", 101)];
         assert_eq!(
-            start_finished(&mut waits, "s1", None, &TaskOutcome::Ok),
+            start_finished(&mut waits, "s1", None, None, &TaskOutcome::Ok),
             None
         );
         assert_eq!(waits.len(), 1, "a task for no guest");
+    }
+
+    /// Deferred minor (b): once its call answered, a wait follows its own
+    /// task's UPID, so only that task's end settles it.
+    #[test]
+    fn start_wait_follows_its_task_once_known() {
+        let mut waits = vec![wait("s1", 101), wait("s2", 101)];
+        start_begun(&mut waits, "s1", 101, &upid(101, 1));
+        assert_eq!(waits[0].upid, Some(upid(101, 1)));
+        assert_eq!(waits[1].upid, None, "another server's wait is untouched");
+        // A second answer never re-keys a wait that has its task.
+        start_begun(&mut waits, "s1", 101, &upid(101, 2));
+        assert_eq!(waits[0].upid, Some(upid(101, 1)));
+
+        // Another task for the same guest: not this wait's.
+        assert_eq!(
+            start_finished(
+                &mut waits,
+                "s1",
+                Some(&upid(101, 2)),
+                Some(101),
+                &TaskOutcome::Ok
+            ),
+            None
+        );
+        assert_eq!(waits.len(), 2);
+        let entered = start_finished(
+            &mut waits,
+            "s1",
+            Some(&upid(101, 1)),
+            Some(101),
+            &TaskOutcome::Ok,
+        )
+        .unwrap();
+        assert_eq!(entered.container.vmid, 101);
+        assert_eq!(entered.server, "s1");
+        assert_eq!(waits, vec![wait("s2", 101)]);
+    }
+
+    /// Deferred minor (b): a removed server's waits, or one edited to
+    /// another endpoint, are dropped.
+    #[test]
+    fn forget_waits_drops_only_that_servers() {
+        let mut waits = vec![wait("s1", 101), wait("s2", 101), wait("s1", 102)];
+        forget_waits(&mut waits, "s1");
+        assert_eq!(waits, vec![wait("s2", 101)]);
+        forget_waits(&mut waits, "nope");
+        assert_eq!(waits.len(), 1);
+    }
+
+    /// Deferred minor (c).
+    #[test]
+    fn queued_containers_drop_when_the_connect_ends() {
+        let disconnected = NodeState::Disconnected { reason: "x".into() };
+        assert_eq!(queued_step(&NodeState::Attached, false), QueueStep::Open);
+        assert_eq!(
+            queued_step(&NodeState::Plain { hint: "h".into() }, false),
+            QueueStep::Blocked
+        );
+        assert_eq!(queued_step(&disconnected, false), QueueStep::Drop);
+        assert_eq!(
+            queued_step(&NodeState::Ended { reason: None }, false),
+            QueueStep::Drop
+        );
+        assert_eq!(
+            queued_step(&disconnected, true),
+            QueueStep::Keep,
+            "stopped at a host key: the prompt continues the connect"
+        );
+        assert_eq!(queued_step(&NodeState::Connecting, false), QueueStep::Keep);
+        assert_eq!(
+            queued_step(&NodeState::Waiting { reason: "w".into() }, false),
+            QueueStep::Keep
+        );
+    }
+
+    #[test]
+    fn remove_server_converts_open_tree_nodes_to_ssh() {
+        let waiting = NodeState::Waiting {
+            reason: waiting_text("Lab"),
+        };
+        let attached = NodeState::Attached;
+        let disconnected = NodeState::Disconnected { reason: "x".into() };
+        let origins = [
+            tree("s1", "pve1"),
+            tree("s1", "pve2"),
+            ssh("pve1"),
+            tree("s2", "pve1"),
+            tree("s1", "pve3"),
+            tree("s1", "pve4"),
+        ];
+        let nodes = [
+            (&origins[0], &attached, "100.64.0.1"),
+            (&origins[1], &waiting, ""),
+            (&origins[2], &attached, "pve1"),
+            (&origins[3], &attached, "10.0.0.9"),
+            (&origins[4], &disconnected, "10.0.0.3"),
+            (&origins[5], &NodeState::Connecting, "pve4.lan"),
+        ];
+        assert_eq!(
+            removal_plan(nodes, "s1"),
+            vec![
+                Removal::Ssh("100.64.0.1".into()),
+                Removal::Close,
+                Removal::Keep,
+                Removal::Keep,
+                Removal::Ssh("10.0.0.3".into()),
+                Removal::Ssh("pve4.lan".into()),
+            ]
+        );
+        assert_eq!(removal_plan(nodes, "s3"), vec![Removal::Keep; 6]);
+    }
+
+    /// Deferred minor (a): restore checks tree nodes against the servers
+    /// of the same settings file the entries were read from.
+    #[test]
+    fn restore_list_checks_the_same_snapshot() {
+        let mut saved = Settings::default();
+        saved.upsert_server(config());
+        saved.open_nodes = vec![
+            OpenNode::Ssh("pve1".into()),
+            OpenNode::Tree {
+                server: "s1".into(),
+                node: "pve1".into(),
+            },
+            OpenNode::Tree {
+                server: "gone".into(),
+                node: "pve9".into(),
+            },
+            OpenNode::Ssh("PVE1 ".into()),
+        ];
+        assert_eq!(
+            restore_list(&saved),
+            vec![ssh("pve1"), tree("s1", "pve1")],
+            "the removed server's node and the repeated host are dropped"
+        );
+        saved.servers.clear();
+        assert_eq!(restore_list(&saved), vec![ssh("pve1")]);
+    }
+
+    /// Deferred minor (f): the tree's containers are read straight from
+    /// each resource.
+    #[test]
+    fn guest_info_of_a_resource() {
+        let r = lxc(100, "pve1", "running", false);
+        let g = GuestInfo::of(&r).unwrap();
+        assert_eq!(
+            (g.kind, g.vmid, g.node, g.name, g.status, g.template),
+            (GuestKind::Lxc, 100, "pve1", Some("ct100"), "running", false)
+        );
+        assert_eq!(GuestInfo::of(&Resource::Other), None);
+    }
+
+    #[test]
+    fn host_keys_compare_trimmed_and_lowercased() {
+        assert_eq!(host_key(" PVE1 "), "pve1");
+        assert_eq!(crate::workspace::host_key("Pve2"), "pve2", "re-exported");
     }
 }

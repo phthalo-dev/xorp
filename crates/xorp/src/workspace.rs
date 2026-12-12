@@ -23,6 +23,13 @@
 //! fixed height, like the sidebar. A task Xorp started that finishes shows
 //! a window notice saying how it ended.
 //!
+//! A server row's menu manages the server: Edit… opens the add-server form
+//! prefilled; Trust new certificate… (a changed certificate only) shows
+//! both fingerprints and, on Trust, probes pinned to the presented one and
+//! pins it only if that succeeds; Remove… (after its confirm) deletes it,
+//! closing its tree nodes still waiting and keeping those with a shell
+//! open as SSH-only nodes at their current address.
+//!
 //! Nodes stay in the order they were added; a tab's `node` is its index.
 //! Closing a node drops it, which detaches: the tmux session lives on.
 //!
@@ -61,18 +68,18 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use proxmox_api::PowerAction;
+use proxmox_api::tls::{CertTrust, Fingerprint};
 use xorp_ssh::{HostSpec, SshConnection};
 use xorp_terminal::TermSize;
 use xorp_tmux::{Divider, PaneId, Rect, WindowId};
 
-use crate::action_menu::{ActionMenu, ActionMenuEvent, MenuItem, menu_for};
-use crate::add_server::{AddServer, AddServerEvent};
-use crate::address::{
-    GuestInfo, NodeOrigin, Primary, StartWait, WaitStep, no_address_text, open_nodes,
-    primary_action, restorable, start_finished, tree_containers, wait_step, waiting_text,
+use crate::action_menu::{
+    ActionMenu, ActionMenuEvent, MenuItem, ServerAction, menu_for, server_action,
 };
+use crate::add_server::{AddServer, AddServerEvent};
 use crate::connect_view::{AlreadyOpen, ConnectView, OnConnected, SwitchToAddServer};
 use crate::container_picker::{Container, ContainerPicker, PickerEvent};
+use crate::host_key_prompt::{HostKeyPrompt, PromptEvent};
 use crate::keymap::{
     AddServer as AddServerAction, CancelConnect, ClosePane, ContainerShell, FocusDown, FocusLeft,
     FocusRight, FocusSidebar, FocusUp, NewTab, NextTab, PrevTab, Reconnect, SelectTab1, SelectTab2,
@@ -82,8 +89,10 @@ use crate::keymap::{
 use crate::node::{NodeEvent, NodeSession, NodeState};
 use crate::plain_shell::{PlainShell, TerminalEvent};
 use crate::poll::PollKind;
-use crate::servers::{Servers, ServersEvent, TaskOutcome, ssh_address};
-use crate::settings;
+use crate::servers::{
+    self, ServerError, Servers, ServersEvent, TaskOutcome, retrust_pin, ssh_address,
+};
+use crate::settings::{self, ServerConfig};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::ssh_address_form::{SshAddressEvent, SshAddressForm};
 use crate::tab_bar::{
@@ -95,6 +104,11 @@ use crate::tasks_panel::{STRIP_HEIGHT, TasksPanel, TasksPanelEvent};
 use crate::terminal::{CellMetrics, TerminalPane, cell_metrics, size_for_bounds};
 use crate::theme::TerminalTheme;
 use crate::tree::RowKey;
+use crate::tree_shell::{
+    GuestInfo, NodeOrigin, Primary, QueueStep, Removal, StartWait, WaitStep, forget_waits,
+    no_address_text, open_nodes, primary_action, queued_step, removal_plan, restore_list,
+    start_begun, start_finished, tree_containers, wait_step, waiting_text,
+};
 use crate::window_view::{
     Direction, ResizeThrottle, cell_bounds, closest_pane, divider_rect, drag_to_cells, neighbor,
     pane_bounds,
@@ -115,10 +129,7 @@ const INACTIVE_VEIL_ALPHA: f32 = 0.25;
 /// How long a notice (a failed ⌘T or ⌘D, a failed power action) stays up.
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
 
-/// Hosts compare as typed, trimmed and lowercased: `PVE1 ` is `pve1`.
-pub fn host_key(host: &str) -> String {
-    host.trim().to_lowercase()
-}
+pub use crate::tree_shell::host_key;
 
 struct NodeEntry {
     node: Entity<NodeSession>,
@@ -231,6 +242,19 @@ pub struct Workspace {
     /// Containers started by "Start and enter", entered once their Start
     /// task ends OK.
     start_waits: Vec<StartWait>,
+    /// "Trust new certificate…"'s prompt. Never open with another modal.
+    retrust: Option<RetrustPrompt>,
+    /// The pinned probe after Trust, until it answers.
+    _retrust_check: Option<Task<()>>,
+}
+
+/// The changed-certificate prompt for server `server`, showing `presented`:
+/// the only fingerprint Trust can pin.
+struct RetrustPrompt {
+    prompt: Entity<HostKeyPrompt>,
+    server: String,
+    presented: Fingerprint,
+    _events: Subscription,
 }
 
 /// The open action menu, for the row `key`, anchored at `anchor` (window
@@ -316,6 +340,8 @@ impl Workspace {
             tasks_height,
             _tasks_events: tasks_events,
             start_waits: Vec::new(),
+            retrust: None,
+            _retrust_check: None,
         };
         ws.sync_sidebar(cx);
         // Only the first server added or the last removed changes what the
@@ -343,16 +369,11 @@ impl Workspace {
                     cx.notify();
                 }),
             );
-        let restore = saved.open_nodes;
-        // A hand-edited file may repeat a host.
-        let mut deduped = settings::Settings::default();
-        deduped.set_open_nodes(&restore);
-        // A removed server's nodes don't come back.
+        // A repeated host comes back once, a removed server's nodes not at
+        // all: checked against the servers of this same settings snapshot.
+        let origins = restore_list(&saved);
+        let dropped = origins.len() != saved.open_nodes.len();
         let servers = ws.servers.clone();
-        let origins = restorable(&deduped.open_nodes, |id| {
-            servers.read(cx).state(id).is_some()
-        });
-        let dropped = origins.len() != deduped.open_nodes.len();
         if origins.is_empty() {
             if ws.full_window() {
                 ws.overlay = Some(ws.add_server_view(window, cx));
@@ -635,12 +656,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self
-            .servers
-            .read(cx)
-            .ssh_address(server, node)
-            .unwrap_or_default();
-        let view = cx.new(|cx| SshAddressForm::new(node, &current, window, cx));
+        let Some((current, derived)) = self.servers.read(cx).address_parts(server, node) else {
+            return;
+        };
+        let view = cx.new(|cx| {
+            SshAddressForm::new(node, current.as_deref(), derived.as_deref(), window, cx)
+        });
         let events = cx.subscribe_in(&view, window, Self::on_address_event);
         self.picker = None;
         self.menu = None;
@@ -672,7 +693,7 @@ impl Workspace {
             return;
         };
         self.servers.update(cx, |s, cx| {
-            s.set_node_override(&server, &node, Some(address), cx)
+            s.set_node_override(&server, &node, address.as_deref(), cx)
         });
         let Some(index) = self.tree_index(&server, &node, cx) else {
             return;
@@ -766,9 +787,13 @@ impl Workspace {
         }
     }
 
-    /// An overlay, the container picker or the action menu is open.
+    /// An overlay, the container picker, the action menu or the
+    /// changed-certificate prompt is open.
     fn modal_open(&self) -> bool {
-        self.overlay.is_some() || self.picker.is_some() || self.menu.is_some()
+        self.overlay.is_some()
+            || self.picker.is_some()
+            || self.menu.is_some()
+            || self.retrust.is_some()
     }
 
     // ---- action menu ----
@@ -782,7 +807,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay.is_some() || self.picker.is_some() {
+        if self.overlay.is_some() || self.picker.is_some() || self.retrust.is_some() {
             return;
         }
         let Some((title, items)) = menu_for(&key, self.servers.read(cx)) else {
@@ -823,13 +848,17 @@ impl Workspace {
         if self.menu.take().is_none() {
             return;
         }
+        self.focus_sidebar_or_active(window, cx);
+        cx.notify();
+    }
+
+    fn focus_sidebar_or_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sidebar_shown() {
             let handle = self.sidebar.focus_handle(cx);
             window.focus(&handle, cx);
         } else {
             self.focus_active(true, window, cx);
         }
-        cx.notify();
     }
 
     fn run_menu_item(
@@ -839,7 +868,20 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Task 11 wires the server items.
+        if let RowKey::Server(server) = key {
+            let action = self
+                .servers
+                .read(cx)
+                .state(server)
+                .and_then(|state| server_action(item, state));
+            match action {
+                Some(action) => self.run_server_action(server, action, window, cx),
+                None if item == MenuItem::TrustNewCertificate => self
+                    .show_window_notice("The certificate no longer needs trusting.".to_owned(), cx),
+                None => {}
+            }
+            return;
+        }
         match (item, key) {
             (MenuItem::Power(action), RowKey::Guest { server, vmid }) => {
                 let sent = self
@@ -864,6 +906,7 @@ impl Workspace {
                         server: server.clone(),
                         node,
                         container,
+                        upid: None,
                     }),
                     Err(message) => self.show_window_notice(message, cx),
                 }
@@ -892,7 +935,7 @@ impl Workspace {
                 message,
             } => {
                 let failed = TaskOutcome::Failed(message.clone());
-                start_finished(&mut self.start_waits, server, Some(*vmid), &failed);
+                start_finished(&mut self.start_waits, server, None, Some(*vmid), &failed);
                 self.show_window_notice(message.clone(), cx)
             }
             // Say how it ended; read the tree and task list again at once
@@ -917,14 +960,214 @@ impl Workspace {
                     .or_else(|| upid.id().and_then(|id| id.parse().ok()));
                 let start = upid.kind().is_none_or(|kind| kind == "vzstart");
                 if start
-                    && let Some(wait) = start_finished(&mut self.start_waits, server, vmid, outcome)
+                    && let Some(wait) =
+                        start_finished(&mut self.start_waits, server, Some(upid), vmid, outcome)
                 {
                     self.enter_container(&wait.server, &wait.node, wait.container, window, cx);
                 }
             }
+            ServersEvent::ActionStarted { server, vmid, upid } => {
+                start_begun(&mut self.start_waits, server, *vmid, upid)
+            }
+            ServersEvent::Reset(server) => forget_waits(&mut self.start_waits, server),
             ServersEvent::Changed(server) => self.resolve_waiting(Some(server), window, cx),
             ServersEvent::CertProblem(..) => {}
         }
+    }
+
+    // ---- server management ----
+
+    fn run_server_action(
+        &mut self,
+        server: &str,
+        action: ServerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ServerAction::Edit(config) => self.open_edit_server(config, window, cx),
+            ServerAction::TrustNew {
+                host,
+                expected,
+                presented,
+            } => self.open_retrust(server, &host, expected, presented, window, cx),
+            ServerAction::Remove => self.remove_server(server, window, cx),
+        }
+    }
+
+    /// The add-server form editing `config`, prefilled.
+    fn open_edit_server(
+        &mut self,
+        config: ServerConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.picker = None;
+        self.menu = None;
+        let servers = self.servers.clone();
+        let view = cx.new(|cx| AddServer::new(servers, Some(config), window, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_add_server_event);
+        self.overlay = Some(Overlay::AddServer {
+            view,
+            _events: events,
+        });
+        self.last_target = None;
+        cx.notify();
+    }
+
+    /// The changed-certificate prompt: `expected` on record, `presented`
+    /// now. Trust pins only `presented`, and only after a probe pinned to
+    /// it succeeds.
+    fn open_retrust(
+        &mut self,
+        server: &str,
+        host: &str,
+        expected: Fingerprint,
+        presented: Fingerprint,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() || self.picker.is_some() {
+            return;
+        }
+        self.menu = None;
+        let prompt = cx.new(|cx| {
+            HostKeyPrompt::changed_certificate(
+                host,
+                &expected.to_string(),
+                &presented.to_string(),
+                cx,
+            )
+        });
+        let events = cx.subscribe_in(&prompt, window, Self::on_retrust_answer);
+        window.focus(&prompt.focus_handle(cx), cx);
+        self.retrust = Some(RetrustPrompt {
+            prompt,
+            server: server.to_owned(),
+            presented,
+            _events: events,
+        });
+        self.last_target = None;
+        cx.notify();
+    }
+
+    fn on_retrust_answer(
+        &mut self,
+        _: &Entity<HostKeyPrompt>,
+        event: &PromptEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(retrust) = self.retrust.take() else {
+            return;
+        };
+        self.focus_sidebar_or_active(window, cx);
+        if *event == PromptEvent::Trust {
+            self.check_new_certificate(retrust.server, retrust.presented, cx);
+        }
+        cx.notify();
+    }
+
+    /// Probes server `server` pinned to `presented` (its stored secret read
+    /// off the UI thread, the request on tokio); pins `presented` only if
+    /// that succeeds.
+    fn check_new_certificate(
+        &mut self,
+        server: String,
+        presented: Fingerprint,
+        cx: &mut Context<Self>,
+    ) {
+        let (config, secrets) = {
+            let servers = self.servers.read(cx);
+            let Some(state) = servers.state(&server) else {
+                return;
+            };
+            (state.config.clone(), servers.secrets())
+        };
+        let label = config.label.clone();
+        self.show_window_notice(format!("Checking the new certificate of {label}…"), cx);
+        let account = config.id.clone();
+        let read = cx.background_spawn(async move { secrets.get(&account) });
+        let endpoint = config.endpoint();
+        self._retrust_check = Some(cx.spawn(async move |this, cx| {
+            let probed = match read.await {
+                Ok(Some(secret)) => {
+                    servers::probe(endpoint.clone(), secret, CertTrust::Pinned(presented))
+                        .await
+                        .map(|(_version, observed)| observed)
+                        .map_err(|e| e.message())
+                }
+                Ok(None) => Err(ServerError::NoSecret { label }.message()),
+                Err(error) => Err(ServerError::Secret { label, error }.message()),
+            };
+            let _ = this.update(cx, |ws, cx| {
+                ws.finish_retrust(&server, &endpoint, presented, probed, cx)
+            });
+        }));
+    }
+
+    fn finish_retrust(
+        &mut self,
+        server: &str,
+        endpoint: &proxmox_api::Endpoint,
+        presented: Fingerprint,
+        probed: Result<proxmox_api::tls::ObservedTrust, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let label = {
+            let servers = self.servers.read(cx);
+            // Removed, or edited to another endpoint, meanwhile: the answer
+            // is about a server that is no longer there.
+            match servers.state(server) {
+                Some(state) if state.config.endpoint() == *endpoint => state.config.label.clone(),
+                _ => return,
+            }
+        };
+        match retrust_pin(presented, probed) {
+            Ok(fp) => {
+                self.servers
+                    .update(cx, |s, cx| s.trust_presented(server, fp, cx));
+                self.show_window_notice(format!("Trusted the new certificate of {label}."), cx);
+            }
+            Err(message) => self.show_window_notice(message, cx),
+        }
+    }
+
+    /// Removes server `server` (already confirmed): its tree rows go with
+    /// it; its tree nodes still waiting close, those with a shell stay open
+    /// as SSH-only nodes at their current address; its start waits are
+    /// dropped. Its Keychain secret and settings entry are deleted.
+    fn remove_server(&mut self, server: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let plan = removal_plan(
+            self.nodes.iter().map(|e| {
+                let n = e.node.read(cx);
+                (&n.origin, &n.state, n.host.as_str())
+            }),
+            server,
+        );
+        for (entry, step) in self.nodes.iter().zip(&plan) {
+            if let Removal::Ssh(host) = step {
+                let host = host.clone();
+                entry.node.update(cx, |n, cx| {
+                    n.origin = NodeOrigin::Ssh { host };
+                    cx.notify();
+                });
+            }
+        }
+        forget_waits(&mut self.start_waits, server);
+        let closed: Vec<usize> = (0..plan.len())
+            .filter(|&i| plan[i] == Removal::Close)
+            .collect();
+        for index in closed.into_iter().rev() {
+            self.remove_node(index, window, cx);
+        }
+        self.servers.update(cx, |s, cx| s.remove(server, cx));
+        if !self.nodes.is_empty() {
+            // Converted nodes are labelled by their host now.
+            self.rebuild(Some, window, cx);
+        }
+        self.save_open_nodes(cx);
+        cx.notify();
     }
 
     /// Shows `message` for [`NOTICE_DURATION`], over any node's notice; a
@@ -1266,10 +1509,16 @@ impl Workspace {
         let state = node.state.clone();
         let plain = node.plain_shell();
         let trust_host = node.needs_trust().then(|| node.host.clone());
+        let queue_step = queued_step(&state, node.needs_trust());
         let entry = &mut self.nodes[index];
-        let queued = match state {
-            NodeState::Attached | NodeState::Plain { .. } => std::mem::take(&mut entry.queued),
-            _ => Vec::new(),
+        let queued = match queue_step {
+            QueueStep::Open | QueueStep::Blocked => std::mem::take(&mut entry.queued),
+            // The connect ended: a later reconnect must not open them.
+            QueueStep::Drop => {
+                entry.queued.clear();
+                Vec::new()
+            }
+            QueueStep::Keep => Vec::new(),
         };
         let prompt = match (&state, trust_host) {
             (NodeState::Disconnected { .. }, Some(host)) if entry.prompt_trust => Some(host),
@@ -1292,8 +1541,8 @@ impl Workspace {
             entry._plain_events = Some(cx.subscribe_in(&shell, window, Self::on_plain_event));
         }
         if !queued.is_empty() {
-            match state {
-                NodeState::Attached => {
+            match queue_step {
+                QueueStep::Open => {
                     for container in &queued {
                         self.open_container(index, container, cx);
                     }
@@ -1547,14 +1796,15 @@ impl Workspace {
         !self.modal_open() && !self.nodes.is_empty()
     }
 
-    /// ⌘⇧N. Not over the container picker (one overlay at a time).
+    /// ⌘⇧N. Not over the container picker or the changed-certificate
+    /// prompt (one overlay at a time).
     fn add_server_action(
         &mut self,
         _: &AddServerAction,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.picker.is_none() {
+        if self.picker.is_none() && self.retrust.is_none() {
             self.open_add_server(window, cx);
         }
     }
@@ -2353,7 +2603,8 @@ impl Render for Workspace {
                         .as_ref()
                         .map(|o| self.overlay("form-overlay", o.height(), o.view())),
                 )
-                .children(self.menu_layer(cx));
+                .children(self.menu_layer(cx))
+                .children(self.retrust.as_ref().map(|r| r.prompt.clone()));
         }
 
         let tabs = self
@@ -2407,6 +2658,7 @@ impl Render for Workspace {
                 }),
             )
             .children(self.menu_layer(cx))
+            .children(self.retrust.as_ref().map(|r| r.prompt.clone()))
     }
 }
 

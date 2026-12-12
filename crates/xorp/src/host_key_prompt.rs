@@ -1,8 +1,9 @@
 //! Modal asking whether to trust an unknown host key, and [`PendingTrust`],
 //! the one path from that modal to known_hosts, shared by the connect screen
-//! and the terminal's reconnect. The same modal, with its own copy
-//! ([`HostKeyPrompt::certificate`]), asks whether to trust a Proxmox
-//! server's certificate.
+//! and the terminal's reconnect. The same modal, with its own copy, asks
+//! whether to trust a Proxmox server's certificate
+//! ([`HostKeyPrompt::certificate`]) or its changed one
+//! ([`HostKeyPrompt::changed_certificate`]).
 //!
 //! Focus starts on the dialog itself, not a button, and the dialog binds no
 //! Enter: trusting takes a click, or Tab to **Trust and Connect** and then
@@ -85,8 +86,8 @@ pub enum PromptEvent {
 pub struct HostKeyPrompt {
     title: SharedString,
     message: SharedString,
-    fingerprint_label: SharedString,
-    fingerprint: SharedString,
+    /// Each fingerprint shown, with its label.
+    fingerprints: Vec<(SharedString, SharedString)>,
     note: SharedString,
     trust_label: SharedString,
     focus_handle: FocusHandle,
@@ -102,8 +103,7 @@ impl HostKeyPrompt {
         Self {
             title: "Unknown host key".into(),
             message: format!("The authenticity of host {host} can't be established.").into(),
-            fingerprint_label: "Key fingerprint:".into(),
-            fingerprint: fingerprint.to_owned().into(),
+            fingerprints: vec![("Key fingerprint:".into(), fingerprint.to_owned().into())],
             note: "Trusting adds this key to ~/.ssh/known_hosts.".into(),
             trust_label: "Trust and Connect".into(),
             focus_handle: cx.focus_handle(),
@@ -117,8 +117,7 @@ impl HostKeyPrompt {
         Self {
             title: "Untrusted certificate".into(),
             message: format!("{host} presented a certificate your Mac doesn't trust.").into(),
-            fingerprint_label: "SHA-256".into(),
-            fingerprint: two_lines(fingerprint).into(),
+            fingerprints: vec![("SHA-256".into(), two_lines(fingerprint).into())],
             note: "Trusting pins this certificate: Xorp will accept only it from this server."
                 .into(),
             trust_label: "Trust".into(),
@@ -126,6 +125,41 @@ impl HostKeyPrompt {
             trust_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
         }
+    }
+
+    /// For a configured Proxmox server whose certificate changed:
+    /// `expected` is the one on record, `presented` the one it shows now,
+    /// which Trust pins.
+    pub fn changed_certificate(
+        host: &str,
+        expected: &str,
+        presented: &str,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            title: "Changed certificate".into(),
+            message: format!("The certificate for {host} changed.").into(),
+            fingerprints: vec![
+                ("Expected".into(), two_lines(expected).into()),
+                ("Presented".into(), two_lines(presented).into()),
+            ],
+            note: "Trusting checks the server with the presented certificate, then pins it: \
+                   Xorp will accept only it from this server."
+                .into(),
+            trust_label: "Trust new certificate".into(),
+            focus_handle: cx.focus_handle(),
+            trust_focus: cx.focus_handle(),
+            cancel_focus: cx.focus_handle(),
+        }
+    }
+
+    /// The fingerprints shown, label and text (split over two lines).
+    pub fn fingerprints(&self) -> &[(SharedString, SharedString)] {
+        &self.fingerprints
+    }
+
+    pub fn trust_label(&self) -> &str {
+        &self.trust_label
     }
 
     fn cancel(&mut self, _: &CancelPrompt, _: &mut Window, cx: &mut Context<Self>) {
@@ -252,16 +286,18 @@ impl Render for HostKeyPrompt {
                             .child(self.title.clone()),
                     )
                     .child(div().child(self.message.clone()))
-                    .child(
+                    .children(self.fingerprints.iter().map(|(label, fingerprint)| {
                         div()
                             .flex()
                             .flex_wrap()
                             .gap(px(6.))
-                            .child(self.fingerprint_label.clone())
-                            .child(div().font_family(mono).flex().flex_col().children(
-                                self.fingerprint.lines().map(|l| div().child(l.to_owned())),
-                            )),
-                    )
+                            .child(label.clone())
+                            .child(
+                                div().font_family(mono).flex().flex_col().children(
+                                    fingerprint.lines().map(|l| div().child(l.to_owned())),
+                                ),
+                            )
+                    }))
                     .child(
                         div()
                             .text_size(px(12.))
@@ -282,7 +318,34 @@ impl Render for HostKeyPrompt {
 
 #[cfg(test)]
 mod tests {
-    use super::two_lines;
+    use super::*;
+
+    /// The changed-certificate prompt's copy: both fingerprints, labelled
+    /// `Expected` and `Presented`, and `Trust new certificate` / `Cancel`.
+    #[test]
+    fn changed_certificate_shows_both_fingerprints() {
+        let expected = vec!["11"; 32].join(":");
+        let presented = vec!["22"; 32].join(":");
+        let mut cx = gpui::TestAppContext::single();
+        let prompt =
+            cx.new(|cx| HostKeyPrompt::changed_certificate("pve1.lan", &expected, &presented, cx));
+        prompt.read_with(&cx, |p, _| {
+            assert_eq!(p.message.as_ref(), "The certificate for pve1.lan changed.");
+            let shown: Vec<(String, String)> = p
+                .fingerprints()
+                .iter()
+                .map(|(l, f)| (l.to_string(), f.replace('\n', "")))
+                .collect();
+            assert_eq!(
+                shown,
+                vec![
+                    ("Expected".to_owned(), expected.clone()),
+                    ("Presented".to_owned(), presented.clone())
+                ]
+            );
+            assert_eq!(p.trust_label(), "Trust new certificate");
+        });
+    }
 
     #[test]
     fn certificate_fingerprint_splits_in_half() {

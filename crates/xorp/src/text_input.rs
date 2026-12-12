@@ -42,6 +42,12 @@ pub struct TextInput {
 }
 
 impl TextInput {
+    /// Tests: the greyed text shown while empty.
+    #[cfg(test)]
+    pub fn placeholder(&self) -> &str {
+        &self.placeholder
+    }
+
     pub fn new(
         placeholder: impl Into<SharedString>,
         text_color: Hsla,
