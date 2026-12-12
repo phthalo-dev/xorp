@@ -114,24 +114,28 @@ pub struct ExecOutput {
 }
 
 const EXEC_CAP: usize = 1024 * 1024;
-const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn append_capped(buf: &mut Vec<u8>, data: &[u8]) {
     let room = EXEC_CAP.saturating_sub(buf.len());
     buf.extend_from_slice(&data[..data.len().min(room)]);
 }
 
-/// Run `command` on a fresh no-PTY channel and collect its output. Gives up
-/// after 10 s with `Protocol("command timed out")`.
+/// Run `command` on a fresh no-PTY channel and collect its output. Waits for
+/// the channel to close (not merely EOF). Gives up after `timeout` with
+/// `Protocol("command timed out")`. The channel is closed on every exit path.
 pub(crate) async fn exec(
     handle: Arc<Handle<ClientHandler>>,
     command: &str,
+    timeout: std::time::Duration,
 ) -> Result<ExecOutput, SshError> {
-    let run = async {
-        let mut channel = handle.channel_open_session().await?;
+    // Held out here so it can be closed after a timeout or error too.
+    let mut slot: Option<Channel<Msg>> = None;
+    let result = tokio::time::timeout(timeout, async {
+        let channel = slot.insert(handle.channel_open_session().await?);
         let mut early = Vec::new();
         channel.exec(true, command).await?;
-        await_reply(&mut channel, &mut early, "exec request").await?;
+        await_reply(channel, &mut early, "exec request").await?;
         let mut out = ExecOutput::default();
         let mut early = early.into_iter();
         loop {
@@ -149,12 +153,31 @@ pub(crate) async fn exec(
                 Some(_) => {}
             }
         }
-        let _ = channel.close().await;
         Ok(out)
-    };
-    tokio::time::timeout(EXEC_TIMEOUT, run)
-        .await
-        .unwrap_or_else(|_| Err(SshError::Protocol("command timed out".into())))
+    })
+    .await
+    .unwrap_or_else(|_| Err(SshError::Protocol("command timed out".into())));
+    if let Some(channel) = slot {
+        let _ = channel.close().await;
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_capped_truncates_at_one_mib() {
+        let mut buf = Vec::new();
+        append_capped(&mut buf, &vec![1; EXEC_CAP - 10]);
+        append_capped(&mut buf, &[2; 100]);
+        assert_eq!(buf.len(), EXEC_CAP);
+        assert_eq!(buf[EXEC_CAP - 11], 1);
+        assert_eq!(buf[EXEC_CAP - 10], 2);
+        append_capped(&mut buf, &[3; 5]);
+        assert_eq!(buf.len(), EXEC_CAP);
+    }
 }
 
 /// Wait for the server's answer to a `want_reply` request, keeping any

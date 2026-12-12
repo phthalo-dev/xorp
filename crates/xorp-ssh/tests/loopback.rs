@@ -563,3 +563,49 @@ async fn loopback_open_stream_requests_no_pty() {
     );
     assert!(fx.sizes.lock().unwrap().is_empty(), "no window change sent");
 }
+
+#[tokio::test]
+async fn loopback_exec_times_out_and_closes() {
+    let fx = start(true).await;
+    fx.trust();
+    let conn = fx.connect().await.expect("connect");
+    let err = conn
+        .exec_with_timeout("cat", Duration::from_millis(300))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, SshError::Protocol(m) if m == "command timed out"),
+        "{err:?}"
+    );
+    wait_for_closes(&fx).await;
+    drop(conn);
+}
+
+#[tokio::test]
+async fn loopback_dropping_last_stream_closes_channel() {
+    let fx = start(true).await;
+    fx.trust();
+    let conn = fx.connect().await.expect("connect");
+    let stream = conn.open_stream("cat").await.expect("open_stream");
+    let clone = stream.clone();
+    drop(stream);
+    assert_eq!(
+        fx.closes.load(Ordering::SeqCst),
+        0,
+        "a clone is still alive"
+    );
+    drop(clone);
+    wait_for_closes(&fx).await;
+    drop(conn);
+}
+
+async fn wait_for_closes(fx: &Fixture) {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while fx.closes.load(Ordering::SeqCst) == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "channel never closed"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}

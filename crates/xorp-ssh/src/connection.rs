@@ -167,10 +167,22 @@ impl SshConnection {
         channel::open(self.handle.clone(), Some(size), command).await
     }
 
-    /// Run `command` without a PTY and collect its output. Gives up after
-    /// 10 s; each output stream is capped at 1 MiB (see [`ExecOutput`]).
+    /// Run `command` without a PTY and collect its output. Waits for the
+    /// channel to close, not just EOF. Gives up after 10 s; each output
+    /// stream is capped at 1 MiB (see [`ExecOutput`]). The channel is closed
+    /// on every exit path, including timeout.
     pub async fn exec(&self, command: &str) -> Result<ExecOutput, SshError> {
-        channel::exec(self.handle.clone(), command).await
+        self.exec_with_timeout(command, channel::EXEC_TIMEOUT).await
+    }
+
+    /// [`exec`](Self::exec) with a custom timeout. Exposed for tests.
+    #[doc(hidden)]
+    pub async fn exec_with_timeout(
+        &self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<ExecOutput, SshError> {
+        channel::exec(self.handle.clone(), command, timeout).await
     }
 
     /// Run `command` on a channel with no PTY, with the same events and close
