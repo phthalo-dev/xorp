@@ -20,9 +20,10 @@
 //! layout events, so another tmux client's resize cannot start a ping-pong.
 //!
 //! Focus follows the active tab: its window's focused pane (tmux's active
-//! pane on attach and for a new window, then the user's choice), the plain shell, or the status body. It
-//! moves only when that target changes (tab switch, pane created or closed,
-//! overlay closed), so it never fights a find bar or a prompt inside a tab.
+//! pane on attach and for a new window, then the user's choice), the plain
+//! shell, or the status body. It moves only when that target changes (tab
+//! switch, pane created or closed, overlay closed), so it never fights a
+//! find bar or a prompt inside a tab.
 //!
 //! A tmux window's panes are drawn at their tmux layout rects with the
 //! dividers in the gaps between (`window_view`). ⌘D / ⌘⇧D ask tmux to split
