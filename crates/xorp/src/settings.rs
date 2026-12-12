@@ -87,6 +87,27 @@ pub enum OpenNode {
     Tree { server: String, node: String },
 }
 
+/// The sidebar's width and visibility. It shows only while a server is
+/// configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarSettings {
+    pub visible: bool,
+    /// In logical pixels.
+    pub width: u32,
+}
+
+pub const SIDEBAR_WIDTH: u32 = 260;
+
+impl Default for SidebarSettings {
+    fn default() -> Self {
+        SidebarSettings {
+            visible: true,
+            width: SIDEBAR_WIDTH,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -98,6 +119,8 @@ pub struct Settings {
     pub open_nodes: Vec<OpenNode>,
     /// Configured Proxmox servers. Files from before M3 load with none.
     pub servers: Vec<ServerConfig>,
+    /// Files from before M3 load with the default: shown.
+    pub sidebar: SidebarSettings,
     /// Set by [`Settings::load_or_default`] when the file existed but could
     /// not be read or parsed: these are then stand-in defaults, and
     /// [`Settings::save`] refuses so they never overwrite the user's file.
@@ -321,6 +344,32 @@ mod tests {
             ]
         );
         assert!(s.servers.is_empty());
+        assert_eq!(s.sidebar, SidebarSettings::default());
+        assert!(s.sidebar.visible);
+    }
+
+    #[test]
+    fn sidebar_settings_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let s = Settings {
+            sidebar: SidebarSettings {
+                visible: false,
+                width: 300,
+            },
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().sidebar, s.sidebar);
+        // A partial entry fills in the rest.
+        std::fs::write(&path, br#"{"sidebar": {"visible": false}}"#).unwrap();
+        assert_eq!(
+            Settings::load(&path).unwrap().sidebar,
+            SidebarSettings {
+                visible: false,
+                width: SIDEBAR_WIDTH
+            }
+        );
     }
 
     #[test]

@@ -13,10 +13,12 @@ pub mod runtime;
 pub mod servers;
 pub mod session;
 pub mod settings;
+pub mod sidebar;
 pub mod tab_bar;
 pub mod terminal;
 pub mod text_input;
 pub mod theme;
+pub mod tree;
 pub mod window_view;
 pub mod workspace;
 

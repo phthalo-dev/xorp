@@ -22,6 +22,8 @@ pub const WORKSPACE_CONTEXT: &str = "Workspace";
 pub const ADD_SERVER_CONTEXT: &str = "AddServer";
 /// Key context of the container picker overlay.
 pub const CONTAINER_PICKER_CONTEXT: &str = "ContainerPicker";
+/// Key context of the focused sidebar tree.
+pub const SIDEBAR_CONTEXT: &str = "Sidebar";
 
 actions!(xorp, [Quit]);
 
@@ -65,6 +67,22 @@ actions!(
         SelectTab9,
         AddServer,
         ContainerShell,
+        ToggleSidebar,
+        FocusSidebar,
+    ]
+);
+
+actions!(
+    sidebar,
+    [
+        SidebarUp,
+        SidebarDown,
+        SidebarCollapse,
+        SidebarExpand,
+        SidebarEnter,
+        SidebarEscape,
+        SidebarBackspace,
+        OpenActionMenu,
     ]
 );
 
@@ -106,6 +124,7 @@ pub fn bind_keys(cx: &mut App) {
     let workspace = Some(WORKSPACE_CONTEXT);
     let picker = Some(CONTAINER_PICKER_CONTEXT);
     let add_server = Some(ADD_SERVER_CONTEXT);
+    let sidebar = Some(SIDEBAR_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
@@ -143,6 +162,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-8", SelectTab8, workspace),
         KeyBinding::new("cmd-9", SelectTab9, workspace),
         KeyBinding::new("cmd-shift-e", ContainerShell, workspace),
+        KeyBinding::new("cmd-b", ToggleSidebar, workspace),
+        KeyBinding::new("cmd-0", FocusSidebar, workspace),
+        // Tree keys act only while the sidebar has focus; other typing
+        // there goes to its filter.
+        KeyBinding::new("up", SidebarUp, sidebar),
+        KeyBinding::new("down", SidebarDown, sidebar),
+        KeyBinding::new("left", SidebarCollapse, sidebar),
+        KeyBinding::new("right", SidebarExpand, sidebar),
+        KeyBinding::new("enter", SidebarEnter, sidebar),
+        KeyBinding::new("escape", SidebarEscape, sidebar),
+        KeyBinding::new("backspace", SidebarBackspace, sidebar),
+        KeyBinding::new("cmd-enter", OpenActionMenu, sidebar),
         KeyBinding::new("enter", FindNext, find_bar),
         KeyBinding::new("shift-enter", FindPrev, find_bar),
         KeyBinding::new("escape", CloseFind, find_bar),

@@ -1,0 +1,697 @@
+//! The sidebar: the servers' resource tree ([`crate::tree`]) as a list.
+//!
+//! It observes [`Servers`] and rebuilds its rows on every change, so a poll
+//! re-renders only the sidebar. The selection is kept by [`RowKey`] through
+//! refreshes ([`keep_selection`]).
+//!
+//! Keys act only while it has focus (the `Sidebar` context): ↑ ↓ move, ← →
+//! collapse and expand (or walk to the parent and first child), Enter opens
+//! and closes a server or storage branch and emits
+//! [`SidebarEvent::Primary`] on any other row, ⌘↩ emits
+//! [`SidebarEvent::Menu`]. Other typing filters the tree, shown in a small
+//! field at the top; Esc clears the filter first, then emits
+//! [`SidebarEvent::Escape`] (the workspace focuses the active pane).
+//!
+//! Mouse: a click selects (and focuses the sidebar), a double click is
+//! Enter, the disclosure triangle opens and closes, and a right click
+//! selects and emits `Menu` at the pointer.
+
+use std::collections::HashSet;
+use std::ops::Range;
+use std::time::SystemTime;
+
+use gpui::{
+    AnyElement, App, AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent,
+    ParentElement, Pixels, Point, Render, ScrollStrategy, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, UniformListScrollHandle, Window, div, point, prelude::FluentBuilder, px,
+    uniform_list,
+};
+
+use crate::keymap::{
+    OpenActionMenu, SIDEBAR_CONTEXT, SidebarBackspace, SidebarCollapse, SidebarDown, SidebarEnter,
+    SidebarEscape, SidebarExpand, SidebarUp,
+};
+use crate::servers::{ServerState, Servers};
+use crate::theme::TerminalTheme;
+use crate::tree::{
+    Row, RowKey, RowStatus, TreeAction, TreeServer, flatten, keep_selection, on_enter, on_left,
+    on_right, seed_expanded, toggle,
+};
+
+pub const ROW_HEIGHT: f32 = 24.;
+const INDENT: f32 = 14.;
+const FILTER_HEIGHT: f32 = 34.;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SidebarEvent {
+    /// Enter or a double click on a row other than a server or storage
+    /// branch: its primary action (Task 10 decides it per row type).
+    Primary(RowKey),
+    /// ⌘↩ or a right click: the row's action menu, anchored at the point
+    /// (window coordinates).
+    Menu(RowKey, Point<Pixels>),
+    /// Esc with an empty filter: give focus back.
+    Escape,
+}
+
+pub struct Sidebar {
+    servers: Entity<Servers>,
+    focus_handle: FocusHandle,
+    width: Pixels,
+    rows: Vec<Row>,
+    expanded: HashSet<RowKey>,
+    /// Keys whose default expansion was applied already.
+    seen: HashSet<RowKey>,
+    filter: String,
+    selected: Option<RowKey>,
+    scroll: UniformListScrollHandle,
+    theme: TerminalTheme,
+    _observe: Subscription,
+}
+
+impl EventEmitter<SidebarEvent> for Sidebar {}
+
+/// The tree's view of a server. `pending` is the VMIDs with a power action
+/// in flight.
+pub fn tree_server<'a>(state: &'a ServerState, pending: &'a HashSet<u32>) -> TreeServer<'a> {
+    TreeServer {
+        id: &state.config.id,
+        label: &state.config.label,
+        resources: &state.resources,
+        connecting: state.connecting,
+        stale: state.stale,
+        cert_problem: state.cert_problem.is_some(),
+        error: state.error().map(|e| e.message()),
+        last_update: state.last_ok.map(local_hh_mm),
+        pending,
+    }
+}
+
+/// `hh:mm` in local time.
+#[cfg(unix)]
+fn local_hh_mm(at: SystemTime) -> String {
+    let secs = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let t = secs as libc::time_t;
+    // SAFETY: `localtime_r` writes only into `tm`, which we own; a zeroed
+    // `tm` is a valid value of that plain C struct.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    if ok {
+        format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+    } else {
+        format!("{:02}:{:02}", secs / 3600 % 24, secs / 60 % 60)
+    }
+}
+
+/// `hh:mm` in UTC, where there is no `localtime_r`.
+#[cfg(not(unix))]
+fn local_hh_mm(at: SystemTime) -> String {
+    let secs = at
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!("{:02}:{:02}", secs / 3600 % 24, secs / 60 % 60)
+}
+
+impl Sidebar {
+    pub fn new(servers: Entity<Servers>, width: Pixels, cx: &mut Context<Self>) -> Self {
+        let observe = cx.observe(&servers, |sidebar, _, cx| sidebar.refresh(cx));
+        let mut sidebar = Sidebar {
+            servers,
+            focus_handle: cx.focus_handle(),
+            width,
+            rows: Vec::new(),
+            expanded: HashSet::new(),
+            seen: HashSet::new(),
+            filter: String::new(),
+            selected: None,
+            scroll: UniformListScrollHandle::new(),
+            theme: TerminalTheme::default_dark(),
+            _observe: observe,
+        };
+        sidebar.refresh(cx);
+        sidebar
+    }
+
+    pub fn rows(&self) -> &[Row] {
+        &self.rows
+    }
+
+    pub fn selected(&self) -> Option<&RowKey> {
+        self.selected.as_ref()
+    }
+
+    pub fn width(&self) -> Pixels {
+        self.width
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.focus_handle, cx);
+    }
+
+    /// Rebuilds the rows from the servers, keeping the selection by key.
+    fn refresh(&mut self, cx: &mut Context<Self>) {
+        // Task 8 seam: read `ServerState.pending` here once it exists.
+        let pending = HashSet::new();
+        let servers = self.servers.read(cx);
+        let trees: Vec<TreeServer<'_>> = servers
+            .iter()
+            .map(|state| tree_server(state, &pending))
+            .collect();
+        seed_expanded(&trees, &mut self.expanded, &mut self.seen);
+        let rows = flatten(&trees, &self.expanded, &self.filter);
+        // With nothing shown (a filter matching nothing) the selection
+        // waits for the rows to come back.
+        if let Some(i) = keep_selection(self.selected.as_ref(), &rows) {
+            self.selected = Some(rows[i].key.clone());
+        }
+        if rows != self.rows {
+            self.rows = rows;
+            cx.notify();
+        }
+    }
+
+    fn selected_index(&self) -> Option<usize> {
+        let key = self.selected.as_ref()?;
+        self.rows.iter().position(|r| r.key == *key)
+    }
+
+    fn select(&mut self, i: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.rows.get(i) {
+            self.selected = Some(row.key.clone());
+            self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+            cx.notify();
+        }
+    }
+
+    fn step(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let last = self.rows.len() - 1;
+        let i = match (self.selected_index(), down) {
+            (None, _) => 0,
+            (Some(i), true) => (i + 1).min(last),
+            (Some(i), false) => i.saturating_sub(1),
+        };
+        self.select(i, cx);
+    }
+
+    fn apply(&mut self, action: TreeAction, cx: &mut Context<Self>) {
+        match action {
+            TreeAction::Select(i) => self.select(i, cx),
+            TreeAction::Toggle(key) => {
+                toggle(&mut self.expanded, &key);
+                self.refresh(cx);
+                cx.notify();
+            }
+            TreeAction::Primary(key) => cx.emit(SidebarEvent::Primary(key)),
+            TreeAction::Nothing => {}
+        }
+    }
+
+    fn enter(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.selected_index() {
+            let action = on_enter(&self.rows[i]);
+            self.apply(action, cx);
+        }
+    }
+
+    fn collapse(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.selected_index() {
+            let action = on_left(&self.rows, i);
+            self.apply(action, cx);
+        }
+    }
+
+    fn expand(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.selected_index() {
+            let action = on_right(&self.rows, i);
+            self.apply(action, cx);
+        }
+    }
+
+    /// ⌘↩: the menu, anchored below the selected row's right end.
+    fn open_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(i) = self.selected_index() else {
+            return;
+        };
+        let state = self.scroll.0.borrow();
+        let list = state.base_handle.bounds();
+        let offset = state.base_handle.offset();
+        let anchor = point(
+            list.origin.x + self.width - px(12.),
+            list.origin.y + offset.y + px(ROW_HEIGHT) * (i + 1) as f32,
+        );
+        drop(state);
+        cx.emit(SidebarEvent::Menu(self.rows[i].key.clone(), anchor));
+    }
+
+    fn escape(&mut self, cx: &mut Context<Self>) {
+        if self.filter.is_empty() {
+            cx.emit(SidebarEvent::Escape);
+        } else {
+            self.set_filter(String::new(), cx);
+        }
+    }
+
+    pub fn set_filter(&mut self, filter: String, cx: &mut Context<Self>) {
+        if filter == self.filter {
+            return;
+        }
+        self.filter = filter;
+        self.refresh(cx);
+        if let Some(i) = self.selected_index() {
+            self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+    }
+
+    fn backspace(&mut self, cx: &mut Context<Self>) {
+        let mut filter = self.filter.clone();
+        filter.pop();
+        self.set_filter(filter, cx);
+    }
+
+    /// Plain typing goes to the filter. Bound keys never get here.
+    fn key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        let m = &event.keystroke.modifiers;
+        if m.platform || m.control || m.function {
+            return;
+        }
+        let Some(text) = &event.keystroke.key_char else {
+            return;
+        };
+        if text.chars().any(char::is_control) || (self.filter.is_empty() && text.trim().is_empty())
+        {
+            return;
+        }
+        let filter = format!("{}{text}", self.filter);
+        self.set_filter(filter, cx);
+        cx.stop_propagation();
+    }
+
+    fn row_mouse_down(
+        &mut self,
+        i: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus(window, cx);
+        self.select(i, cx);
+        if event.button == MouseButton::Right
+            && let Some(row) = self.rows.get(i)
+        {
+            cx.emit(SidebarEvent::Menu(row.key.clone(), event.position));
+        }
+    }
+
+    fn row_click(&mut self, i: usize, event: &ClickEvent, cx: &mut Context<Self>) {
+        if event.click_count() == 2 && self.selected_index() == Some(i) {
+            self.enter(cx);
+        }
+    }
+
+    fn disclosure_down(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus(window, cx);
+        if let Some(row) = self.rows.get(i).filter(|r| r.expandable) {
+            let key = row.key.clone();
+            self.select(i, cx);
+            self.apply(TreeAction::Toggle(key), cx);
+        }
+    }
+
+    fn status_color(&self, status: RowStatus) -> Option<Hsla> {
+        let t = &self.theme;
+        Some(match status {
+            RowStatus::Online | RowStatus::Running => t.ansi[2],
+            RowStatus::Offline => t.ansi[1],
+            RowStatus::Stopped => t.ansi[8],
+            RowStatus::Paused => t.ansi[3],
+            RowStatus::Other => t.ansi[5],
+            RowStatus::Pending => t.ansi[4],
+            RowStatus::None => return None,
+        })
+    }
+
+    /// The server row's full error, as its tooltip.
+    fn server_error(&self, key: &RowKey, cx: &App) -> Option<String> {
+        let RowKey::Server(id) = key else {
+            return None;
+        };
+        self.servers
+            .read(cx)
+            .state(id)
+            .and_then(|s| s.error())
+            .map(|e| e.message())
+    }
+
+    fn render_rows(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let focused = self.focus_handle.contains_focused(window, cx);
+        let selected = self.selected_index();
+        let theme = self.theme.clone();
+        let muted = theme.ansi[8];
+        range
+            .filter_map(|i| {
+                let row = self.rows.get(i)?;
+                let is_selected = selected == Some(i);
+                let mut fg = theme.foreground;
+                let mut detail_fg = muted;
+                if row.dimmed {
+                    fg = fg.opacity(0.5);
+                    detail_fg = detail_fg.opacity(0.6);
+                }
+                let disclosure = div()
+                    .id(("disclosure", i))
+                    .flex_none()
+                    .w(px(12.))
+                    .text_size(px(10.))
+                    .text_color(muted)
+                    .when(row.expandable, |d| {
+                        d.child(if row.expanded { "▾" } else { "▸" })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |s, _, window, cx| {
+                                    cx.stop_propagation();
+                                    s.disclosure_down(i, window, cx)
+                                }),
+                            )
+                    });
+                let dot = div().flex_none().size(px(7.)).rounded_full().when_some(
+                    self.status_color(row.status),
+                    |d, color| {
+                        d.bg(if row.dimmed {
+                            color.opacity(0.5)
+                        } else {
+                            color
+                        })
+                    },
+                );
+                let tooltip = self.server_error(&row.key, cx);
+                let item = div()
+                    .id(("sidebar-row", i))
+                    .h(px(ROW_HEIGHT))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .pl(px(6. + INDENT * f32::from(row.depth)))
+                    .pr(px(8.))
+                    .text_size(px(13.))
+                    .text_color(fg)
+                    .when(is_selected, |d| {
+                        d.bg(if focused {
+                            theme.selection
+                        } else {
+                            theme.selection.opacity(0.5)
+                        })
+                    })
+                    .when(!is_selected, |d| {
+                        d.hover(|s| s.bg(theme.selection.opacity(0.3)))
+                    })
+                    .child(disclosure)
+                    .child(dot)
+                    .child(
+                        div()
+                            .flex_none()
+                            .max_w(self.width * 0.6)
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .when(row.depth == 0, |d| d.font_weight(FontWeight::MEDIUM))
+                            .child(row.label.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_right()
+                            .text_size(px(11.))
+                            .text_color(detail_fg)
+                            .child(row.detail.clone()),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, e, window, cx| s.row_mouse_down(i, e, window, cx)),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |s, e, window, cx| s.row_mouse_down(i, e, window, cx)),
+                    )
+                    .on_click(cx.listener(move |s, e, _, cx| s.row_click(i, e, cx)))
+                    .when_some(tooltip, |d, text| {
+                        let text = SharedString::from(text);
+                        d.tooltip(move |_, cx| {
+                            let text = text.clone();
+                            cx.new(|_| Tooltip(text)).into()
+                        })
+                    });
+                Some(item.into_any_element())
+            })
+            .collect()
+    }
+}
+
+/// A plain text tooltip.
+struct Tooltip(SharedString);
+
+impl Render for Tooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let theme = TerminalTheme::default_dark();
+        div()
+            .max_w(px(360.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .bg(theme.selection)
+            .border_1()
+            .border_color(theme.ansi[8].opacity(0.5))
+            .text_color(theme.foreground)
+            .text_size(px(12.))
+            .child(self.0.clone())
+    }
+}
+
+impl Focusable for Sidebar {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for Sidebar {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = self.theme.clone();
+        let bg = theme.ansi[0].opacity(0.6).blend(theme.background);
+        let filter = (!self.filter.is_empty()).then(|| {
+            div()
+                .flex_none()
+                .h(px(FILTER_HEIGHT))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(theme.selection)
+                        .bg(theme.background)
+                        .text_size(px(12.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .child(format!("{}▏", self.filter)),
+                )
+        });
+        let body = if self.rows.is_empty() && !self.filter.is_empty() {
+            div()
+                .flex_1()
+                .px(px(14.))
+                .py(px(8.))
+                .text_size(px(12.))
+                .text_color(theme.ansi[8])
+                .child("No matches")
+                .into_any_element()
+        } else {
+            uniform_list(
+                "sidebar-rows",
+                self.rows.len(),
+                cx.processor(Self::render_rows),
+            )
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .into_any_element()
+        };
+        div()
+            .id("sidebar")
+            .key_context(SIDEBAR_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|s, _: &SidebarUp, _, cx| s.step(false, cx)))
+            .on_action(cx.listener(|s, _: &SidebarDown, _, cx| s.step(true, cx)))
+            .on_action(cx.listener(|s, _: &SidebarCollapse, _, cx| s.collapse(cx)))
+            .on_action(cx.listener(|s, _: &SidebarExpand, _, cx| s.expand(cx)))
+            .on_action(cx.listener(|s, _: &SidebarEnter, _, cx| s.enter(cx)))
+            .on_action(cx.listener(|s, _: &SidebarEscape, _, cx| s.escape(cx)))
+            .on_action(cx.listener(|s, _: &SidebarBackspace, _, cx| s.backspace(cx)))
+            .on_action(cx.listener(|s, _: &OpenActionMenu, _, cx| s.open_menu(cx)))
+            .on_key_down(cx.listener(|s, e, _, cx| s.key_down(e, cx)))
+            .flex_none()
+            .w(self.width)
+            .h_full()
+            .flex()
+            .flex_col()
+            .pt(px(4.))
+            .bg(bg)
+            .border_r_1()
+            .border_color(theme.selection.opacity(0.6))
+            .text_color(theme.foreground)
+            .children(filter)
+            .child(body)
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use std::sync::Arc;
+
+    use gpui::TestAppContext;
+    use proxmox_api::{MemorySecrets, Secret, SecretStore};
+
+    use super::*;
+    use crate::settings::ServerConfig;
+
+    /// A server whose host refuses connections: the row appears at once
+    /// and goes offline, never empty.
+    #[test]
+    fn added_server_shows_its_row() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut cx = TestAppContext::single();
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let servers = cx.new(|cx| Servers::new(Some(path.clone()), store, cx));
+        let sidebar = cx.new(|cx| Sidebar::new(servers.clone(), px(260.), cx));
+        assert!(sidebar.read_with(&cx, |s, _| s.rows().is_empty()));
+
+        let config = ServerConfig {
+            id: "s1".into(),
+            label: "Lab".into(),
+            host: "127.0.0.1".into(),
+            port,
+            token_id: "root@pam!xorp".into(),
+            cert_sha256: None,
+            cert_system_trusted: false,
+            node_overrides: Default::default(),
+        };
+        servers.update(&mut cx, |s, cx| s.add(config, Secret::new("s3cret"), cx));
+        let rows = sidebar.read_with(&cx, |s, _| s.rows().to_vec());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, RowKey::Server("s1".into()));
+        assert_eq!(rows[0].label, "Lab");
+        assert_eq!(rows[0].detail, "Connecting…");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let row = sidebar.read_with(&cx, |s, _| s.rows()[0].clone());
+            if row.status == RowStatus::Offline {
+                assert!(
+                    row.detail.starts_with("Couldn't reach 127.0.0.1"),
+                    "{row:?}"
+                );
+                assert!(!row.detail.contains("s3cret"));
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "never went offline");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Typing filters, Esc clears the filter first and then hands focus
+    /// back; ⌘↩ asks for the menu of the selected row.
+    #[test]
+    fn keys_filter_escape_and_menu() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut cx = TestAppContext::single();
+        cx.update(crate::keymap::bind_keys);
+        // No secret stored: it never connects anywhere.
+        let mut settings = crate::settings::Settings::default();
+        settings.upsert_server(ServerConfig {
+            id: "s1".into(),
+            label: "Lab".into(),
+            host: "pve.invalid".into(),
+            port: 8006,
+            token_id: "root@pam!xorp".into(),
+            cert_sha256: None,
+            cert_system_trusted: false,
+            node_overrides: Default::default(),
+        });
+        settings.save(&path).unwrap();
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let servers = cx.new(|cx| Servers::new(Some(path.clone()), store, cx));
+        let window = cx.add_window(|_, cx| Sidebar::new(servers.clone(), px(260.), cx));
+        let view = window.root(&mut cx).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, e: &SidebarEvent, _| {
+                seen.borrow_mut().push(e.clone())
+            })
+            .detach()
+        });
+        cx.run_until_parked();
+        window
+            .update(&mut cx, |s, window, cx| s.focus(window, cx))
+            .unwrap();
+
+        cx.simulate_keystrokes(window.into(), "down");
+        assert_eq!(
+            view.read_with(&cx, |s, _| s.selected().cloned()),
+            Some(RowKey::Server("s1".into()))
+        );
+
+        cx.simulate_keystrokes(window.into(), "z q");
+        view.read_with(&cx, |s, _| {
+            assert_eq!(s.filter, "zq");
+            assert!(s.rows().is_empty());
+        });
+        cx.simulate_keystrokes(window.into(), "backspace");
+        assert_eq!(view.read_with(&cx, |s, _| s.filter.clone()), "z");
+        cx.simulate_keystrokes(window.into(), "escape");
+        view.read_with(&cx, |s, _| {
+            assert!(s.filter.is_empty());
+            assert_eq!(s.rows().len(), 1);
+            assert_eq!(s.selected(), Some(&RowKey::Server("s1".into())));
+        });
+        assert!(events.borrow().is_empty(), "the first Esc only cleared");
+
+        cx.simulate_keystrokes(window.into(), "cmd-enter escape");
+        let events = events.borrow();
+        assert!(matches!(
+            events.as_slice(),
+            [SidebarEvent::Menu(RowKey::Server(id), _), SidebarEvent::Escape] if id == "s1"
+        ));
+    }
+}

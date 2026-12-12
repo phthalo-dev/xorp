@@ -8,6 +8,12 @@
 //! "back to connect" and a host-key reconnect open the connect view there,
 //! prefilled. One overlay at a time.
 //!
+//! While a server is configured the sidebar's resource tree sits left of
+//! the tabs (⌘B hides it, ⌘0 focuses it, Esc there returns focus to the
+//! active tab); its visibility is saved. The sidebar follows the servers
+//! itself, so the workspace re-renders only when the first server is added
+//! or the last removed.
+//!
 //! Nodes stay in the order they were added; a tab's `node` is its index.
 //! Closing a node drops it, which detaches: the tmux session lives on.
 //!
@@ -53,14 +59,15 @@ use crate::connect_view::{AlreadyOpen, ConnectView, OnConnected, SwitchToAddServ
 use crate::container_picker::{Container, ContainerPicker, PickerEvent};
 use crate::keymap::{
     AddServer as AddServerAction, CancelConnect, ClosePane, ContainerShell, FocusDown, FocusLeft,
-    FocusRight, FocusUp, NewTab, NextTab, PrevTab, Reconnect, SelectTab1, SelectTab2, SelectTab3,
-    SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight,
-    WORKSPACE_CONTEXT,
+    FocusRight, FocusSidebar, FocusUp, NewTab, NextTab, PrevTab, Reconnect, SelectTab1, SelectTab2,
+    SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown,
+    SplitRight, ToggleSidebar, WORKSPACE_CONTEXT,
 };
 use crate::node::{NodeEvent, NodeSession, NodeState};
 use crate::plain_shell::{PlainShell, TerminalEvent};
 use crate::servers::Servers;
 use crate::settings;
+use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::tab_bar::{
     NodeTabs, TabKey, TabView, render_tab_bar, retarget, select_tab, step_tab, tab_order,
     without_node,
@@ -162,7 +169,15 @@ pub struct Workspace {
     theme: TerminalTheme,
     /// The configured Proxmox servers, polled while the app runs.
     servers: Entity<Servers>,
+    /// Whether any server is configured, as last seen: the only thing about
+    /// the servers the workspace itself draws (the sidebar follows the rest).
+    has_servers: bool,
     _servers_observe: Option<Subscription>,
+    /// The resource tree, left of the tabs while a server is configured and
+    /// it isn't hidden (⌘B).
+    sidebar: Entity<Sidebar>,
+    sidebar_settings: settings::SidebarSettings,
+    _sidebar_events: Subscription,
 }
 
 /// The open container picker and the node it lists.
@@ -198,6 +213,14 @@ impl Workspace {
     /// full-window add-server form.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         window.set_window_title(APP_TITLE);
+        let saved = settings::settings_path()
+            .map(|path| settings::Settings::load_or_default(&path))
+            .unwrap_or_default();
+        let servers = cx.new(|cx| Servers::new(settings::settings_path(), secret_store(), cx));
+        let width = px(saved.sidebar.width as f32);
+        let sidebar = cx.new(|cx| Sidebar::new(servers.clone(), width, cx));
+        let sidebar_events = cx.subscribe_in(&sidebar, window, Self::on_sidebar_event);
+        let has_servers = servers.read(cx).iter().next().is_some();
         let mut ws = Self {
             nodes: Vec::new(),
             order: Vec::new(),
@@ -209,24 +232,39 @@ impl Workspace {
             drag: None,
             picker: None,
             theme: TerminalTheme::default_dark(),
-            servers: cx.new(|cx| Servers::new(settings::settings_path(), secret_store(), cx)),
+            servers,
+            has_servers,
             _servers_observe: None,
+            sidebar,
+            sidebar_settings: saved.sidebar,
+            _sidebar_events: sidebar_events,
         };
-        // The last server removed with no node open: the full-window form.
-        ws._servers_observe = Some(cx.observe_in(&ws.servers, window, |ws, _, window, cx| {
-            if ws.full_window(cx) && ws.overlay.is_none() {
-                ws.overlay = Some(ws.add_server_view(window, cx));
-            }
-            cx.notify();
-        }));
-        let restore = settings::settings_path()
-            .map(|path| settings::Settings::load_or_default(&path).open_nodes)
-            .unwrap_or_default();
+        // Only the first server added or the last removed changes what the
+        // workspace draws; polls re-render the sidebar alone. The last one
+        // removed with no node open: the full-window form.
+        ws._servers_observe =
+            Some(
+                cx.observe_in(&ws.servers, window, |ws, servers, window, cx| {
+                    let has_servers = servers.read(cx).iter().next().is_some();
+                    if has_servers == ws.has_servers {
+                        return;
+                    }
+                    ws.has_servers = has_servers;
+                    if ws.full_window() && ws.overlay.is_none() {
+                        ws.overlay = Some(ws.add_server_view(window, cx));
+                    }
+                    if !has_servers {
+                        ws.focus_active(true, window, cx);
+                    }
+                    cx.notify();
+                }),
+            );
+        let restore = saved.open_nodes;
         // A hand-edited file may repeat a host.
         let mut deduped = settings::Settings::default();
         deduped.set_open_nodes(&restore);
         if deduped.open_nodes.is_empty() {
-            if ws.full_window(cx) {
+            if ws.full_window() {
                 ws.overlay = Some(ws.add_server_view(window, cx));
             } else {
                 window.focus(&ws.status_focus, cx);
@@ -247,8 +285,62 @@ impl Workspace {
     }
 
     /// No node and no server: the form fills the window and can't be closed.
-    fn full_window(&self, cx: &App) -> bool {
-        self.nodes.is_empty() && self.servers.read(cx).iter().next().is_none()
+    fn full_window(&self) -> bool {
+        self.nodes.is_empty() && !self.has_servers
+    }
+
+    // ---- sidebar ----
+
+    fn sidebar_shown(&self) -> bool {
+        self.has_servers && self.sidebar_settings.visible
+    }
+
+    fn set_sidebar_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        if self.sidebar_settings.visible == visible {
+            return;
+        }
+        self.sidebar_settings.visible = visible;
+        if let Some(path) = settings::settings_path() {
+            save_sidebar(&path, self.sidebar_settings);
+        }
+        cx.notify();
+    }
+
+    /// ⌘B. Hiding it while it has focus gives focus to the active tab.
+    fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_servers {
+            return;
+        }
+        let visible = !self.sidebar_settings.visible;
+        self.set_sidebar_visible(visible, cx);
+        if !visible && self.sidebar.focus_handle(cx).contains_focused(window, cx) {
+            self.focus_active(true, window, cx);
+        }
+    }
+
+    /// ⌘0: shows the sidebar if hidden and focuses it. Not over an overlay.
+    fn focus_sidebar(&mut self, _: &FocusSidebar, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_servers || self.overlay.is_some() || self.picker.is_some() {
+            return;
+        }
+        self.set_sidebar_visible(true, cx);
+        let handle = self.sidebar.focus_handle(cx);
+        window.focus(&handle, cx);
+    }
+
+    fn on_sidebar_event(
+        &mut self,
+        _: &Entity<Sidebar>,
+        event: &SidebarEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            SidebarEvent::Escape => self.focus_active(true, window, cx),
+            // Task 10 wires the primary action per row type (shells), Task 8
+            // the action menu.
+            SidebarEvent::Primary(_) | SidebarEvent::Menu(..) => {}
+        }
     }
 
     fn add_server_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Overlay {
@@ -270,6 +362,8 @@ impl Workspace {
     ) {
         match event {
             AddServerEvent::Added(_) => {
+                // A new server shows the tree, even if it was hidden.
+                self.set_sidebar_visible(true, cx);
                 self.overlay = None;
                 self.last_target = None;
                 self.focus_active(true, window, cx);
@@ -435,7 +529,7 @@ impl Workspace {
         if self.nodes.is_empty() {
             window.set_window_title(APP_TITLE);
             if self.overlay.is_none() {
-                if self.full_window(cx) {
+                if self.full_window() {
                     self.overlay = Some(self.add_server_view(window, cx));
                 } else {
                     self.focus_active(true, window, cx);
@@ -806,7 +900,7 @@ impl Workspace {
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.full_window(cx) || self.overlay.is_none() {
+        if self.full_window() || self.overlay.is_none() {
             return;
         }
         self.overlay = None;
@@ -1452,6 +1546,19 @@ impl Workspace {
         .size_full()
     }
 
+    /// The window's layout under any overlay: the sidebar (if shown) left
+    /// of `main`, with the tasks strip's slot below both (Task 9).
+    fn frame(&self, sidebar: Option<Entity<Sidebar>>, main: impl IntoElement) -> impl IntoElement {
+        div().size_full().flex().flex_col().child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .children(sidebar)
+                .child(div().flex_1().min_w_0().h_full().child(main)),
+        )
+    }
+
     fn overlay(&self, id: &'static str, height: f32, child: impl IntoElement) -> impl IntoElement {
         div()
             .id(id)
@@ -1509,13 +1616,16 @@ impl Render for Workspace {
             .on_action(cx.listener(|ws, _: &SelectTab7, w, cx| ws.select(7, w, cx)))
             .on_action(cx.listener(|ws, _: &SelectTab8, w, cx| ws.select(8, w, cx)))
             .on_action(cx.listener(|ws, _: &SelectTab9, w, cx| ws.select(9, w, cx)))
+            .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::focus_sidebar))
             .bg(self.theme.background)
             .text_color(self.theme.foreground)
             .text_size(px(14.));
 
-        if self.full_window(cx) {
+        if self.full_window() {
             return root.children(self.overlay.as_ref().map(Overlay::view));
         }
+        let sidebar = self.sidebar_shown().then(|| self.sidebar.clone());
         if self.nodes.is_empty() {
             let empty = div()
                 .track_focus(&self.status_focus)
@@ -1525,7 +1635,7 @@ impl Render for Workspace {
                 .justify_center()
                 .text_color(self.theme.ansi[8])
                 .child(EMPTY_TEXT);
-            return root.child(empty).children(
+            return root.child(self.frame(sidebar, empty)).children(
                 self.overlay
                     .as_ref()
                     .map(|o| self.overlay("form-overlay", o.height(), o.view())),
@@ -1565,10 +1675,13 @@ impl Render for Workspace {
             .child(self.sizer(cx))
             .children(self.drag.is_some().then(|| self.drag_tracker(cx)));
 
-        root.flex()
+        let main = div()
+            .size_full()
+            .flex()
             .flex_col()
             .child(tab_bar)
-            .child(content)
+            .child(content);
+        root.child(self.frame(sidebar, main))
             .children(
                 self.overlay
                     .as_ref()
@@ -1609,6 +1722,21 @@ fn secret_store() -> std::sync::Arc<dyn proxmox_api::SecretStore> {
 #[cfg(not(target_os = "macos"))]
 fn secret_store() -> std::sync::Arc<dyn proxmox_api::SecretStore> {
     std::sync::Arc::new(proxmox_api::MemorySecrets::new())
+}
+
+/// Writes the sidebar's settings, keeping the rest of the file.
+fn save_sidebar(path: &std::path::Path, sidebar: settings::SidebarSettings) {
+    let mut settings = match settings::Settings::load(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("xorp: not saving the sidebar: {e}");
+            return;
+        }
+    };
+    settings.sidebar = sidebar;
+    if let Err(e) = settings.save(path) {
+        eprintln!("xorp: could not save {}: {e}", path.display());
+    }
 }
 
 /// Writes `hosts` as the open nodes, keeping the rest of the file.
