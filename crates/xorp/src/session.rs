@@ -140,14 +140,13 @@ pub enum NodeOpen {
 }
 
 async fn open_node(
-    connection: SshConnection,
+    connection: Option<SshConnection>,
     spec: HostSpec,
     size: TermSize,
 ) -> Result<(SshConnection, NodeOpen), SshError> {
-    let connection = if connection.is_closed() {
-        SshConnection::connect(&spec, &known_hosts_path()?).await?
-    } else {
-        connection
+    let connection = match connection {
+        Some(connection) if !connection.is_closed() => connection,
+        _ => SshConnection::connect(&spec, &known_hosts_path()?).await?,
     };
     let probe = connection.exec("tmux -V").await?;
     let support = parse_tmux_version(&String::from_utf8_lossy(&probe.stdout));
@@ -176,11 +175,12 @@ async fn bounded<T>(
         .unwrap_or_else(|_| Err(SshError::Protocol(TIMED_OUT.into())))
 }
 
-/// On the tokio runtime: reconnects to `spec` if `connection` has closed,
-/// probes `tmux -V`, then opens the control stream, or a login shell PTY of
-/// `size` when tmux is missing or too old. Returns the connection used.
+/// On the tokio runtime: connects to `spec` if there is no `connection` (a
+/// node restored on launch) or it has closed, probes `tmux -V`, then opens
+/// the control stream, or a login shell PTY of `size` when tmux is missing
+/// or too old. Returns the connection used.
 pub fn spawn_open_node(
-    connection: SshConnection,
+    connection: Option<SshConnection>,
     spec: HostSpec,
     size: TermSize,
 ) -> impl Future<Output = Result<(SshConnection, NodeOpen), SshError>> {
@@ -209,6 +209,18 @@ impl OpenFailure {
             SshError::UnknownHostKey { fingerprint, key } => Self::NeedsTrust { fingerprint, key },
             e => Self::Failed(error_message(&e, host)),
         }
+    }
+}
+
+/// Why a node's own (re)connect failed, as its status text, and whether the
+/// host key needs the connect view: the node never prompts. An unknown key
+/// is only named here; a changed key keeps its full explanation, and the
+/// connect view refuses it again rather than accepting it.
+pub fn node_failure(e: &SshError, host: &str) -> (String, bool) {
+    match e {
+        SshError::UnknownHostKey { .. } => (format!("Host key for {host} needs confirming"), true),
+        SshError::HostKeyChanged { .. } => (error_message(e, host), true),
+        e => (error_message(e, host), false),
     }
 }
 
@@ -317,6 +329,37 @@ pub fn host_key_prompt_message(host: &str, fingerprint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_failure_never_prompts_for_host_keys() {
+        let (text, trust) = node_failure(
+            &SshError::UnknownHostKey {
+                fingerprint: "SHA256:abc".into(),
+                key: test_key(),
+            },
+            "pve1",
+        );
+        assert_eq!(text, "Host key for pve1 needs confirming");
+        assert!(trust);
+
+        let changed = SshError::HostKeyChanged {
+            known_fingerprint: "SHA256:old".into(),
+            presented_fingerprint: "SHA256:new".into(),
+            line: 3,
+        };
+        let (text, trust) = node_failure(&changed, "pve1");
+        assert_eq!(text, error_message(&changed, "pve1"));
+        assert!(
+            trust,
+            "a changed key goes through the connect view, never accepted here"
+        );
+
+        let timeout = SshError::Protocol(TIMED_OUT.into());
+        assert_eq!(
+            node_failure(&timeout, "pve1"),
+            ("Timed out connecting to pve1".to_string(), false)
+        );
+    }
 
     #[test]
     fn tmux_version_parsing() {

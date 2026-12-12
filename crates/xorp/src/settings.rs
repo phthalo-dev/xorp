@@ -1,9 +1,12 @@
-//! App settings persisted as JSON: for M1 only the recent hosts list.
+//! App settings persisted as JSON: the recent hosts and the nodes to reopen
+//! on launch.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+use crate::workspace::host_key;
 
 /// Most recent hosts kept.
 pub const MAX_RECENT: usize = 10;
@@ -13,6 +16,10 @@ pub const MAX_RECENT: usize = 10;
 pub struct Settings {
     /// Most recent first.
     pub recent_hosts: Vec<String>,
+    /// The open nodes' host inputs (as typed in the connect view), in tab
+    /// order, reopened on launch. Kept on quit; a node closed by the user
+    /// leaves it. Files from before it existed load with none.
+    pub open_nodes: Vec<String>,
 }
 
 /// `~/Library/Application Support/Xorp/settings.json` on macOS.
@@ -53,6 +60,18 @@ impl Settings {
         self.recent_hosts.retain(|h| h != host);
         self.recent_hosts.insert(0, host.to_owned());
         self.recent_hosts.truncate(MAX_RECENT);
+    }
+
+    /// The open nodes, in tab order: trimmed, blanks dropped, and a host
+    /// already listed (compared as [`host_key`]) dropped.
+    pub fn set_open_nodes(&mut self, hosts: &[String]) {
+        let mut seen = std::collections::HashSet::new();
+        self.open_nodes = hosts
+            .iter()
+            .map(|h| h.trim())
+            .filter(|h| !h.is_empty() && seen.insert(host_key(h)))
+            .map(str::to_owned)
+            .collect();
     }
 }
 
@@ -103,6 +122,38 @@ mod tests {
         assert_eq!(Settings::load(&path), Settings::default());
         std::fs::write(&path, br#"{"recent_hosts": 5}"#).unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
+    }
+
+    #[test]
+    fn open_nodes_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Xorp").join("settings.json");
+        let mut s = Settings::default();
+        s.push_recent("pve1");
+        s.set_open_nodes(&[
+            "pve2".to_string(),
+            " root@10.0.0.5 ".to_string(),
+            "PVE2".to_string(),
+            "   ".to_string(),
+            "pve1".to_string(),
+        ]);
+        assert_eq!(
+            s.open_nodes,
+            vec!["pve2".to_string(), "root@10.0.0.5".into(), "pve1".into()],
+            "tab order kept, trimmed, blanks and case-insensitive duplicates dropped"
+        );
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path), s);
+    }
+
+    #[test]
+    fn old_settings_file_without_open_nodes_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, br#"{"recent_hosts": ["pve1", "pve2"]}"#).unwrap();
+        let s = Settings::load(&path);
+        assert_eq!(s.recent_hosts, vec!["pve1".to_string(), "pve2".into()]);
+        assert!(s.open_nodes.is_empty());
     }
 
     #[test]

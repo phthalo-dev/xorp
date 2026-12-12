@@ -18,6 +18,13 @@
 //! with a fresh client and keeps every pane and window whose id survived.
 //! Dropping the session only closes the channel, which detaches: the tmux
 //! session lives on.
+//!
+//! A node restored on launch ([`NodeSession::restore`]) starts without an
+//! SSH connection or a resolved spec: its first open resolves the host as
+//! the connect view does and connects itself. It never prompts for a host
+//! key; an unknown or changed key leaves it `Disconnected` with
+//! [`NodeSession::needs_trust`], and the connect view (which can prompt)
+//! hands it a connection through [`NodeSession::adopt`].
 
 use std::collections::{HashMap, HashSet};
 
@@ -31,7 +38,7 @@ use xorp_tmux::{
 };
 
 use crate::plain_shell::PlainShell;
-use crate::session::{self, NodeOpen, error_message, plain_hint};
+use crate::session::{self, NodeOpen, error_message, node_failure, plain_hint};
 use crate::terminal::pump::{Batch, run_pump, yield_to_ui};
 use crate::terminal::{INITIAL_SIZE, PaneIo, TerminalPane, TmuxSink};
 
@@ -429,8 +436,13 @@ pub struct NodeSession {
     /// The host as the user typed it.
     pub host: String,
     pub state: NodeState,
-    spec: HostSpec,
-    connection: SshConnection,
+    /// `None` until a restored node first resolves its host.
+    spec: Option<HostSpec>,
+    /// `None` until a restored node first connects.
+    connection: Option<SshConnection>,
+    /// The last open failed on the host key: only the connect view may
+    /// confirm it.
+    needs_trust: bool,
     mirror: Mirror,
     panes: HashMap<PaneId, Entity<TerminalPane>>,
     plain: Option<Entity<PlainShell>>,
@@ -453,11 +465,28 @@ impl NodeSession {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::start(host, Some(spec), Some(connection), window, cx)
+    }
+
+    /// A node reopened on launch from its saved host input: resolves and
+    /// connects on its own, in the background. See the module docs.
+    pub fn restore(host: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::start(host, None, None, window, cx)
+    }
+
+    fn start(
+        host: String,
+        spec: Option<HostSpec>,
+        connection: Option<SshConnection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let mut node = Self {
             host,
             state: NodeState::Connecting,
             spec,
             connection,
+            needs_trust: false,
             mirror: Mirror::default(),
             panes: HashMap::new(),
             plain: None,
@@ -479,9 +508,33 @@ impl NodeSession {
         self.panes.get(&id).cloned()
     }
 
-    /// The node's SSH connection, for one-off commands (`exec`).
-    pub fn connection(&self) -> SshConnection {
+    /// The node's SSH connection, for one-off commands (`exec`); `None`
+    /// before a restored node first connects.
+    pub fn connection(&self) -> Option<SshConnection> {
         self.connection.clone()
+    }
+
+    /// The last open stopped at an unknown or changed host key: reconnect
+    /// through the connect view, which prompts (or refuses), then
+    /// [`NodeSession::adopt`].
+    pub fn needs_trust(&self) -> bool {
+        self.needs_trust && self.state.can_reconnect()
+    }
+
+    /// A connection the connect view made for this host (after its host key
+    /// prompt): open on it, as [`NodeSession::reconnect`] would.
+    pub fn adopt(
+        &mut self,
+        spec: HostSpec,
+        connection: SshConnection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.state.can_reconnect() {
+            self.spec = Some(spec);
+            self.connection = Some(connection);
+            self.open(window, cx);
+        }
     }
 
     pub fn plain_shell(&self) -> Option<Entity<PlainShell>> {
@@ -538,8 +591,8 @@ impl NodeSession {
         }
     }
 
-    /// From `Disconnected` or `Ended`: reconnects if the SSH connection is
-    /// gone, then probes and attaches again with a fresh client. A plain
+    /// From `Disconnected` or `Ended`: connects if there is no live SSH
+    /// connection, then probes and attaches again with a fresh client. A plain
     /// shell reconnects itself (⌘R on its banner).
     pub fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.state.can_reconnect() {
@@ -562,25 +615,42 @@ impl NodeSession {
 
     /// Probe and open on the tokio runtime, then attach or fall back.
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.needs_trust = false;
+        // Resolved here, not when restored, so a fixed ~/.ssh/config is
+        // picked up by the next reconnect.
+        let spec = match &self.spec {
+            Some(spec) => spec.clone(),
+            None => match session::resolve(&self.host) {
+                Ok(spec) => {
+                    self.spec = Some(spec.clone());
+                    spec
+                }
+                Err(e) => {
+                    let reason = error_message(&e, &self.host);
+                    self.set_state(NodeState::Disconnected { reason }, cx);
+                    return;
+                }
+            },
+        };
         self.set_state(NodeState::Connecting, cx);
-        let opening =
-            session::spawn_open_node(self.connection.clone(), self.spec.clone(), INITIAL_SIZE);
+        let opening = session::spawn_open_node(self.connection.clone(), spec.clone(), INITIAL_SIZE);
         self._opening = Some(cx.spawn_in(window, async move |this, cx| {
             let result = opening.await;
             let _ = this.update_in(cx, |node, window, cx| {
                 node._opening = None;
                 match result {
                     Ok((connection, open)) => {
-                        node.connection = connection;
+                        node.connection = Some(connection);
                         match open {
                             NodeOpen::Tmux(channel) => node.attach(channel, window, cx),
                             NodeOpen::Plain { channel, support } => {
-                                node.open_plain(channel, &support, window, cx)
+                                node.open_plain(channel, spec, &support, window, cx)
                             }
                         }
                     }
                     Err(e) => {
-                        let reason = error_message(&e, &node.host);
+                        let (reason, needs_trust) = node_failure(&e, &node.host);
+                        node.needs_trust = needs_trust;
                         node.set_state(NodeState::Disconnected { reason }, cx);
                     }
                 }
@@ -591,12 +661,13 @@ impl NodeSession {
     fn open_plain(
         &mut self,
         channel: PtyChannel,
+        spec: HostSpec,
         support: &TmuxSupport,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let hint = plain_hint(support, &self.host).unwrap_or_default();
-        let (host, spec, notice) = (self.host.clone(), self.spec.clone(), hint.clone());
+        let (host, notice) = (self.host.clone(), hint.clone());
         self.plain = Some(cx.new(|cx| {
             let mut shell = PlainShell::new(channel, host, spec, window, cx);
             shell.set_notice(Some(notice));

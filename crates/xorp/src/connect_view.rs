@@ -187,6 +187,11 @@ impl ConnectView {
     ) {
         match result {
             Ok(connection) => {
+                // Re-read first: the workspace saves the open nodes to the
+                // same file, and this view's copy may predate that.
+                if let Some(path) = &self.settings_path {
+                    self.settings = Settings::load(path);
+                }
                 self.settings.push_recent(&host);
                 if let Some(path) = &self.settings_path
                     && let Err(e) = self.settings.save(path)

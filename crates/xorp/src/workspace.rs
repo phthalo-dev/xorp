@@ -7,6 +7,13 @@
 //! Nodes stay in the order they were added; a tab's `node` is its index.
 //! Closing a node drops it, which detaches: the tmux session lives on.
 //!
+//! The open nodes' host inputs are saved (`Settings::open_nodes`, in tab
+//! order) whenever a node is added or closed, never on quit, and reopened
+//! on launch: each restored node shows its status tab ("Connecting to …")
+//! and connects in the background, all at once. One that fails says why
+//! there, with Reconnect and Remove; one stopped by its host key reconnects
+//! through the add-node overlay, whose prompt confirms it.
+//!
 //! The content area below the tab bar is measured at layout, in cells, and
 //! every node's tmux client is sized to it (`set_client_size`) whenever it
 //! changes: window resizes and the tab bar appearing. Never from node or
@@ -140,20 +147,39 @@ fn resize_cursor(divider: &Divider) -> CursorStyle {
 }
 
 impl Workspace {
+    /// Reopens the nodes saved as open; with none, the full-window connect
+    /// view.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         window.set_window_title(APP_TITLE);
-        Self {
+        let mut ws = Self {
             nodes: Vec::new(),
             order: Vec::new(),
             active: None,
-            connect: Some(Self::connect_view(None, window, cx)),
+            connect: None,
             status_focus: cx.focus_handle(),
             last_target: None,
             content_size: None,
             drag: None,
             picker: None,
             theme: TerminalTheme::default_dark(),
+        };
+        let restore = settings::settings_path()
+            .map(|path| settings::Settings::load(&path).open_nodes)
+            .unwrap_or_default();
+        // A hand-edited file may repeat a host.
+        let mut deduped = settings::Settings::default();
+        deduped.set_open_nodes(&restore);
+        if deduped.open_nodes.is_empty() {
+            ws.connect = Some(Self::connect_view(None, window, cx));
+        } else {
+            for host in deduped.open_nodes {
+                let node = cx.new(|cx| NodeSession::restore(host, window, cx));
+                ws.push_node(node, window, cx);
+            }
+            // With no active tab yet, the first one: the first node's.
+            ws.rebuild(Some, window, cx);
         }
+        ws
     }
 
     fn connect_view(
@@ -191,12 +217,42 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let key = host_key(&host);
+        // A node waiting on its host key, which the connect view just
+        // confirmed: it takes this connection.
+        if let Some(index) = self.nodes.iter().position(|e| e.host_key == key)
+            && self.nodes[index].node.read(cx).needs_trust()
+        {
+            self.nodes[index]
+                .node
+                .update(cx, |node, cx| node.adopt(spec, connection, window, cx));
+            self.connect = None;
+            self.last_target = None;
+            self.activate_node(index, window, cx);
+            return;
+        }
         // Checked before connecting too; this catches a host opened since.
         if self.focus_host(&host, window, cx) {
             return;
         }
-        let key = host_key(&host);
         let node = cx.new(|cx| NodeSession::connect(host, spec, connection, window, cx));
+        self.push_node(node, window, cx);
+        let index = self.nodes.len() - 1;
+        self.connect = None;
+        self.rebuild(Some, window, cx);
+        self.activate_node(index, window, cx);
+        self.save_open_nodes(cx);
+    }
+
+    /// Adds `node` after the others, following its events. Tabs are not
+    /// rebuilt.
+    fn push_node(
+        &mut self,
+        node: Entity<NodeSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = host_key(&node.read(cx).host);
         if let Some(size) = self.content_size {
             node.update(cx, |node, _| node.set_client_size(size));
         }
@@ -220,17 +276,30 @@ impl Workspace {
             _observe: observe,
             _plain_events: None,
         });
-        let index = self.nodes.len() - 1;
-        self.connect = None;
-        self.rebuild(Some, window, cx);
-        self.activate_node(index, window, cx);
+    }
+
+    /// Saves the open nodes' hosts, in tab order, for the next launch.
+    fn save_open_nodes(&self, cx: &App) {
+        if let Some(path) = settings::settings_path() {
+            let hosts: Vec<String> = self
+                .nodes
+                .iter()
+                .map(|e| e.node.read(cx).host.clone())
+                .collect();
+            save_open_nodes(&path, &hosts);
+        }
     }
 
     /// If `host` is already open: closes the overlay, focuses the node's
-    /// first tab and returns `true`.
+    /// first tab and returns `true`. A node waiting on its host key does not
+    /// count, so the connect view goes on to connect (and prompt) for it.
     fn focus_host(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let key = host_key(host);
-        let Some(index) = self.nodes.iter().position(|e| e.host_key == key) else {
+        let Some(index) = self
+            .nodes
+            .iter()
+            .position(|e| e.host_key == key && !e.node.read(cx).needs_trust())
+        else {
             return false;
         };
         self.connect = None;
@@ -239,13 +308,14 @@ impl Workspace {
         true
     }
 
-    /// Drops the node (detaching it). With none left, the full-window
-    /// connect view returns.
+    /// Drops the node (detaching it) and forgets it for the next launch.
+    /// With none left, the full-window connect view returns.
     fn remove_node(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.nodes.len() {
             return;
         }
         self.nodes.remove(index);
+        self.save_open_nodes(cx);
         self.drag = None;
         // Its node numbers may have shifted.
         self.picker = None;
@@ -613,9 +683,14 @@ impl Workspace {
         let host = session.host.clone();
         let connection = session.connection();
         let message = self.picker_blocked(node, cx);
-        let view = cx.new(|cx| match message {
-            Some(message) => ContainerPicker::message(&host, message, window, cx),
-            None => ContainerPicker::load(&host, connection, window, cx),
+        let view = cx.new(|cx| match (message, connection) {
+            (None, Some(connection)) => ContainerPicker::load(&host, connection, window, cx),
+            (message, _) => ContainerPicker::message(
+                &host,
+                message.unwrap_or_else(|| format!("Not connected to {host}")),
+                window,
+                cx,
+            ),
         });
         let events = cx.subscribe_in(&view, window, Self::on_picker_event);
         self.picker = Some(PickerState {
@@ -875,8 +950,17 @@ impl Workspace {
         }
     }
 
+    /// Reconnects the node; one waiting on its host key goes through the
+    /// add-node overlay, prefilled, whose prompt confirms the key.
     fn reconnect_node(&mut self, node: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(entry) = self.nodes.get(node) {
+        let Some(entry) = self.nodes.get(node) else {
+            return;
+        };
+        let session = entry.node.read(cx);
+        if session.needs_trust() {
+            let host = session.host.clone();
+            self.open_overlay(Some(&host), window, cx);
+        } else {
             entry.node.update(cx, |node, cx| node.reconnect(window, cx));
         }
     }
@@ -1116,9 +1200,15 @@ impl Workspace {
                     .children(text.lines().map(|l| div().child(l.to_owned()))),
             )
             .children(can_reconnect.then(|| {
-                self.button("status-reconnect", "Reconnect ⌘R").on_click(
-                    cx.listener(move |ws, _, window, cx| ws.reconnect_node(node, window, cx)),
-                )
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(self.button("status-reconnect", "Reconnect ⌘R").on_click(
+                        cx.listener(move |ws, _, window, cx| ws.reconnect_node(node, window, cx)),
+                    ))
+                    .child(self.button("status-remove", "Remove").on_click(
+                        cx.listener(move |ws, _, window, cx| ws.remove_node(node, window, cx)),
+                    ))
             }))
             .child(
                 div()
@@ -1280,5 +1370,47 @@ impl Render for Workspace {
                     self.overlay("container-picker-overlay", PICKER_HEIGHT, p.view.clone())
                 }),
             )
+    }
+}
+
+/// Writes `hosts` as the open nodes, keeping the rest of the file.
+fn save_open_nodes(path: &std::path::Path, hosts: &[String]) {
+    let mut settings = settings::Settings::load(path);
+    settings.set_open_nodes(hosts);
+    if let Err(e) = settings.save(path) {
+        eprintln!("xorp: could not save {}: {e}", path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_node_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Xorp").join("settings.json");
+        let mut s = settings::Settings::default();
+        s.push_recent("pve3");
+        s.save(&path).unwrap();
+
+        let mut open = vec!["pve1".to_string(), "pve2".into(), "pve3".into()];
+        save_open_nodes(&path, &open);
+        assert_eq!(settings::Settings::load(&path).open_nodes, open);
+
+        // ⌘W on pve2's tab: the list follows the nodes left, in tab order.
+        open.remove(1);
+        save_open_nodes(&path, &open);
+        let loaded = settings::Settings::load(&path);
+        assert_eq!(loaded.open_nodes, vec!["pve1".to_string(), "pve3".into()]);
+        assert_eq!(
+            loaded.recent_hosts,
+            vec!["pve3".to_string()],
+            "the rest is kept"
+        );
+
+        // The last one closed: nothing to restore.
+        save_open_nodes(&path, &[]);
+        assert!(settings::Settings::load(&path).open_nodes.is_empty());
     }
 }
