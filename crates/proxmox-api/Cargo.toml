@@ -15,6 +15,10 @@ reqwest.workspace = true
 # reason phrase); the same hyper 1.x reqwest uses.
 hyper.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework.workspace = true
+security-framework-sys = "2"
+
 [features]
 # Test-only hooks (a short-timeout constructor); enabled by this crate's own tests.
 test-util = []
@@ -22,5 +26,6 @@ test-util = []
 [dev-dependencies]
 proxmox-api = { path = ".", features = ["test-util"] }
 rcgen.workspace = true
+rand.workspace = true
 tokio-rustls.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }

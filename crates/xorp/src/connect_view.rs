@@ -64,7 +64,7 @@ impl ConnectView {
         window.focus(&input.focus_handle(cx), cx);
         let settings = settings_path
             .as_deref()
-            .map(Settings::load)
+            .map(Settings::load_or_default)
             .unwrap_or_default();
         Self {
             input,
@@ -189,11 +189,20 @@ impl ConnectView {
             Ok(connection) => {
                 // Re-read first: the workspace saves the open nodes to the
                 // same file, and this view's copy may predate that.
+                // An unreadable file is left alone: no recent-host save.
+                let mut can_save = true;
                 if let Some(path) = &self.settings_path {
-                    self.settings = Settings::load(path);
+                    match Settings::load(path) {
+                        Ok(s) => self.settings = s,
+                        Err(e) => {
+                            eprintln!("xorp: not saving recent hosts: {e}");
+                            can_save = false;
+                        }
+                    }
                 }
                 self.settings.push_recent(&host);
-                if let Some(path) = &self.settings_path
+                if can_save
+                    && let Some(path) = &self.settings_path
                     && let Err(e) = self.settings.save(path)
                 {
                     eprintln!("xorp: could not save {}: {e}", path.display());

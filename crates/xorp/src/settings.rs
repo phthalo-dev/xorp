@@ -1,9 +1,14 @@
-//! App settings persisted as JSON: the recent hosts and the nodes to reopen
-//! on launch.
+//! App settings persisted as JSON: the recent hosts, the nodes to reopen on
+//! launch and the Proxmox servers. Secrets are never stored here: a token's
+//! secret lives in the Keychain (`proxmox_api::SecretStore`), keyed by the
+//! server id.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use proxmox_api::Endpoint;
+use proxmox_api::tls::{CertTrust, Fingerprint};
 use serde::{Deserialize, Serialize};
 
 use crate::workspace::host_key;
@@ -11,15 +16,93 @@ use crate::workspace::host_key;
 /// Most recent hosts kept.
 pub const MAX_RECENT: usize = 10;
 
+/// A configured Proxmox server. Holds no secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerConfig {
+    /// Stable id (see [`new_server_id`]); also the Keychain account.
+    pub id: String,
+    pub label: String,
+    pub host: String,
+    pub port: u16,
+    /// `user@realm!tokenname`.
+    pub token_id: String,
+    /// The last seen leaf certificate, colon-hex (`Fingerprint`'s Display).
+    #[serde(default)]
+    pub cert_sha256: Option<String>,
+    /// Whether the system trusted that certificate; if not it is pinned.
+    #[serde(default)]
+    pub cert_system_trusted: bool,
+    /// Proxmox node name -> SSH host input, where they differ.
+    #[serde(default)]
+    pub node_overrides: BTreeMap<String, String>,
+}
+
+impl ServerConfig {
+    pub fn trust(&self) -> CertTrust {
+        // An unparseable stored fingerprint can only come from hand-editing
+        // the file; treat it as never having connected.
+        let Some(fp) = self
+            .cert_sha256
+            .as_deref()
+            .and_then(|s| s.parse::<Fingerprint>().ok())
+        else {
+            return CertTrust::Unknown;
+        };
+        if self.cert_system_trusted {
+            CertTrust::System { last: fp }
+        } else {
+            CertTrust::Pinned(fp)
+        }
+    }
+
+    /// Remembers the certificate the server presented and whether the
+    /// system accepted it (otherwise the user pinned it).
+    pub fn record_trust(&mut self, presented: Fingerprint, by_system: bool) {
+        self.cert_sha256 = Some(presented.to_string());
+        self.cert_system_trusted = by_system;
+    }
+
+    pub fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            host: self.host.clone(),
+            port: self.port,
+            token_id: self.token_id.clone(),
+        }
+    }
+}
+
+/// 12 random lowercase hex characters.
+pub fn new_server_id() -> String {
+    format!("{:012x}", rand::random::<u64>() & 0xffff_ffff_ffff)
+}
+
+/// A node to reopen on launch. Old files hold plain strings, which load as
+/// `Ssh`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OpenNode {
+    /// An SSH host input, as typed in the connect view.
+    Ssh(String),
+    /// A node of a configured Proxmox server.
+    Tree { server: String, node: String },
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Most recent first.
     pub recent_hosts: Vec<String>,
-    /// The open nodes' host inputs (as typed in the connect view), in tab
-    /// order, reopened on launch. Kept on quit; a node closed by the user
-    /// leaves it. Files from before it existed load with none.
-    pub open_nodes: Vec<String>,
+    /// The open nodes, in tab order, reopened on launch. Kept on quit; a node
+    /// closed by the user leaves it. Files from before it existed load with
+    /// none.
+    pub open_nodes: Vec<OpenNode>,
+    /// Configured Proxmox servers. Files from before M3 load with none.
+    pub servers: Vec<ServerConfig>,
+    /// Set by [`Settings::load_or_default`] when the file existed but could
+    /// not be read or parsed: these are then stand-in defaults, and
+    /// [`Settings::save`] refuses so they never overwrite the user's file.
+    #[serde(skip)]
+    load_failed: bool,
 }
 
 /// `~/Library/Application Support/Xorp/settings.json` on macOS.
@@ -27,17 +110,59 @@ pub fn settings_path() -> Option<PathBuf> {
     dirs::data_dir().map(|d| d.join("Xorp").join("settings.json"))
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    #[error("could not read {path}: {source}")]
+    Read { path: PathBuf, source: io::Error },
+    #[error("could not parse {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+}
+
 impl Settings {
-    /// A missing or unreadable file gives the default; this never fails.
-    pub fn load(path: &Path) -> Settings {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default()
+    /// A missing file gives the default. Any other read or parse error is an
+    /// `Err`: a caller that loads in order to save must then skip the save,
+    /// not overwrite the file with defaults.
+    pub fn load(path: &Path) -> Result<Settings, LoadError> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+            Err(source) => {
+                return Err(LoadError::Read {
+                    path: path.to_owned(),
+                    source,
+                });
+            }
+        };
+        serde_json::from_slice(&bytes).map_err(|source| LoadError::Parse {
+            path: path.to_owned(),
+            source,
+        })
+    }
+
+    /// For callers that only read (startup): on `Err`, log it and run on
+    /// defaults, marked so that [`Settings::save`] refuses.
+    pub fn load_or_default(path: &Path) -> Settings {
+        Settings::load(path).unwrap_or_else(|e| {
+            eprintln!("xorp: {e}; using defaults and leaving the file alone");
+            Settings {
+                load_failed: true,
+                ..Settings::default()
+            }
+        })
     }
 
     /// Write atomically: a sibling temp file, then rename over `path`.
+    /// Refuses (without touching the file) when these settings are stand-ins
+    /// for a file that failed to load.
     pub fn save(&self, path: &Path) -> io::Result<()> {
+        if self.load_failed {
+            return Err(io::Error::other(
+                "settings file could not be loaded; not overwriting it",
+            ));
+        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -62,16 +187,42 @@ impl Settings {
         self.recent_hosts.truncate(MAX_RECENT);
     }
 
-    /// The open nodes, in tab order: trimmed, blanks dropped, and a host
-    /// already listed (compared as [`host_key`]) dropped.
-    pub fn set_open_nodes(&mut self, hosts: &[String]) {
-        let mut seen = std::collections::HashSet::new();
-        self.open_nodes = hosts
+    /// The open nodes, in tab order. SSH entries are trimmed, blanks
+    /// dropped, and a host already listed (compared as [`host_key`])
+    /// dropped; tree entries are deduped on (server, node).
+    pub fn set_open_nodes(&mut self, nodes: &[OpenNode]) {
+        let mut seen_ssh = std::collections::HashSet::new();
+        let mut seen_tree = std::collections::HashSet::new();
+        self.open_nodes = nodes
             .iter()
-            .map(|h| h.trim())
-            .filter(|h| !h.is_empty() && seen.insert(host_key(h)))
-            .map(str::to_owned)
+            .filter_map(|n| match n {
+                OpenNode::Ssh(h) => {
+                    let h = h.trim();
+                    (!h.is_empty() && seen_ssh.insert(host_key(h)))
+                        .then(|| OpenNode::Ssh(h.to_owned()))
+                }
+                OpenNode::Tree { server, node } => seen_tree
+                    .insert((server.clone(), node.clone()))
+                    .then(|| n.clone()),
+            })
             .collect();
+    }
+
+    pub fn server(&self, id: &str) -> Option<&ServerConfig> {
+        self.servers.iter().find(|s| s.id == id)
+    }
+
+    /// Replaces the server with the same id, or appends.
+    pub fn upsert_server(&mut self, server: ServerConfig) {
+        match self.servers.iter_mut().find(|s| s.id == server.id) {
+            Some(existing) => *existing = server,
+            None => self.servers.push(server),
+        }
+    }
+
+    pub fn remove_server(&mut self, id: &str) -> Option<ServerConfig> {
+        let i = self.servers.iter().position(|s| s.id == id)?;
+        Some(self.servers.remove(i))
     }
 }
 
@@ -109,19 +260,160 @@ mod tests {
     fn load_missing_returns_default() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            Settings::load(&dir.path().join("nope.json")),
+            Settings::load(&dir.path().join("nope.json")).unwrap(),
             Settings::default()
         );
     }
 
     #[test]
-    fn load_corrupt_returns_default() {
+    fn corrupt_settings_refuse_to_save_over() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         std::fs::write(&path, b"{ not json").unwrap();
-        assert_eq!(Settings::load(&path), Settings::default());
+        assert!(Settings::load(&path).is_err());
         std::fs::write(&path, br#"{"recent_hosts": 5}"#).unwrap();
-        assert_eq!(Settings::load(&path), Settings::default());
+        assert!(Settings::load(&path).is_err());
+
+        // A read-only caller falls back to defaults but may not save them.
+        let mut s = Settings::load_or_default(&path);
+        assert!(s.recent_hosts.is_empty());
+        s.push_recent("pve1");
+        assert!(s.save(&path).is_err());
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            br#"{"recent_hosts": 5}"#,
+            "the corrupt file is untouched"
+        );
+        // A directory where the file should be is an I/O error, not "missing".
+        let dir_path = dir.path().join("as_dir.json");
+        std::fs::create_dir(&dir_path).unwrap();
+        assert!(Settings::load(&dir_path).is_err());
+    }
+
+    fn server(id: &str) -> ServerConfig {
+        ServerConfig {
+            id: id.into(),
+            label: "Lab".into(),
+            host: "pve.lan".into(),
+            port: 8006,
+            token_id: "root@pam!xorp".into(),
+            cert_sha256: None,
+            cert_system_trusted: false,
+            node_overrides: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn old_settings_without_servers_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"recent_hosts": ["pve1"], "open_nodes": ["pve1", "root@10.0.0.5"]}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(
+            s.open_nodes,
+            vec![
+                OpenNode::Ssh("pve1".into()),
+                OpenNode::Ssh("root@10.0.0.5".into())
+            ]
+        );
+        assert!(s.servers.is_empty());
+    }
+
+    #[test]
+    fn servers_and_tree_nodes_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Xorp").join("settings.json");
+        let mut s = Settings::default();
+        let mut srv = server("0123456789ab");
+        srv.node_overrides.insert("pve1".into(), "10.0.0.1".into());
+        s.upsert_server(srv.clone());
+        s.set_open_nodes(&[
+            OpenNode::Ssh(" pve1 ".into()),
+            OpenNode::Tree {
+                server: "0123456789ab".into(),
+                node: "pve1".into(),
+            },
+            OpenNode::Tree {
+                server: "0123456789ab".into(),
+                node: "pve1".into(),
+            },
+            OpenNode::Ssh("PVE1".into()),
+        ]);
+        assert_eq!(s.open_nodes.len(), 2, "ssh deduped by host_key, tree by id");
+        s.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded, s);
+        assert_eq!(loaded.server("0123456789ab"), Some(&srv));
+
+        srv.label = "Renamed".into();
+        s.upsert_server(srv);
+        assert_eq!(s.servers.len(), 1);
+        assert_eq!(s.servers[0].label, "Renamed");
+        assert!(s.remove_server("0123456789ab").is_some());
+        assert!(s.remove_server("0123456789ab").is_none());
+        assert!(s.servers.is_empty());
+    }
+
+    #[test]
+    fn trust_mapping() {
+        let fp = Fingerprint::of_der(b"cert");
+        let mut s = server("a");
+        assert_eq!(s.trust(), CertTrust::Unknown);
+
+        s.record_trust(fp, true);
+        assert_eq!(s.trust(), CertTrust::System { last: fp });
+        assert_eq!(s.cert_sha256.as_deref(), Some(fp.to_string().as_str()));
+
+        s.record_trust(fp, false);
+        assert_eq!(s.trust(), CertTrust::Pinned(fp));
+
+        s.cert_sha256 = Some("not a fingerprint".into());
+        assert_eq!(s.trust(), CertTrust::Unknown, "hand-edited garbage");
+
+        assert_eq!(
+            s.endpoint(),
+            Endpoint {
+                host: "pve.lan".into(),
+                port: 8006,
+                token_id: "root@pam!xorp".into()
+            }
+        );
+    }
+
+    #[test]
+    fn settings_never_hold_secrets() {
+        // ServerConfig has no secret field: destructuring it exhaustively
+        // fails to compile if one is ever added without updating this test.
+        let ServerConfig {
+            id: _,
+            label: _,
+            host: _,
+            port: _,
+            token_id: _,
+            cert_sha256: _,
+            cert_system_trusted: _,
+            node_overrides: _,
+        } = server("a");
+        let mut s = Settings::default();
+        s.upsert_server(server("a"));
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(!json.contains("secret\""), "{json}");
+        assert!(!json.contains("token_secret"), "{json}");
+    }
+
+    #[test]
+    fn server_ids_are_12_lowercase_hex() {
+        let a = new_server_id();
+        assert_eq!(a.len(), 12);
+        assert!(
+            a.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_ne!(a, new_server_id());
     }
 
     #[test]
@@ -131,19 +423,23 @@ mod tests {
         let mut s = Settings::default();
         s.push_recent("pve1");
         s.set_open_nodes(&[
-            "pve2".to_string(),
-            " root@10.0.0.5 ".to_string(),
-            "PVE2".to_string(),
-            "   ".to_string(),
-            "pve1".to_string(),
+            OpenNode::Ssh("pve2".into()),
+            OpenNode::Ssh(" root@10.0.0.5 ".into()),
+            OpenNode::Ssh("PVE2".into()),
+            OpenNode::Ssh("   ".into()),
+            OpenNode::Ssh("pve1".into()),
         ]);
         assert_eq!(
             s.open_nodes,
-            vec!["pve2".to_string(), "root@10.0.0.5".into(), "pve1".into()],
+            vec![
+                OpenNode::Ssh("pve2".into()),
+                OpenNode::Ssh("root@10.0.0.5".into()),
+                OpenNode::Ssh("pve1".into())
+            ],
             "tab order kept, trimmed, blanks and case-insensitive duplicates dropped"
         );
         s.save(&path).unwrap();
-        assert_eq!(Settings::load(&path), s);
+        assert_eq!(Settings::load(&path).unwrap(), s);
     }
 
     #[test]
@@ -151,7 +447,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         std::fs::write(&path, br#"{"recent_hosts": ["pve1", "pve2"]}"#).unwrap();
-        let s = Settings::load(&path);
+        let s = Settings::load(&path).unwrap();
         assert_eq!(s.recent_hosts, vec!["pve1".to_string(), "pve2".into()]);
         assert!(s.open_nodes.is_empty());
     }
@@ -164,7 +460,7 @@ mod tests {
         s.push_recent("pve1");
         s.push_recent("root@10.0.0.5");
         s.save(&path).unwrap();
-        assert_eq!(Settings::load(&path), s);
+        assert_eq!(Settings::load(&path).unwrap(), s);
         let names: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
             .map(|e| e.unwrap().file_name())

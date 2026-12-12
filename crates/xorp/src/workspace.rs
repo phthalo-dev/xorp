@@ -171,7 +171,7 @@ impl Workspace {
             theme: TerminalTheme::default_dark(),
         };
         let restore = settings::settings_path()
-            .map(|path| settings::Settings::load(&path).open_nodes)
+            .map(|path| settings::Settings::load_or_default(&path).open_nodes)
             .unwrap_or_default();
         // A hand-edited file may repeat a host.
         let mut deduped = settings::Settings::default();
@@ -179,7 +179,11 @@ impl Workspace {
         if deduped.open_nodes.is_empty() {
             ws.connect = Some(Self::connect_view(None, window, cx));
         } else {
-            for host in deduped.open_nodes {
+            for entry in deduped.open_nodes {
+                // Tree nodes are restored once the sidebar exists.
+                let settings::OpenNode::Ssh(host) = entry else {
+                    continue;
+                };
                 let node = cx.new(|cx| NodeSession::restore(host, window, cx));
                 ws.push_node(node, window, cx);
             }
@@ -290,10 +294,10 @@ impl Workspace {
     /// Saves the open nodes' hosts, in tab order, for the next launch.
     fn save_open_nodes(&self, cx: &App) {
         if let Some(path) = settings::settings_path() {
-            let hosts: Vec<String> = self
+            let hosts: Vec<settings::OpenNode> = self
                 .nodes
                 .iter()
-                .map(|e| e.node.read(cx).host.clone())
+                .map(|e| settings::OpenNode::Ssh(e.node.read(cx).host.clone()))
                 .collect();
             save_open_nodes(&path, &hosts);
         }
@@ -1452,8 +1456,15 @@ fn seed_focus(
 }
 
 /// Writes `hosts` as the open nodes, keeping the rest of the file.
-fn save_open_nodes(path: &std::path::Path, hosts: &[String]) {
-    let mut settings = settings::Settings::load(path);
+fn save_open_nodes(path: &std::path::Path, hosts: &[settings::OpenNode]) {
+    // An unreadable file is left alone, not overwritten with defaults.
+    let mut settings = match settings::Settings::load(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("xorp: not saving open nodes: {e}");
+            return;
+        }
+    };
     settings.set_open_nodes(hosts);
     if let Err(e) = settings.save(path) {
         eprintln!("xorp: could not save {}: {e}", path.display());
@@ -1500,15 +1511,16 @@ mod tests {
         s.push_recent("pve3");
         s.save(&path).unwrap();
 
-        let mut open = vec!["pve1".to_string(), "pve2".into(), "pve3".into()];
+        let ssh = |h: &str| settings::OpenNode::Ssh(h.to_string());
+        let mut open = vec![ssh("pve1"), ssh("pve2"), ssh("pve3")];
         save_open_nodes(&path, &open);
-        assert_eq!(settings::Settings::load(&path).open_nodes, open);
+        assert_eq!(settings::Settings::load(&path).unwrap().open_nodes, open);
 
         // ⌘W on pve2's tab: the list follows the nodes left, in tab order.
         open.remove(1);
         save_open_nodes(&path, &open);
-        let loaded = settings::Settings::load(&path);
-        assert_eq!(loaded.open_nodes, vec!["pve1".to_string(), "pve3".into()]);
+        let loaded = settings::Settings::load(&path).unwrap();
+        assert_eq!(loaded.open_nodes, vec![ssh("pve1"), ssh("pve3")]);
         assert_eq!(
             loaded.recent_hosts,
             vec!["pve3".to_string()],
@@ -1517,6 +1529,20 @@ mod tests {
 
         // The last one closed: nothing to restore.
         save_open_nodes(&path, &[]);
-        assert!(settings::Settings::load(&path).open_nodes.is_empty());
+        assert!(
+            settings::Settings::load(&path)
+                .unwrap()
+                .open_nodes
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn corrupt_file_is_not_overwritten_by_open_nodes_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        save_open_nodes(&path, &[settings::OpenNode::Ssh("pve1".into())]);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
     }
 }
