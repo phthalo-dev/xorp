@@ -76,6 +76,9 @@ pub enum TaskOutcome {
     Running,
     /// Exit status `OK`.
     Ok,
+    /// Succeeded with warnings: an exit status starting `WARNINGS` (as the
+    /// Proxmox UI reads it), kept as it was.
+    Warnings(String),
     /// Any other exit status.
     Failed(String),
     /// How it ended is not known: Xorp gave up following it (no end within
@@ -90,6 +93,7 @@ impl TaskOutcome {
         match (status.running, status.exitstatus.as_deref()) {
             (true, _) => TaskOutcome::Running,
             (false, Some("OK")) => TaskOutcome::Ok,
+            (false, Some(w)) if w.starts_with("WARNINGS") => TaskOutcome::Warnings(w.to_owned()),
             (false, Some(other)) => TaskOutcome::Failed(other.to_owned()),
             (false, None) => TaskOutcome::Unknown,
         }
@@ -137,8 +141,9 @@ impl TrackedTask {
         self.outcome == TaskOutcome::Running
     }
 
+    /// It succeeded, perhaps with warnings.
     pub fn ok(&self) -> bool {
-        self.outcome == TaskOutcome::Ok
+        matches!(self.outcome, TaskOutcome::Ok | TaskOutcome::Warnings(_))
     }
 
     /// Tests: a task with this outcome, tracked now.
@@ -564,13 +569,17 @@ impl ServerState {
         true
     }
 
-    /// Forgets the logs of tasks neither listed nor tracked any more.
+    /// Forgets the logs of tasks neither listed nor tracked any more, with
+    /// their queued or in-flight requests (dropping one aborts it).
     fn prune_logs(&mut self) {
         let tasks = &self.tasks;
         let tracked = &self.tracked;
-        self.logs.retain(|upid, _| {
-            tasks.iter().any(|t| t.upid.0 == *upid) || tracked.iter().any(|t| t.upid.0 == *upid)
-        });
+        let kept = |upid: &str| {
+            tasks.iter().any(|t| t.upid.0 == upid) || tracked.iter().any(|t| t.upid.0 == upid)
+        };
+        self.logs.retain(|upid, _| kept(upid));
+        self.log_queue.retain(|(_, upid)| kept(&upid.0));
+        self.log_requests.retain(|upid, _| kept(upid));
     }
 
     /// The running tracked tasks with no status request in flight.
@@ -2162,6 +2171,38 @@ mod tests {
         s.apply_job(PollKind::Tasks, job, SystemTime::now(), t0);
         assert!(!s.logs.contains_key(&other.0));
         assert!(s.logs.contains_key(&upid(2).0), "still tracked");
+    }
+
+    /// Warnings are a success: no log is fetched, and `ok()` holds.
+    #[test]
+    fn warnings_end_as_success_without_a_log() {
+        let t0 = Instant::now();
+        let mut s = ServerState::new(config("a"), t0);
+        act(&mut s, 102, upid(1), t0);
+        let end = s
+            .apply_task_status(&upid(1), Ok(status(false, Some("WARNINGS: 1"))), t0)
+            .unwrap();
+        assert_eq!(end.outcome, TaskOutcome::Warnings("WARNINGS: 1".into()));
+        assert!(s.tracked[0].ok());
+        assert!(s.logs.is_empty() && s.take_log_queue().is_empty());
+    }
+
+    /// Pruning a log also drops its queued or in-flight request.
+    #[test]
+    fn prune_drops_queued_and_in_flight_logs() {
+        let t0 = Instant::now();
+        let mut s = ServerState::new(config("a"), t0);
+        let gone = |n: u32| Upid(format!("UPID:pve1:{n}:2:3:vzdump::root@pam:"));
+        assert!(s.want_log("pve1", &gone(1)));
+        assert!(s.want_log("pve1", &gone(2)));
+        let mut queue = s.take_log_queue();
+        let (node, sent) = queue.remove(1);
+        s.log_requests.insert(sent.0, (node, Task::ready(())));
+        s.log_queue = queue;
+        s.prune_logs();
+        assert!(s.logs.is_empty());
+        assert!(s.log_queue.is_empty());
+        assert!(s.log_requests.is_empty());
     }
 
     /// A reconnect drops log requests in flight (aborting them) and asks

@@ -25,6 +25,8 @@ pub const UNKNOWN_TEXT: &str = "Status unknown";
 pub enum TaskState {
     Running,
     Ok,
+    /// Succeeded with warnings: the exit status (`WARNINGS: n`).
+    Warnings(String),
     /// The exit status.
     Failed(String),
     /// Ended, but how is not known.
@@ -38,6 +40,7 @@ impl TaskState {
         match (t.endtime, t.status.as_deref()) {
             (None, None | Some("running")) => TaskState::Running,
             (_, Some("OK")) => TaskState::Ok,
+            (_, Some(w)) if w.starts_with("WARNINGS") => TaskState::Warnings(w.to_owned()),
             (_, Some(other)) => TaskState::Failed(other.to_owned()),
             (Some(_), None) => TaskState::Unknown,
         }
@@ -47,6 +50,7 @@ impl TaskState {
         match outcome {
             TaskOutcome::Running => TaskState::Running,
             TaskOutcome::Ok => TaskState::Ok,
+            TaskOutcome::Warnings(w) => TaskState::Warnings(w.clone()),
             TaskOutcome::Failed(e) => TaskState::Failed(e.clone()),
             TaskOutcome::Unknown => TaskState::Unknown,
         }
@@ -61,6 +65,7 @@ impl TaskState {
         match self {
             TaskState::Running => "running".to_owned(),
             TaskState::Ok => "OK".to_owned(),
+            TaskState::Warnings(w) => format!("OK · {w}"),
             TaskState::Failed(e) => format!("failed: {e}"),
             TaskState::Unknown => UNKNOWN_TEXT.to_owned(),
         }
@@ -92,6 +97,18 @@ pub struct TaskRow {
     pub log_tail: Vec<String>,
     /// The log is being fetched.
     pub log_loading: bool,
+    /// Fetching the log failed (`log_tail` says why); opening the row
+    /// again retries.
+    pub log_failed: bool,
+}
+
+impl TaskRow {
+    /// Opening this row should ask for its log: it failed, and its log is
+    /// neither loaded nor loading (or the last fetch failed).
+    pub fn needs_log(&self) -> bool {
+        matches!(self.state, TaskState::Failed(_))
+            && (self.log_failed || (self.log_tail.is_empty() && !self.log_loading))
+    }
 }
 
 /// One server's task sources.
@@ -152,6 +169,7 @@ fn summary_row(
         ours: false,
         log_tail: Vec::new(),
         log_loading: false,
+        log_failed: false,
     }
 }
 
@@ -186,6 +204,7 @@ fn tracked_row(
             ours: true,
             log_tail: Vec::new(),
             log_loading: false,
+            log_failed: false,
         }
     });
     row.ours = true;
@@ -236,7 +255,8 @@ pub fn merge_tasks(
                 match server.logs.get(&row.upid.0) {
                     Some(TaskLog::Lines(lines)) => row.log_tail = lines.clone(),
                     Some(TaskLog::Failed(e)) => {
-                        row.log_tail = vec![format!("Couldn't load the log: {e}")]
+                        row.log_tail = vec![format!("Couldn't load the log: {e}")];
+                        row.log_failed = true;
                     }
                     Some(TaskLog::Loading) => row.log_loading = true,
                     None => {}
@@ -281,20 +301,58 @@ pub fn strip_text(rows: &[TaskRow], now: i64) -> String {
         .unwrap_or_else(|| IDLE_TEXT.to_owned())
 }
 
-/// `5s`, `2m 03s`, `1h 02m`.
+/// `5s`, then minutes only (`2m`, `1h 02m`), so a long task's text
+/// changes once a minute.
 pub fn elapsed(secs: i64) -> String {
     let secs = secs.max(0);
     match secs {
         0..60 => format!("{secs}s"),
-        60..3600 => format!("{}m {:02}s", secs / 60, secs % 60),
+        60..3600 => format!("{}m", secs / 60),
         _ => format!("{}h {:02}m", secs / 3600, secs / 60 % 60),
     }
+}
+
+/// Splits all rows (merged with no limit) into the list's first `limit`
+/// and every running row, which the strip is drawn from.
+pub fn split_rows(mut rows: Vec<TaskRow>, limit: usize) -> (Vec<TaskRow>, Vec<TaskRow>) {
+    let running = rows.iter().filter(|r| r.state.running()).cloned().collect();
+    rows.truncate(limit);
+    (rows, running)
+}
+
+/// The strip's progress indicator, a frame a second.
+const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
+
+/// The spinner frame at `now`, only while a task Xorp started runs.
+pub fn spinner(running: &[TaskRow], now: i64) -> Option<&'static str> {
+    running
+        .iter()
+        .any(|r| r.ours)
+        .then(|| SPINNER[now.rem_euclid(SPINNER.len() as i64) as usize])
+}
+
+/// Every time-dependent text the panel draws at `now`: the strip (and its
+/// spinner) and, expanded, the listed running rows' elapsed times. The
+/// clock redraws only when this changes.
+pub fn drawn_text(running: &[TaskRow], list: &[TaskRow], expanded: bool, now: i64) -> String {
+    let mut text = strip_text(running, now);
+    if let Some(frame) = spinner(running, now) {
+        text.push_str(frame);
+    }
+    if expanded {
+        for r in list.iter().filter(|r| r.state.running()) {
+            text.push('|');
+            text.push_str(&elapsed(now - r.start));
+        }
+    }
+    text
 }
 
 /// The notice for a tracked task's end; `title` is `{kind} {target}`.
 pub fn finish_notice(title: &str, outcome: &TaskOutcome) -> String {
     match outcome {
         TaskOutcome::Ok => format!("{title} finished"),
+        TaskOutcome::Warnings(_) => format!("{title} finished with warnings"),
         TaskOutcome::Failed(e) => format!("{title} failed: {e}"),
         TaskOutcome::Unknown => format!("{title}: {UNKNOWN_TEXT}"),
         TaskOutcome::Running => format!("{title} is running"),
@@ -527,10 +585,63 @@ mod tests {
         let rows = merge_tasks(&[one(&tasks[..1], &[], &logs)], &names, LIMIT);
         assert_eq!(strip_text(&rows, 1000), IDLE_TEXT, "nothing running");
         let rows = merge_tasks(&[one(&tasks, &[], &logs)], &names, LIMIT);
-        assert_eq!(strip_text(&rows, 1003), "start 102 db · 2m 03s");
+        assert_eq!(strip_text(&rows, 1003), "start 102 db · 2m");
         assert_eq!(elapsed(-3), "0s", "a clock behind the server's");
         assert_eq!(elapsed(5), "5s");
+        assert_eq!(elapsed(59), "59s");
+        assert_eq!(elapsed(123), "2m", "minutes only past the first one");
         assert_eq!(elapsed(3720), "1h 02m");
+    }
+
+    /// A long cluster task Xorp didn't start changes the drawn text once a
+    /// minute, so the clock redraws once a minute; one of Xorp's spins
+    /// every second.
+    #[test]
+    fn redraw_only_when_the_drawn_text_changes() {
+        let backup = upid("pve1", 0, "vzdump", "");
+        let tasks = vec![summary(&backup, None, None)];
+        let logs = HashMap::new();
+        let rows = merge_tasks(&[one(&tasks, &[], &logs)], &names, LIMIT);
+        let (list, running) = split_rows(rows, LIMIT);
+        let redraws = |list: &[TaskRow], running: &[TaskRow], expanded| {
+            let mut last = drawn_text(running, list, expanded, 60);
+            let mut n = 0;
+            for now in 61..240 {
+                let text = drawn_text(running, list, expanded, now);
+                if text != last {
+                    n += 1;
+                    last = text;
+                }
+            }
+            n
+        };
+        assert_eq!(redraws(&list, &running, false), 2, "at 2m and 3m");
+        assert_eq!(redraws(&list, &running, true), 2, "the list's cells too");
+        assert_eq!(spinner(&running, 61), None, "no spinner for others'");
+
+        let start = upid("pve1", 0, "qmstart", "102");
+        let tracked = vec![tracked(&start, Some(102), TaskOutcome::Running)];
+        let rows = merge_tasks(&[one(&tasks, &tracked, &logs)], &names, LIMIT);
+        let (list, running) = split_rows(rows, LIMIT);
+        assert!(spinner(&running, 61).is_some());
+        assert!(redraws(&list, &running, false) > 100, "Xorp's task spins");
+    }
+
+    /// The strip comes from every row, not just those listed.
+    #[test]
+    fn strip_sees_rows_past_the_limit() {
+        let old = upid("pve1", 10, "vzdump", "");
+        let mut tasks = vec![summary(&old, None, None)];
+        for n in 0..3 {
+            let u = upid("pve1", 100 + n, "aptupdate", "");
+            tasks.push(summary(&u, Some(101 + n), Some("OK")));
+        }
+        let logs = HashMap::new();
+        let rows = merge_tasks(&[one(&tasks, &[], &logs)], &names, usize::MAX);
+        let (list, running) = split_rows(rows, 2);
+        assert_eq!(list.len(), 2);
+        assert!(list.iter().all(|r| r.upid != old));
+        assert_eq!(strip_text(&running, 70), "vzdump pve1 · 1m");
     }
 
     #[test]
@@ -569,6 +680,14 @@ mod tests {
             TaskState::of_outcome(&TaskOutcome::Unknown),
             TaskState::Unknown
         );
+        // Warnings are a success, as in the Proxmox UI.
+        let warned = TaskState::of_summary(&summary(&u, Some(101), Some("WARNINGS: 2")));
+        assert_eq!(warned, TaskState::Warnings("WARNINGS: 2".into()));
+        assert_eq!(warned.label(), "OK · WARNINGS: 2");
+        assert_eq!(
+            TaskState::of_outcome(&TaskOutcome::Warnings("WARNINGS: 2".into())),
+            warned
+        );
     }
 
     #[test]
@@ -584,6 +703,10 @@ mod tests {
         assert_eq!(
             finish_notice("stop 102 db", &TaskOutcome::Unknown),
             "stop 102 db: Status unknown"
+        );
+        assert_eq!(
+            finish_notice("start 102 db", &TaskOutcome::Warnings("WARNINGS: 1".into())),
+            "start 102 db finished with warnings"
         );
     }
 
@@ -603,6 +726,10 @@ mod tests {
         ]);
         let rows = merge_tasks(&[one(&tasks, &[], &logs)], &names, LIMIT);
         assert!(rows[2].log_loading);
+        assert!(
+            !rows[0].needs_log() && !rows[2].needs_log(),
+            "loaded, loading"
+        );
         let open: HashSet<String> = [&a, &b, &c].iter().map(|u| u.0.clone()).collect();
         let lines = display_lines(&rows, &open);
         let log = |row, text: &str| Line::Log {
@@ -625,5 +752,17 @@ mod tests {
             display_lines(&rows, &HashSet::new()),
             vec![Line::Task(0), Line::Task(1), Line::Task(2)]
         );
+
+        // A failed fetch shows why, and opening the row again retries.
+        let logs = HashMap::from([(c.0.clone(), TaskLog::Failed("timed out".into()))]);
+        let rows = merge_tasks(&[one(&tasks, &[], &logs)], &names, LIMIT);
+        assert!(rows[2].log_failed);
+        assert_eq!(
+            rows[2].log_tail,
+            vec!["Couldn't load the log: timed out".to_owned()]
+        );
+        assert!(rows[2].needs_log());
+        assert!(rows[0].needs_log(), "failed, never fetched");
+        assert!(!rows[1].needs_log(), "not failed");
     }
 }

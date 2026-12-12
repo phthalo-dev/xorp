@@ -4,8 +4,11 @@
 //! ([`crate::tasks::merge_tasks`]).
 //!
 //! It observes [`Servers`] and rebuilds its rows on every change, notifying
-//! only when they changed; while a task runs, a one-second clock redraws
-//! the elapsed times. The workspace embeds it cached at a fixed height, so
+//! only when they changed. A one-second clock redraws only when the
+//! time-dependent text it would draw ([`drawn_text`]) differs from what was
+//! last drawn: elapsed times are in whole minutes past the first, and the
+//! spinner turns only for tasks Xorp started, so a long backup redraws the
+//! window once a minute. The workspace embeds it cached at a fixed height, so
 //! the workspace's other re-renders don't re-render it.
 //!
 //! Keys act only while it has focus (the `TasksPanel` context): ↑ ↓ move,
@@ -29,18 +32,16 @@ use crate::keymap::{TASKS_CONTEXT, TasksDown, TasksEnter, TasksEscape, TasksUp};
 use crate::servers::Servers;
 use crate::sidebar::local_hh_mm;
 use crate::tasks::{
-    LIMIT, Line, ServerTasks, TaskRow, TaskState, display_lines, elapsed, merge_tasks, strip_text,
-    unix_now,
+    LIMIT, Line, ServerTasks, TaskRow, TaskState, display_lines, drawn_text, elapsed, merge_tasks,
+    spinner, split_rows, strip_text, unix_now,
 };
 use crate::theme::TerminalTheme;
 
 /// The strip's height: the whole panel while collapsed.
 pub const STRIP_HEIGHT: f32 = 26.;
 pub const ROW_HEIGHT: f32 = 22.;
-/// How often elapsed times are redrawn while a task runs.
+/// How often the clock checks whether the drawn times changed.
 const CLOCK: Duration = Duration::from_secs(1);
-/// The strip's progress indicator, a frame a second.
-const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TasksPanelEvent {
@@ -53,7 +54,12 @@ pub enum TasksPanelEvent {
 pub struct TasksPanel {
     servers: Entity<Servers>,
     focus_handle: FocusHandle,
+    /// The listed rows, at most [`LIMIT`].
     rows: Vec<TaskRow>,
+    /// Every running row, listed or not: the strip's.
+    running: Vec<TaskRow>,
+    /// [`drawn_text`] as last rendered.
+    drawn: String,
     /// What the list draws: rows and open log lines.
     lines: Vec<Line>,
     /// The failed rows whose log is open, by UPID.
@@ -76,7 +82,7 @@ impl TasksPanel {
             loop {
                 cx.background_executor().timer(CLOCK).await;
                 let alive = this.update(cx, |panel, cx| {
-                    if panel.rows.iter().any(|r| r.state.running()) {
+                    if panel.drawn_text(unix_now()) != panel.drawn {
                         cx.notify();
                     }
                 });
@@ -89,6 +95,8 @@ impl TasksPanel {
             servers,
             focus_handle: cx.focus_handle(),
             rows: Vec::new(),
+            running: Vec::new(),
+            drawn: String::new(),
             lines: Vec::new(),
             open: HashSet::new(),
             selected: None,
@@ -138,14 +146,24 @@ impl TasksPanel {
                 logs: &s.logs,
             })
             .collect();
-        let rows = merge_tasks(&sources, &|id, vmid| servers.guest_name(id, vmid), LIMIT);
-        if rows != self.rows {
+        let all = merge_tasks(
+            &sources,
+            &|id, vmid| servers.guest_name(id, vmid),
+            usize::MAX,
+        );
+        let (rows, running) = split_rows(all, LIMIT);
+        if rows != self.rows || running != self.running {
             self.rows = rows;
+            self.running = running;
             let rows = &self.rows;
             self.open.retain(|u| rows.iter().any(|r| r.upid.0 == *u));
             self.rebuild_lines();
             cx.notify();
         }
+    }
+
+    fn drawn_text(&self, now: i64) -> String {
+        drawn_text(&self.running, &self.rows, self.expanded, now)
     }
 
     fn rebuild_lines(&mut self) {
@@ -203,7 +221,7 @@ impl TasksPanel {
         };
         if !self.open.remove(&r.upid.0) {
             self.open.insert(r.upid.0.clone());
-            if r.log_tail.is_empty() && !r.log_loading {
+            if r.needs_log() {
                 let (server, node, upid) = (r.server.clone(), r.node.clone(), r.upid.clone());
                 self.servers
                     .update(cx, |s, cx| s.want_log(&server, &node, &upid, cx));
@@ -224,8 +242,9 @@ impl TasksPanel {
         match state {
             TaskState::Running => t.ansi[4],
             TaskState::Ok => t.ansi[2],
+            TaskState::Warnings(_) => t.ansi[3],
             TaskState::Failed(_) => t.ansi[1],
-            TaskState::Unknown => t.ansi[3],
+            TaskState::Unknown => t.ansi[8],
         }
     }
 
@@ -349,11 +368,11 @@ impl TasksPanel {
             .collect()
     }
 
-    fn strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn strip(&self, now: i64, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
         let muted = theme.ansi[8];
-        let running = self.rows.iter().any(|r| r.state.running());
-        let frame = SPINNER[(unix_now().rem_euclid(SPINNER.len() as i64)) as usize];
+        let running = !self.running.is_empty();
+        let frame = spinner(&self.running, now);
         div()
             .id("tasks-strip")
             .flex_none()
@@ -386,7 +405,7 @@ impl TasksPanel {
                     .flex_none()
                     .w(px(12.))
                     .text_color(theme.ansi[4])
-                    .when(running, |d| d.child(frame)),
+                    .when_some(frame, |d, frame| d.child(frame)),
             )
             .child(
                 div()
@@ -395,7 +414,7 @@ impl TasksPanel {
                     .overflow_hidden()
                     .text_ellipsis()
                     .text_color(if running { theme.foreground } else { muted })
-                    .child(strip_text(&self.rows, unix_now())),
+                    .child(strip_text(&self.running, now)),
             )
             .child(div().flex_none().text_color(muted).child("⌘J"))
     }
@@ -411,6 +430,8 @@ impl Render for TasksPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let bg = theme.ansi[0].opacity(0.6).blend(theme.background);
+        let now = unix_now();
+        self.drawn = self.drawn_text(now);
         let list = self.expanded.then(|| {
             if self.rows.is_empty() {
                 div()
@@ -448,7 +469,7 @@ impl Render for TasksPanel {
             .border_t_1()
             .border_color(theme.selection.opacity(0.6))
             .text_color(theme.foreground)
-            .child(self.strip(cx))
+            .child(self.strip(now, cx))
             .children(list)
     }
 }

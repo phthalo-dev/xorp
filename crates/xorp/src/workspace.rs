@@ -414,10 +414,31 @@ impl Workspace {
 
     // ---- tasks panel ----
 
-    /// ⌘J: expands the tasks panel and focuses it, or collapses it (focus
-    /// going back to the active tab if it had it). Not over an overlay.
+    /// ⌘J: expands the tasks panel and focuses it; focuses it if it is
+    /// expanded without focus; collapses it if it has focus. Not over an
+    /// overlay.
     fn toggle_tasks(&mut self, _: &ToggleTasks, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_servers || self.modal_open() {
+            return;
+        }
+        let handle = self.tasks_panel.focus_handle(cx);
+        if self.tasks_expanded && !handle.contains_focused(window, cx) {
+            window.focus(&handle, cx);
+            return;
+        }
         self.set_tasks_expanded(!self.tasks_expanded, window, cx);
+    }
+
+    /// Focus leaving the tasks panel (Esc, or collapsing it with focus):
+    /// the active tab; with no node open, the sidebar if shown, else the
+    /// empty content area. Never the collapsed strip.
+    fn focus_from_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.nodes.is_empty() && self.sidebar_shown() {
+            let handle = self.sidebar.focus_handle(cx);
+            window.focus(&handle, cx);
+        } else {
+            self.focus_active(true, window, cx);
+        }
     }
 
     fn set_tasks_expanded(&mut self, expanded: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -434,7 +455,7 @@ impl Workspace {
         if expanded {
             window.focus(&handle, cx);
         } else if handle.contains_focused(window, cx) {
-            self.focus_active(true, window, cx);
+            self.focus_from_tasks(window, cx);
         }
         cx.notify();
     }
@@ -448,7 +469,7 @@ impl Workspace {
     ) {
         match event {
             TasksPanelEvent::Toggle => self.set_tasks_expanded(!self.tasks_expanded, window, cx),
-            TasksPanelEvent::Escape => self.focus_active(true, window, cx),
+            TasksPanelEvent::Escape => self.focus_from_tasks(window, cx),
         }
     }
 
@@ -1783,13 +1804,20 @@ impl Workspace {
 
     /// The window's layout under any overlay: the sidebar (if shown) left
     /// of `main`, with the tasks panel below both while a server is
-    /// configured. Both are cached: re-rendered only when they notify.
-    fn frame(&self, sidebar: Option<Entity<Sidebar>>, main: impl IntoElement) -> impl IntoElement {
+    /// configured. Both are cached: re-rendered only when they notify. The
+    /// expanded panel takes at most half the window's height.
+    fn frame(
+        &self,
+        sidebar: Option<Entity<Sidebar>>,
+        main: impl IntoElement,
+        window: &Window,
+    ) -> impl IntoElement {
         let width = px(self.sidebar_settings.width as f32);
         let sidebar =
             sidebar.map(|s| s.cached(StyleRefinement::default().flex_none().w(width).h_full()));
         let height = if self.tasks_expanded {
-            self.tasks_height
+            let half = f32::from(window.viewport_size().height) * 0.5;
+            self.tasks_height.min(half).max(STRIP_HEIGHT)
         } else {
             STRIP_HEIGHT
         };
@@ -1925,7 +1953,7 @@ impl Render for Workspace {
                 .child(EMPTY_TEXT)
                 .children(self.notice());
             return root
-                .child(self.frame(sidebar, empty.relative()))
+                .child(self.frame(sidebar, empty.relative(), window))
                 .children(
                     self.overlay
                         .as_ref()
@@ -1973,7 +2001,7 @@ impl Render for Workspace {
             .flex_col()
             .child(tab_bar)
             .child(content);
-        root.child(self.frame(sidebar, main))
+        root.child(self.frame(sidebar, main, window))
             .children(
                 self.overlay
                     .as_ref()
