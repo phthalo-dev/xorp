@@ -3,6 +3,7 @@ use gpui_platform::application;
 
 pub mod action_menu;
 pub mod add_server;
+pub mod address;
 pub mod connect_view;
 pub mod container_picker;
 pub mod host_key_prompt;
@@ -15,6 +16,7 @@ pub mod servers;
 pub mod session;
 pub mod settings;
 pub mod sidebar;
+pub mod ssh_address_form;
 pub mod tab_bar;
 pub mod tasks;
 pub mod tasks_panel;

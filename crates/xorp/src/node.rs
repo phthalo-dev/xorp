@@ -27,6 +27,11 @@
 //! key; an unknown or changed key leaves it `Disconnected` with
 //! [`NodeSession::needs_trust`], and the connect view (which can prompt)
 //! hands it a connection through [`NodeSession::adopt`].
+//!
+//! A node of the resource tree ([`NodeOrigin::Tree`]) can start
+//! [`NodeSession::waiting`] for its SSH address, which its server's data
+//! gives; [`NodeSession::set_address`] then opens it like a restored node
+//! (and later points it at a new address, reconnecting).
 
 use std::collections::{HashMap, HashSet};
 
@@ -39,15 +44,23 @@ use xorp_tmux::{
     resize_pane, select_pane, split_window,
 };
 
+use crate::address::NodeOrigin;
 use crate::plain_shell::PlainShell;
 use crate::session::{self, NodeOpen, error_message, node_failure, plain_hint};
 use crate::terminal::pump::{Batch, run_pump, yield_to_ui};
 use crate::terminal::{INITIAL_SIZE, PaneIo, TerminalPane, TmuxSink};
+use crate::workspace::host_key;
 
 pub use crate::session::{TmuxSupport, parse_tmux_version};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NodeState {
+    /// A tree node whose SSH address isn't known yet (its server is still
+    /// connecting): nothing to connect to, so nothing to reconnect; ⌘W
+    /// closes it. `reason` is its status text.
+    Waiting {
+        reason: String,
+    },
     /// Connecting, probing or attaching; panes from before (if any) stay
     /// detached until the attach completes.
     Connecting,
@@ -493,7 +506,10 @@ impl Link {
 }
 
 pub struct NodeSession {
-    /// The host as the user typed it.
+    /// What this session is: an SSH host as typed, or a tree node.
+    pub origin: NodeOrigin,
+    /// The SSH host input: as the user typed it, or a tree node's derived
+    /// address (empty while it waits for one).
     pub host: String,
     pub state: NodeState,
     /// `None` until a restored node first resolves its host.
@@ -525,23 +541,68 @@ impl NodeSession {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::start(host, Some(spec), Some(connection), window, cx)
+        let mut node = Self::new(NodeOrigin::Ssh { host }, Some(spec), Some(connection));
+        node.open(window, cx);
+        node
     }
 
     /// A node reopened on launch from its saved host input: resolves and
     /// connects on its own, in the background. See the module docs.
     pub fn restore(host: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::start(host, None, None, window, cx)
+        let mut node = Self::new(NodeOrigin::Ssh { host }, None, None);
+        node.open(window, cx);
+        node
     }
 
-    fn start(
-        host: String,
-        spec: Option<HostSpec>,
-        connection: Option<SshConnection>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let mut node = Self {
+    /// A tree node with no address yet: [`NodeState::Waiting`] with
+    /// `reason` as its status, until [`NodeSession::set_address`].
+    pub fn waiting(origin: NodeOrigin, reason: String) -> Self {
+        let mut node = Self::new(origin, None, None);
+        node.host = String::new();
+        node.state = NodeState::Waiting { reason };
+        node
+    }
+
+    /// The tab label: a tree node's Proxmox name, else the host as typed.
+    pub fn label(&self) -> &str {
+        self.origin.label()
+    }
+
+    /// A waiting node's new status text.
+    pub fn set_waiting_reason(&mut self, reason: String, cx: &mut Context<Self>) {
+        if matches!(&self.state, NodeState::Waiting { reason: r } if *r != reason) {
+            self.set_state(NodeState::Waiting { reason }, cx);
+        }
+    }
+
+    /// Connects to `host` (a tree node's address): a waiting node opens as
+    /// a restored one does; one already at another address drops its link
+    /// and opens anew there. The same address only reconnects a dead
+    /// attach. Never prompts for a host key (see the module docs).
+    pub fn set_address(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
+        let waiting = matches!(self.state, NodeState::Waiting { .. });
+        if !waiting && host_key(&host) == host_key(&self.host) {
+            self.reconnect(window, cx);
+            return;
+        }
+        self.host = host;
+        self.spec = None;
+        self.connection = None;
+        self._opening = None;
+        if self.link.is_some() {
+            self.detach_panes(cx);
+        }
+        self.plain = None;
+        self.open(window, cx);
+    }
+
+    fn new(origin: NodeOrigin, spec: Option<HostSpec>, connection: Option<SshConnection>) -> Self {
+        let host = match &origin {
+            NodeOrigin::Ssh { host } => host.clone(),
+            NodeOrigin::Tree { .. } => String::new(),
+        };
+        Self {
+            origin,
             host,
             state: NodeState::Connecting,
             spec,
@@ -554,9 +615,7 @@ impl NodeSession {
             client_size: INITIAL_SIZE,
             sizer: ClientSizer::default(),
             _opening: None,
-        };
-        node.open(window, cx);
-        node
+        }
     }
 
     /// Ordered by index. Kept while disconnected; replaced on reattach.

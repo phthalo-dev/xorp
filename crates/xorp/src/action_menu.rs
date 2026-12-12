@@ -16,6 +16,7 @@ use gpui::{
 };
 use proxmox_api::PowerAction;
 
+use crate::address::GuestInfo;
 use crate::host_key_prompt::button;
 use crate::keymap::{
     ACTION_MENU_CONTEXT, FocusNext, FocusPrev, MenuClose, MenuDown, MenuEnter, MenuReboot,
@@ -32,11 +33,11 @@ const CONFIRM_WIDTH: f32 = 280.;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuItem {
     Power(PowerAction),
-    /// A stopped container: start it, then open its shell (Task 10).
+    /// A stopped container: start it, then open its shell.
     StartAndEnter,
-    /// A node's shell (Task 10).
+    /// A node's shell.
     Shell,
-    /// A node's SSH address override (Task 10).
+    /// A node's SSH address override.
     SetSshAddress,
     /// Task 11.
     EditServer,
@@ -78,8 +79,9 @@ impl MenuItem {
 ///
 /// - A guest (`guest_status` is its `/cluster/resources` status): running
 ///   offers Shutdown, Reboot and Stop; stopped offers Start; paused offers
-///   Stop; a template or any other status offers no power item. While a
-///   power action is `pending` for it, every power item is disabled.
+///   Stop; a template or any other status offers no power item. A stopped
+///   container (`lxc`) offers Start and enter first. While a power action
+///   is `pending` for it, every power and start item is disabled.
 /// - A node: Shell and Set SSH address….
 /// - A server: Edit, Trust new certificate… (enabled only when
 ///   `cert_mismatch`) and Remove.
@@ -90,6 +92,7 @@ pub fn menu_items(
     template: bool,
     pending: bool,
     cert_mismatch: bool,
+    lxc: bool,
 ) -> Vec<(MenuItem, bool)> {
     use PowerAction::*;
     match row {
@@ -103,9 +106,11 @@ pub fn menu_items(
                 Some("paused") => &[Stop],
                 _ => &[],
             };
-            power
-                .iter()
-                .map(|&a| (MenuItem::Power(a), !pending))
+            let enter = (lxc && guest_status == Some("stopped")).then_some(MenuItem::StartAndEnter);
+            enter
+                .into_iter()
+                .chain(power.iter().map(|&a| MenuItem::Power(a)))
+                .map(|item| (item, !pending))
                 .collect()
         }
         RowKey::Node { .. } => vec![(MenuItem::Shell, true), (MenuItem::SetSshAddress, true)],
@@ -123,30 +128,28 @@ pub fn menu_items(
 /// gets a menu, empty for a template.
 pub fn menu_for(row: &RowKey, servers: &Servers) -> Option<(String, Vec<(MenuItem, bool)>)> {
     let state = servers.state(row.server())?;
-    let (title, guest_status, template, pending) = match row {
+    let (title, guest_status, template, pending, lxc) = match row {
         RowKey::Guest { vmid, .. } => {
-            let (name, status, template) = state.resources.iter().find_map(|r| match r {
-                proxmox_api::Resource::Guest {
-                    vmid: v,
-                    name,
-                    status,
-                    template,
-                    ..
-                } if v == vmid => Some((name.as_deref(), status.as_str(), *template)),
-                _ => None,
-            })?;
-            let label = guest_label(*vmid, name);
-            (label, Some(status), template, state.pending.contains(vmid))
+            let g = GuestInfo::find(&state.resources, *vmid)?;
+            let label = guest_label(*vmid, g.name);
+            let lxc = g.kind == proxmox_api::GuestKind::Lxc;
+            (
+                label,
+                Some(g.status),
+                g.template,
+                state.pending.contains(vmid),
+                lxc,
+            )
         }
-        RowKey::Node { node, .. } => (node.clone(), None, false, false),
-        RowKey::Server(_) => (state.config.label.clone(), None, false, false),
+        RowKey::Node { node, .. } => (node.clone(), None, false, false, false),
+        RowKey::Server(_) => (state.config.label.clone(), None, false, false, false),
         RowKey::StorageGroup { .. } | RowKey::Storage { .. } => return None,
     };
     let mismatch = matches!(
         state.cert_problem,
         Some(proxmox_api::tls::CertProblem::Mismatch { .. })
     );
-    let items = menu_items(row, guest_status, template, pending, mismatch);
+    let items = menu_items(row, guest_status, template, pending, mismatch, lxc);
     if items.is_empty() && !matches!(row, RowKey::Guest { .. }) {
         return None;
     }
@@ -484,7 +487,7 @@ mod tests {
     fn menu_items_by_status() {
         use PowerAction::*;
         let items = |status, template, pending| {
-            menu_items(&guest(), Some(status), template, pending, false)
+            menu_items(&guest(), Some(status), template, pending, false, false)
         };
         assert_eq!(
             items("running", false, false),
@@ -515,7 +518,7 @@ mod tests {
             node: "pve1".into(),
         };
         assert_eq!(
-            menu_items(&node, None, false, false, false),
+            menu_items(&node, None, false, false, false, false),
             vec![(MenuItem::Shell, true), (MenuItem::SetSshAddress, true)]
         );
         let storage = RowKey::Storage {
@@ -523,19 +526,49 @@ mod tests {
             node: "pve1".into(),
             storage: "local".into(),
         };
-        assert_eq!(menu_items(&storage, None, false, false, false), vec![]);
+        assert_eq!(
+            menu_items(&storage, None, false, false, false, false),
+            vec![]
+        );
         let group = RowKey::StorageGroup {
             server: "s1".into(),
             node: "pve1".into(),
         };
-        assert_eq!(menu_items(&group, None, false, false, false), vec![]);
+        assert_eq!(menu_items(&group, None, false, false, false, false), vec![]);
+    }
+
+    #[test]
+    fn stopped_container_offers_start_and_enter_first() {
+        use PowerAction::*;
+        let items = |status, template, pending| {
+            menu_items(&guest(), Some(status), template, pending, false, true)
+        };
+        assert_eq!(
+            items("stopped", false, false),
+            vec![(MenuItem::StartAndEnter, true), (power(Start), true)]
+        );
+        assert_eq!(
+            items("stopped", false, true),
+            vec![(MenuItem::StartAndEnter, false), (power(Start), false)],
+            "pending: disabled"
+        );
+        assert_eq!(items("stopped", true, false), vec![], "template: none");
+        assert_eq!(items("running", false, false).len(), 3, "no start item");
+        assert_eq!(items("paused", false, false), vec![(power(Stop), true)]);
+        // A stopped VM: Start only.
+        assert_eq!(
+            menu_items(&guest(), Some("stopped"), false, false, false, false),
+            vec![(power(Start), true)]
+        );
+        assert_eq!(MenuItem::StartAndEnter.label(), "Start and enter");
+        assert_eq!(MenuItem::SetSshAddress.label(), "Set SSH address…");
     }
 
     #[test]
     fn server_menu_trust_only_on_mismatch() {
         let server = RowKey::Server("s1".into());
         assert_eq!(
-            menu_items(&server, None, false, false, false),
+            menu_items(&server, None, false, false, false, false),
             vec![
                 (MenuItem::EditServer, true),
                 (MenuItem::TrustNewCertificate, false),
@@ -543,7 +576,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            menu_items(&server, None, false, false, true),
+            menu_items(&server, None, false, false, true, false),
             vec![
                 (MenuItem::EditServer, true),
                 (MenuItem::TrustNewCertificate, true),
@@ -595,15 +628,15 @@ mod tests {
         assert_eq!(accelerator("x"), None);
         assert_eq!(accelerator(""), None);
 
-        let running = menu_items(&guest(), Some("running"), false, false, false);
+        let running = menu_items(&guest(), Some("running"), false, false, false, false);
         assert_eq!(accelerated(&running, "t"), Some(power(Stop)));
         assert_eq!(accelerated(&running, "d"), Some(power(Shutdown)));
         assert_eq!(accelerated(&running, "r"), Some(power(Reboot)));
         assert_eq!(accelerated(&running, "s"), None, "not shown: nothing");
-        let stopped = menu_items(&guest(), Some("stopped"), false, false, false);
+        let stopped = menu_items(&guest(), Some("stopped"), false, false, false, false);
         assert_eq!(accelerated(&stopped, "s"), Some(power(Start)));
         assert_eq!(accelerated(&stopped, "t"), None);
-        let pending = menu_items(&guest(), Some("running"), false, true, false);
+        let pending = menu_items(&guest(), Some("running"), false, true, false, false);
         for key in ["s", "d", "t", "r"] {
             assert_eq!(accelerated(&pending, key), None, "disabled: nothing");
         }
@@ -720,7 +753,7 @@ mod view_tests {
     }
 
     fn running() -> Vec<(MenuItem, bool)> {
-        menu_items(&row(100), Some("running"), false, false, false)
+        menu_items(&row(100), Some("running"), false, false, false, false)
     }
 
     /// T on a running guest asks first, Cancel focused: Enter cancels.
@@ -780,7 +813,7 @@ mod view_tests {
     #[test]
     fn pending_menu_fires_nothing() {
         let mut cx = TestAppContext::single();
-        let items = menu_items(&row(100), Some("running"), false, true, false);
+        let items = menu_items(&row(100), Some("running"), false, true, false, false);
         let (view, mut vcx, events) = open(&mut cx, items);
         vcx.simulate_keystrokes("s d t r enter");
         assert!(events.borrow().is_empty());

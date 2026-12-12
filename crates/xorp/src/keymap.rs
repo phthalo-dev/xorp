@@ -28,6 +28,8 @@ pub const SIDEBAR_CONTEXT: &str = "Sidebar";
 pub const ACTION_MENU_CONTEXT: &str = "ActionMenu";
 /// Key context of the focused tasks panel.
 pub const TASKS_CONTEXT: &str = "TasksPanel";
+/// Key context of the "Set SSH address…" form.
+pub const SSH_ADDRESS_CONTEXT: &str = "SshAddress";
 
 actions!(xorp, [Quit]);
 
@@ -136,6 +138,8 @@ actions!(host_key_prompt, [CancelPrompt, FocusNext, FocusPrev]);
 
 actions!(add_server, [SubmitServer, CancelServer]);
 
+actions!(ssh_address, [SubmitAddress, CancelAddress]);
+
 pub fn bind_keys(cx: &mut App) {
     let terminal = Some(TERMINAL_CONTEXT);
     let find_bar = Some(TERMINAL_FIND_PREDICATE);
@@ -148,6 +152,7 @@ pub fn bind_keys(cx: &mut App) {
     let sidebar = Some(SIDEBAR_CONTEXT);
     let menu = Some(ACTION_MENU_CONTEXT);
     let tasks = Some(TASKS_CONTEXT);
+    let ssh_address = Some(SSH_ADDRESS_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
@@ -241,6 +246,8 @@ pub fn bind_keys(cx: &mut App) {
         // prompt is outside Connect's.
         KeyBinding::new("enter", SubmitServer, add_server),
         KeyBinding::new("escape", CancelServer, add_server),
+        KeyBinding::new("enter", SubmitAddress, ssh_address),
+        KeyBinding::new("escape", CancelAddress, ssh_address),
         KeyBinding::new("tab", FocusNext, add_server),
         KeyBinding::new("shift-tab", FocusPrev, add_server),
         // The prompt is outside the Connect and Terminal contexts and binds no Enter:

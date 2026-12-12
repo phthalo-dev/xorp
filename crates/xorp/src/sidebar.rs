@@ -274,8 +274,9 @@ impl Sidebar {
         }
     }
 
-    /// ⌘↩: the menu, anchored below the selected row's right end.
-    fn open_menu(&mut self, cx: &mut Context<Self>) {
+    /// ⌘↩ (and the primary action of a row whose action is its menu): the
+    /// menu, anchored below the selected row's right end.
+    pub fn open_menu(&mut self, cx: &mut Context<Self>) {
         let Some(i) = self.selected_index() else {
             return;
         };

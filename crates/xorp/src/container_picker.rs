@@ -1,8 +1,10 @@
-//! Container shells: ⌘⇧E lists the node's LXC containers (`pct list`) in an
-//! overlay; Enter opens `pct enter <vmid>` in a new tmux window.
+//! Container shells: ⌘⇧E lists the node's LXC containers in an overlay;
+//! Enter opens `pct enter <vmid>` in a new tmux window.
 //!
-//! The list is fetched on the tokio runtime, never on the UI thread. Only
-//! running containers can be entered; stopped ones are listed dimmed.
+//! An SSH-only node's list comes from `pct list`, fetched on the tokio
+//! runtime, never on the UI thread; a tree node's is the tree's own
+//! ([`ContainerPicker::list`]). Only running containers can be entered;
+//! stopped ones are listed dimmed.
 
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -180,6 +182,18 @@ impl ContainerPicker {
     ) -> Self {
         let picker = Self::new(host, Status::Message(message), cx);
         window.focus(&picker.focus_handle, cx);
+        picker
+    }
+
+    /// Lists `containers` (a tree node's, from the API) at once.
+    pub fn list(
+        host: &str,
+        containers: Vec<Container>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let picker = Self::new(host, Status::List(containers), cx);
+        window.focus(&picker.input.focus_handle(cx), cx);
         picker
     }
 

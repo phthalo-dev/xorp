@@ -58,9 +58,13 @@ pub enum ServersEvent {
     /// The server's certificate was refused; it stops polling until it is
     /// trusted ([`Servers::trust_presented`]) or edited.
     CertProblem(String, CertProblem),
-    /// A power action on server `server` failed before it became a task;
-    /// `message` is the error's UI text.
-    ActionFailed { server: String, message: String },
+    /// A power action for guest `vmid` on server `server` failed before
+    /// it became a task; `message` is the error's UI text.
+    ActionFailed {
+        server: String,
+        vmid: u32,
+        message: String,
+    },
     /// A tracked task ended, or Xorp gave up following it
     /// ([`TaskOutcome::Unknown`]).
     TaskFinished {
@@ -867,19 +871,7 @@ fn build_client(
         .map_err(ServerError::Api)
 }
 
-/// The SSH address for `node` of a server: the override, else the server's
-/// own host for the node it is (`local`), else the node's cluster IP.
-pub fn ssh_address(config: &ServerConfig, nodes: &[ClusterNode], node: &str) -> Option<String> {
-    if let Some(host) = config.node_overrides.get(node) {
-        return Some(host.clone());
-    }
-    let entry = nodes.iter().find(|n| n.name == node)?;
-    if entry.local {
-        Some(config.host.clone())
-    } else {
-        entry.ip.clone()
-    }
-}
+pub use crate::address::ssh_address;
 
 /// The registry of configured servers. Created once at app start.
 pub struct Servers {
@@ -927,9 +919,38 @@ impl Servers {
         self.secrets.clone()
     }
 
+    /// [`ssh_address`] for `node` of server `server_id` as last polled.
     pub fn ssh_address(&self, server_id: &str, node: &str) -> Option<String> {
         let state = self.state(server_id)?;
         ssh_address(&state.config, &state.nodes, node)
+    }
+
+    /// Sets (or, with `None` or a blank one, clears) the SSH address of
+    /// `node` of server `id`, and saves it. Polling goes on as it was.
+    pub fn set_node_override(
+        &mut self,
+        id: &str,
+        node: &str,
+        address: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.state_mut(id) else {
+            return;
+        };
+        let address = address.map(str::trim).filter(|a| !a.is_empty());
+        let overrides = &mut state.config.node_overrides;
+        match address {
+            Some(a) => overrides.insert(node.to_owned(), a.to_owned()),
+            None => overrides.remove(node),
+        };
+        let config = state.config.clone();
+        self.save_settings(|s| {
+            if let Some(server) = s.servers.iter_mut().find(|s| s.id == config.id) {
+                server.node_overrides = config.node_overrides;
+            }
+        });
+        cx.emit(ServersEvent::Changed(id.to_owned()));
+        cx.notify();
     }
 
     /// Saves the config to settings, stores the secret in Keychain (off the
@@ -1095,6 +1116,7 @@ impl Servers {
             }
             Err(message) => cx.emit(ServersEvent::ActionFailed {
                 server: id.to_owned(),
+                vmid: call.vmid,
                 message,
             }),
         }
@@ -1193,6 +1215,21 @@ impl Servers {
     ) {
         if let Some(state) = self.state_mut(id) {
             state.tasks = tasks;
+            cx.emit(ServersEvent::Changed(id.to_owned()));
+            cx.notify();
+        }
+    }
+
+    /// Tests: stores `nodes` as server `id`'s last `/cluster/status` answer.
+    #[cfg(test)]
+    pub(crate) fn set_nodes_for_test(
+        &mut self,
+        id: &str,
+        nodes: Vec<ClusterNode>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.state_mut(id) {
+            state.nodes = nodes;
             cx.emit(ServersEvent::Changed(id.to_owned()));
             cx.notify();
         }
@@ -2507,23 +2544,46 @@ mod tests {
     }
 
     #[test]
-    fn ssh_address_picks_override_local_then_ip() {
-        let mut c = config("a");
-        c.host = "100.64.0.1".into();
-        c.node_overrides.insert("pve3".into(), "pve3.lan".into());
-        let nodes = vec![
-            node("pve1", Some("10.0.0.1"), true),
-            node("pve2", Some("10.0.0.2"), false),
-            node("pve3", Some("10.0.0.3"), false),
-            node("pve4", None, false),
-        ];
-        assert_eq!(
-            ssh_address(&c, &nodes, "pve1").as_deref(),
-            Some("100.64.0.1")
+    fn node_override_is_saved_and_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        // A server that never connects: no secret.
+        settings.upsert_server(config("x"));
+        settings.save(&path).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let servers = cx.new(|cx| Servers::new(Some(path.clone()), store, cx));
+        cx.run_until_parked();
+        let at = |cx: &mut gpui::TestAppContext| {
+            servers.read_with(cx, |s, _| s.ssh_address("x", "pve2"))
+        };
+        assert_eq!(at(&mut cx), None);
+        servers.update(&mut cx, |s, cx| {
+            s.set_nodes_for_test("x", vec![node("pve2", Some("10.0.0.2"), false)], cx)
+        });
+        assert_eq!(at(&mut cx).as_deref(), Some("10.0.0.2"));
+
+        servers.update(&mut cx, |s, cx| {
+            s.set_node_override("x", "pve2", Some(" pve2.lan "), cx)
+        });
+        assert_eq!(at(&mut cx).as_deref(), Some("pve2.lan"));
+        let saved = Settings::load(&path).unwrap();
+        assert_eq!(saved.servers[0].node_overrides["pve2"], "pve2.lan");
+
+        // Blank clears it: back to the cluster IP.
+        servers.update(&mut cx, |s, cx| {
+            s.set_node_override("x", "pve2", Some("  "), cx)
+        });
+        assert_eq!(at(&mut cx).as_deref(), Some("10.0.0.2"));
+        assert!(
+            Settings::load(&path).unwrap().servers[0]
+                .node_overrides
+                .is_empty()
         );
-        assert_eq!(ssh_address(&c, &nodes, "pve2").as_deref(), Some("10.0.0.2"));
-        assert_eq!(ssh_address(&c, &nodes, "pve3").as_deref(), Some("pve3.lan"));
-        assert_eq!(ssh_address(&c, &nodes, "pve4"), None);
-        assert_eq!(ssh_address(&c, &nodes, "nope"), None);
+        assert_eq!(
+            servers.read_with(&cx, |s, _| s.ssh_address("gone", "pve2")),
+            None
+        );
     }
 }

@@ -93,6 +93,16 @@ impl ConnectView {
             .update(cx, |input, cx| input.set_text(host, window, cx));
     }
 
+    /// Puts `host` in the input and connects to it at once, as Enter
+    /// would: a tree node's address whose host key needs the prompt.
+    pub fn connect_to(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.set_host(host, window, cx);
+        self.connect(host.trim().to_owned(), window, cx);
+    }
+
     pub fn focus_input(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.input.focus_handle(cx), cx);
     }

@@ -60,12 +60,17 @@ use gpui::{
     StyleRefinement, Styled, Subscription, Task, Window, anchored, canvas, div, point,
     prelude::FluentBuilder, px,
 };
+use proxmox_api::PowerAction;
 use xorp_ssh::{HostSpec, SshConnection};
 use xorp_terminal::TermSize;
 use xorp_tmux::{Divider, PaneId, Rect, WindowId};
 
 use crate::action_menu::{ActionMenu, ActionMenuEvent, MenuItem, menu_for};
 use crate::add_server::{AddServer, AddServerEvent};
+use crate::address::{
+    GuestInfo, NodeOrigin, Primary, StartWait, WaitStep, no_address_text, open_nodes,
+    primary_action, restorable, start_finished, tree_containers, wait_step, waiting_text,
+};
 use crate::connect_view::{AlreadyOpen, ConnectView, OnConnected, SwitchToAddServer};
 use crate::container_picker::{Container, ContainerPicker, PickerEvent};
 use crate::keymap::{
@@ -77,9 +82,10 @@ use crate::keymap::{
 use crate::node::{NodeEvent, NodeSession, NodeState};
 use crate::plain_shell::{PlainShell, TerminalEvent};
 use crate::poll::PollKind;
-use crate::servers::{Servers, ServersEvent};
+use crate::servers::{Servers, ServersEvent, TaskOutcome, ssh_address};
 use crate::settings;
 use crate::sidebar::{Sidebar, SidebarEvent};
+use crate::ssh_address_form::{SshAddressEvent, SshAddressForm};
 use crate::tab_bar::{
     NodeTabs, TabKey, TabView, render_tab_bar, retarget, select_tab, step_tab, tab_order,
     without_node,
@@ -101,6 +107,7 @@ const ADD_SERVER_HEIGHT: f32 = 600.;
 /// The empty content area's text, with servers but no node open.
 const EMPTY_TEXT: &str = "Press ⌘⇧N to add a server";
 const PICKER_HEIGHT: f32 = 480.;
+const SSH_ADDRESS_HEIGHT: f32 = 170.;
 /// The focused pane's outline, over the cursor color, when a window is split.
 const FOCUS_BORDER_ALPHA: f32 = 0.45;
 /// The veil over a split window's other panes, in the background color.
@@ -115,7 +122,11 @@ pub fn host_key(host: &str) -> String {
 
 struct NodeEntry {
     node: Entity<NodeSession>,
-    host_key: String,
+    /// Containers to enter (a tmux window each) once the node is attached.
+    queued: Vec<Container>,
+    /// Opened by the user, not restored: if its first connect stops at the
+    /// host key, the connect overlay prompts for it at once.
+    prompt_trust: bool,
     /// The focused pane of each window, once one was chosen.
     focused: HashMap<WindowId, PaneId>,
     /// Every pane's window and rect as last seen, kept past its removal
@@ -144,6 +155,13 @@ enum Overlay {
         view: Entity<AddServer>,
         _events: Subscription,
     },
+    /// "Set SSH address…" for `node` of server `server`.
+    SshAddress {
+        view: Entity<SshAddressForm>,
+        server: String,
+        node: String,
+        _events: Subscription,
+    },
 }
 
 impl Overlay {
@@ -151,6 +169,7 @@ impl Overlay {
         match self {
             Overlay::Connect { view, .. } => view.clone().into(),
             Overlay::AddServer { view, .. } => view.clone().into(),
+            Overlay::SshAddress { view, .. } => view.clone().into(),
         }
     }
 
@@ -158,6 +177,7 @@ impl Overlay {
         match self {
             Overlay::Connect { .. } => OVERLAY_HEIGHT,
             Overlay::AddServer { .. } => ADD_SERVER_HEIGHT,
+            Overlay::SshAddress { .. } => SSH_ADDRESS_HEIGHT,
         }
     }
 }
@@ -208,6 +228,9 @@ pub struct Workspace {
     /// The expanded panel's height, in logical pixels.
     tasks_height: f32,
     _tasks_events: Subscription,
+    /// Containers started by "Start and enter", entered once their Start
+    /// task ends OK.
+    start_waits: Vec<StartWait>,
 }
 
 /// The open action menu, for the row `key`, anchored at `anchor` (window
@@ -266,7 +289,7 @@ impl Workspace {
         let tasks_panel = cx.new(|cx| TasksPanel::new(servers.clone(), tasks_expanded, cx));
         let tasks_events = cx.subscribe_in(&tasks_panel, window, Self::on_tasks_event);
         let has_servers = servers.read(cx).iter().next().is_some();
-        let servers_events = cx.subscribe(&servers, Self::on_servers_event);
+        let servers_events = cx.subscribe_in(&servers, window, Self::on_servers_event);
         let mut ws = Self {
             nodes: Vec::new(),
             order: Vec::new(),
@@ -292,6 +315,7 @@ impl Workspace {
             tasks_expanded,
             tasks_height,
             _tasks_events: tasks_events,
+            start_waits: Vec::new(),
         };
         ws.sync_sidebar(cx);
         // Only the first server added or the last removed changes what the
@@ -323,23 +347,45 @@ impl Workspace {
         // A hand-edited file may repeat a host.
         let mut deduped = settings::Settings::default();
         deduped.set_open_nodes(&restore);
-        if deduped.open_nodes.is_empty() {
+        // A removed server's nodes don't come back.
+        let servers = ws.servers.clone();
+        let origins = restorable(&deduped.open_nodes, |id| {
+            servers.read(cx).state(id).is_some()
+        });
+        let dropped = origins.len() != deduped.open_nodes.len();
+        if origins.is_empty() {
             if ws.full_window() {
                 ws.overlay = Some(ws.add_server_view(window, cx));
             } else {
                 window.focus(&ws.status_focus, cx);
             }
         } else {
-            for entry in deduped.open_nodes {
-                // Tree nodes are restored once the sidebar exists.
-                let settings::OpenNode::Ssh(host) = entry else {
-                    continue;
+            for origin in origins {
+                let node = match &origin {
+                    NodeOrigin::Ssh { host } => {
+                        let host = host.clone();
+                        cx.new(|cx| NodeSession::restore(host, window, cx))
+                    }
+                    // Waits for its server's data; opens without a
+                    // host key prompt, like an SSH node restored.
+                    NodeOrigin::Tree { server, .. } => {
+                        let label = servers
+                            .read(cx)
+                            .state(server)
+                            .map(|s| s.config.label.clone())
+                            .unwrap_or_default();
+                        cx.new(|_| NodeSession::waiting(origin, waiting_text(&label)))
+                    }
                 };
-                let node = cx.new(|cx| NodeSession::restore(host, window, cx));
-                ws.push_node(node, window, cx);
+                ws.push_node(node, false, window, cx);
             }
+            // An override is known at once.
+            ws.resolve_waiting(None, window, cx);
             // With no active tab yet, the first one: the first node's.
             ws.rebuild(Some, window, cx);
+        }
+        if dropped {
+            ws.save_open_nodes(cx);
         }
         ws
     }
@@ -407,8 +453,255 @@ impl Workspace {
         match event {
             SidebarEvent::Escape => self.focus_active(true, window, cx),
             SidebarEvent::Menu(key, anchor) => self.open_menu(key.clone(), *anchor, window, cx),
-            // Task 10 wires the primary action per row type (shells).
-            SidebarEvent::Primary(_) => {}
+            SidebarEvent::Primary(key) => self.primary(key, window, cx),
+        }
+    }
+
+    /// Enter on a row: see [`primary_action`].
+    fn primary(&mut self, key: &RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        let primary = {
+            let servers = self.servers.read(cx);
+            let guest = match key {
+                RowKey::Guest { server, vmid } => servers
+                    .state(server)
+                    .and_then(|s| GuestInfo::find(&s.resources, *vmid)),
+                _ => None,
+            };
+            primary_action(key, guest)
+        };
+        match primary {
+            Primary::Shell { server, node } => {
+                self.open_tree_node(&server, &node, window, cx);
+            }
+            Primary::Enter {
+                server,
+                node,
+                container,
+            } => self.enter_container(&server, &node, container, window, cx),
+            // The sidebar knows where the row is: it anchors the menu.
+            Primary::Menu => self.sidebar.update(cx, |s, cx| s.open_menu(cx)),
+            Primary::Nothing => {}
+        }
+    }
+
+    // ---- tree nodes ----
+
+    /// The open session of tree node `node` of server `server`.
+    fn tree_index(&self, server: &str, node: &str, cx: &App) -> Option<usize> {
+        self.nodes
+            .iter()
+            .position(|e| e.node.read(cx).origin.is_tree(server, node))
+    }
+
+    /// Focuses the node's session, opening it first if it isn't open: at
+    /// its SSH address, or waiting for its server's data. With no address
+    /// to be had, a notice says how to set one and nothing opens. The
+    /// session's index, if there is one.
+    fn open_tree_node(
+        &mut self,
+        server: &str,
+        node: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        if let Some(index) = self.tree_index(server, node, cx) {
+            self.show_node(index, window, cx);
+            return Some(index);
+        }
+        let (step, label) = {
+            let servers = self.servers.read(cx);
+            let Some(state) = servers.state(server) else {
+                self.show_window_notice("That server was removed.".to_owned(), cx);
+                return None;
+            };
+            let waiting = NodeState::Waiting {
+                reason: String::new(),
+            };
+            let address = ssh_address(&state.config, &state.nodes, node);
+            let step = wait_step(&waiting, address, !state.nodes.is_empty());
+            (step, state.config.label.clone())
+        };
+        let origin = NodeOrigin::Tree {
+            server: server.to_owned(),
+            node: node.to_owned(),
+        };
+        let session = match step {
+            WaitStep::NoAddress => {
+                self.show_window_notice(no_address_text(node), cx);
+                return None;
+            }
+            WaitStep::Stay => cx.new(|_| NodeSession::waiting(origin, waiting_text(&label))),
+            WaitStep::Open(address) => cx.new(|cx| {
+                let mut session = NodeSession::waiting(origin, String::new());
+                session.set_address(address, window, cx);
+                session
+            }),
+        };
+        self.push_node(session, true, window, cx);
+        let index = self.nodes.len() - 1;
+        self.rebuild(Some, window, cx);
+        self.show_node(index, window, cx);
+        self.save_open_nodes(cx);
+        Some(index)
+    }
+
+    /// Activates the node's first tab and gives it focus.
+    fn show_node(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.activate_node(index, window, cx);
+        self.focus_active(true, window, cx);
+    }
+
+    /// A new tmux window running `pct enter` for `container` on tree node
+    /// `node`, opening the node's session first; queued until it attaches.
+    fn enter_container(
+        &mut self,
+        server: &str,
+        node: &str,
+        container: Container,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.open_tree_node(server, node, window, cx) else {
+            return;
+        };
+        let session = self.nodes[index].node.read(cx);
+        // Waiting, connecting, or about to prompt for its host key: the
+        // window opens once it attaches.
+        let later = session.needs_trust()
+            || matches!(
+                session.state,
+                NodeState::Waiting { .. } | NodeState::Connecting
+            );
+        if session.state == NodeState::Attached {
+            self.open_container(index, &container, cx);
+        } else if later {
+            self.nodes[index].queued.push(container);
+        } else if let Some(message) = self.picker_blocked(index, cx) {
+            self.show_notice(index, message, cx);
+        }
+    }
+
+    /// Opens the waiting tree nodes (of server `server`, or all) whose
+    /// address is known now; one whose server knows it has none says so.
+    /// A waiting node whose server was removed is closed.
+    fn resolve_waiting(
+        &mut self,
+        server: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut removed = Vec::new();
+        for index in 0..self.nodes.len() {
+            let session = self.nodes[index].node.clone();
+            let (origin, state) = {
+                let n = session.read(cx);
+                (n.origin.clone(), n.state.clone())
+            };
+            let NodeOrigin::Tree { server: id, node } = &origin else {
+                continue;
+            };
+            if server.is_some_and(|s| s != id) || !matches!(state, NodeState::Waiting { .. }) {
+                continue;
+            }
+            let servers = self.servers.read(cx);
+            let Some(s) = servers.state(id) else {
+                removed.push(index);
+                continue;
+            };
+            let address = ssh_address(&s.config, &s.nodes, node);
+            match wait_step(&state, address, !s.nodes.is_empty()) {
+                WaitStep::Open(address) => {
+                    session.update(cx, |n, cx| n.set_address(address, window, cx))
+                }
+                WaitStep::NoAddress => {
+                    session.update(cx, |n, cx| n.set_waiting_reason(no_address_text(node), cx))
+                }
+                WaitStep::Stay => {}
+            }
+        }
+        for index in removed.into_iter().rev() {
+            self.remove_node(index, window, cx);
+        }
+    }
+
+    /// "Set SSH address…" for tree node `node` of server `server`.
+    fn open_address_form(
+        &mut self,
+        server: &str,
+        node: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .servers
+            .read(cx)
+            .ssh_address(server, node)
+            .unwrap_or_default();
+        let view = cx.new(|cx| SshAddressForm::new(node, &current, window, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_address_event);
+        self.picker = None;
+        self.menu = None;
+        self.overlay = Some(Overlay::SshAddress {
+            view,
+            server: server.to_owned(),
+            node: node.to_owned(),
+            _events: events,
+        });
+        self.last_target = None;
+        cx.notify();
+    }
+
+    /// Saves the override and reconnects the node, if open, at its new
+    /// address.
+    fn on_address_event(
+        &mut self,
+        _: &Entity<SshAddressForm>,
+        event: &SshAddressEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Overlay::SshAddress { server, node, .. }) = &self.overlay else {
+            return;
+        };
+        let (server, node) = (server.clone(), node.clone());
+        self.close_overlay(window, cx);
+        let SshAddressEvent::Save(address) = event else {
+            return;
+        };
+        self.servers.update(cx, |s, cx| {
+            s.set_node_override(&server, &node, Some(address), cx)
+        });
+        let Some(index) = self.tree_index(&server, &node, cx) else {
+            return;
+        };
+        match self.servers.read(cx).ssh_address(&server, &node) {
+            Some(address) => {
+                let entry = &mut self.nodes[index];
+                entry.prompt_trust = true;
+                entry._plain_events = None;
+                entry
+                    .node
+                    .update(cx, |n, cx| n.set_address(address, window, cx));
+            }
+            // Cleared, with no cluster address: a waiting node says so.
+            None => self.nodes[index]
+                .node
+                .update(cx, |n, cx| n.set_waiting_reason(no_address_text(&node), cx)),
+        }
+    }
+
+    /// The connect overlay, connecting to `host` at once so its prompt can
+    /// confirm the host key. Not over another overlay.
+    fn prompt_host_key(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        self.open_connect(Some(host), window, cx);
+        if let Some(Overlay::Connect { view, .. }) = &self.overlay {
+            view.update(cx, |view, cx| view.connect_to(host, window, cx));
         }
     }
 
@@ -520,7 +813,7 @@ impl Workspace {
         };
         self.close_menu(window, cx);
         if let ActionMenuEvent::Run(item) = event {
-            self.run_menu_item(&key, *item, cx);
+            self.run_menu_item(&key, *item, window, cx);
         }
     }
 
@@ -539,26 +832,67 @@ impl Workspace {
         cx.notify();
     }
 
-    fn run_menu_item(&mut self, key: &RowKey, item: MenuItem, cx: &mut Context<Self>) {
-        // Task 10 wires shells and SSH addresses, Task 11 the server items.
-        if let (MenuItem::Power(action), RowKey::Guest { server, vmid }) = (item, key) {
-            let sent = self
-                .servers
-                .update(cx, |s, cx| s.power(server, *vmid, action, cx));
-            if let Err(message) = sent {
-                self.show_window_notice(message, cx);
+    fn run_menu_item(
+        &mut self,
+        key: &RowKey,
+        item: MenuItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Task 11 wires the server items.
+        match (item, key) {
+            (MenuItem::Power(action), RowKey::Guest { server, vmid }) => {
+                let sent = self
+                    .servers
+                    .update(cx, |s, cx| s.power(server, *vmid, action, cx));
+                if let Err(message) = sent {
+                    self.show_window_notice(message, cx);
+                }
             }
+            (MenuItem::StartAndEnter, RowKey::Guest { server, vmid }) => {
+                let guest = self.servers.read(cx).state(server).and_then(|s| {
+                    GuestInfo::find(&s.resources, *vmid).map(|g| (g.node.to_owned(), g.container()))
+                });
+                let Some((node, container)) = guest else {
+                    return;
+                };
+                let sent = self
+                    .servers
+                    .update(cx, |s, cx| s.power(server, *vmid, PowerAction::Start, cx));
+                match sent {
+                    Ok(()) => self.start_waits.push(StartWait {
+                        server: server.clone(),
+                        node,
+                        container,
+                    }),
+                    Err(message) => self.show_window_notice(message, cx),
+                }
+            }
+            (MenuItem::Shell, RowKey::Node { server, node }) => {
+                self.open_tree_node(server, node, window, cx);
+            }
+            (MenuItem::SetSshAddress, RowKey::Node { server, node }) => {
+                self.open_address_form(server, node, window, cx)
+            }
+            _ => {}
         }
     }
 
     fn on_servers_event(
         &mut self,
-        servers: Entity<Servers>,
+        servers: &Entity<Servers>,
         event: &ServersEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
-            ServersEvent::ActionFailed { message, .. } => {
+            ServersEvent::ActionFailed {
+                server,
+                vmid,
+                message,
+            } => {
+                let failed = TaskOutcome::Failed(message.clone());
+                start_finished(&mut self.start_waits, server, Some(*vmid), &failed);
                 self.show_window_notice(message.clone(), cx)
             }
             // Say how it ended; read the tree and task list again at once
@@ -573,9 +907,23 @@ impl Workspace {
                 servers.update(cx, |s, cx| {
                     s.poll_now(server, PollKind::Resources, cx);
                     s.poll_now(server, PollKind::Tasks, cx);
-                })
+                });
+                // "Start and enter": its Start task.
+                let vmid = servers
+                    .read(cx)
+                    .state(server)
+                    .and_then(|s| s.tracked.iter().find(|t| t.upid == *upid))
+                    .and_then(|t| t.vmid)
+                    .or_else(|| upid.id().and_then(|id| id.parse().ok()));
+                let start = upid.kind().is_none_or(|kind| kind == "vzstart");
+                if start
+                    && let Some(wait) = start_finished(&mut self.start_waits, server, vmid, outcome)
+                {
+                    self.enter_container(&wait.server, &wait.node, wait.container, window, cx);
+                }
             }
-            ServersEvent::Changed(_) | ServersEvent::CertProblem(..) => {}
+            ServersEvent::Changed(server) => self.resolve_waiting(Some(server), window, cx),
+            ServersEvent::CertProblem(..) => {}
         }
     }
 
@@ -667,11 +1015,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let key = host_key(&host);
-        // A node waiting on its host key, which the connect view just
-        // confirmed: it takes this connection.
-        if let Some(index) = self.nodes.iter().position(|e| e.host_key == key)
-            && self.nodes[index].node.read(cx).needs_trust()
-        {
+        // A node waiting on its host key (an SSH node, or a tree node at
+        // this address), which the connect view just confirmed: it takes
+        // this connection.
+        if let Some(index) = self.nodes.iter().position(|e| {
+            let node = e.node.read(cx);
+            host_key(&node.host) == key && node.needs_trust()
+        }) {
             self.nodes[index]
                 .node
                 .update(cx, |node, cx| node.adopt(spec, connection, window, cx));
@@ -685,7 +1035,7 @@ impl Workspace {
             return;
         }
         let node = cx.new(|cx| NodeSession::connect(host, spec, connection, window, cx));
-        self.push_node(node, window, cx);
+        self.push_node(node, false, window, cx);
         let index = self.nodes.len() - 1;
         self.overlay = None;
         self.rebuild(Some, window, cx);
@@ -694,14 +1044,14 @@ impl Workspace {
     }
 
     /// Adds `node` after the others, following its events. Tabs are not
-    /// rebuilt.
+    /// rebuilt. `prompt_trust`: see [`NodeEntry::prompt_trust`].
     fn push_node(
         &mut self,
         node: Entity<NodeSession>,
+        prompt_trust: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = host_key(&node.read(cx).host);
         if let Some(size) = self.content_size {
             node.update(cx, |node, _| node.set_client_size(size));
         }
@@ -717,7 +1067,8 @@ impl Workspace {
         });
         self.nodes.push(NodeEntry {
             node,
-            host_key: key,
+            queued: Vec::new(),
+            prompt_trust,
             focused: HashMap::new(),
             rects: HashMap::new(),
             show_windows: true,
@@ -734,28 +1085,27 @@ impl Workspace {
         &self.servers
     }
 
-    /// Saves the open nodes' hosts, in tab order, for the next launch.
+    /// Saves the open nodes (SSH hosts and tree nodes), in tab order, for
+    /// the next launch.
     fn save_open_nodes(&self, cx: &App) {
         if let Some(path) = settings::settings_path() {
-            let hosts: Vec<settings::OpenNode> = self
-                .nodes
-                .iter()
-                .map(|e| settings::OpenNode::Ssh(e.node.read(cx).host.clone()))
-                .collect();
-            save_open_nodes(&path, &hosts);
+            let nodes = open_nodes(self.nodes.iter().map(|e| &e.node.read(cx).origin));
+            save_open_nodes(&path, &nodes);
         }
     }
 
-    /// If `host` is already open: closes the overlay, focuses the node's
-    /// first tab and returns `true`. A node waiting on its host key does not
-    /// count, so the connect view goes on to connect (and prompt) for it.
+    /// If SSH host `host` is already open: closes the overlay, focuses the
+    /// node's first tab and returns `true`. A tree node at that address is
+    /// another session, and a node waiting on its host key does not count,
+    /// so the connect view goes on to connect (and prompt) for it.
     fn focus_host(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let key = host_key(host);
-        let Some(index) = self
-            .nodes
-            .iter()
-            .position(|e| e.host_key == key && !e.node.read(cx).needs_trust())
-        else {
+        let origin = NodeOrigin::Ssh {
+            host: host.to_owned(),
+        };
+        let Some(index) = self.nodes.iter().position(|e| {
+            let node = e.node.read(cx);
+            node.origin.same_session(&origin) && !node.needs_trust()
+        }) else {
             return false;
         };
         self.overlay = None;
@@ -915,7 +1265,19 @@ impl Workspace {
         let node = self.nodes[index].node.read(cx);
         let state = node.state.clone();
         let plain = node.plain_shell();
+        let trust_host = node.needs_trust().then(|| node.host.clone());
         let entry = &mut self.nodes[index];
+        let queued = match state {
+            NodeState::Attached | NodeState::Plain { .. } => std::mem::take(&mut entry.queued),
+            _ => Vec::new(),
+        };
+        let prompt = match (&state, trust_host) {
+            (NodeState::Disconnected { .. }, Some(host)) if entry.prompt_trust => Some(host),
+            _ => None,
+        };
+        if prompt.is_some() || matches!(state, NodeState::Attached | NodeState::Plain { .. }) {
+            entry.prompt_trust = false;
+        }
         match state {
             NodeState::Ended { .. } => entry.show_windows = false,
             NodeState::Attached => {
@@ -928,6 +1290,23 @@ impl Workspace {
             && let Some(shell) = plain
         {
             entry._plain_events = Some(cx.subscribe_in(&shell, window, Self::on_plain_event));
+        }
+        if !queued.is_empty() {
+            match state {
+                NodeState::Attached => {
+                    for container in &queued {
+                        self.open_container(index, container, cx);
+                    }
+                }
+                _ => {
+                    if let Some(message) = self.picker_blocked(index, cx) {
+                        self.show_notice(index, message, cx);
+                    }
+                }
+            }
+        }
+        if let Some(host) = prompt {
+            self.prompt_host_key(&host, window, cx);
         }
     }
 
@@ -1032,9 +1411,9 @@ impl Workspace {
                     .find(|w| w.id == window)
                     .map(|w| w.name.as_str())
                     .unwrap_or("");
-                format!("{}: {name}", node.host)
+                format!("{}: {name}", node.label())
             }
-            TabKey::Plain { .. } | TabKey::Status { .. } => node.host.clone(),
+            TabKey::Plain { .. } | TabKey::Status { .. } => node.label().to_owned(),
         }
     }
 
@@ -1197,12 +1576,24 @@ impl Workspace {
             return;
         };
         let session = self.nodes[node].node.read(cx);
-        let host = session.host.clone();
+        let host = session.label().to_owned();
         let connection = session.connection();
+        // A tree node lists the tree's containers; an SSH node asks `pct`.
+        let tree = match &session.origin {
+            NodeOrigin::Tree { server, node } => Some(
+                self.servers
+                    .read(cx)
+                    .state(server)
+                    .map(|s| tree_containers(&s.resources, node))
+                    .unwrap_or_default(),
+            ),
+            NodeOrigin::Ssh { .. } => None,
+        };
         let message = self.picker_blocked(node, cx);
-        let view = cx.new(|cx| match (message, connection) {
-            (None, Some(connection)) => ContainerPicker::load(&host, connection, window, cx),
-            (message, _) => ContainerPicker::message(
+        let view = cx.new(|cx| match (message, tree, connection) {
+            (None, Some(containers), _) => ContainerPicker::list(&host, containers, window, cx),
+            (None, None, Some(connection)) => ContainerPicker::load(&host, connection, window, cx),
+            (message, _, _) => ContainerPicker::message(
                 &host,
                 message.unwrap_or_else(|| format!("Not connected to {host}")),
                 window,
@@ -1230,6 +1621,7 @@ impl Workspace {
             )),
             NodeState::Disconnected { reason } => Some(format!("Disconnected: {reason}")),
             NodeState::Connecting => Some("Reconnecting…".to_owned()),
+            NodeState::Waiting { reason } => Some(reason.clone()),
             state @ NodeState::Ended { .. } => state.ended_text(),
         }
     }
@@ -1713,8 +2105,10 @@ impl Workspace {
     fn status_body(&self, node: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let session = self.nodes[node].node.read(cx);
         let host = session.host.clone();
+        let title = session.label().to_owned();
         let (text, can_reconnect) = match &session.state {
             NodeState::Connecting => (format!("Connecting to {host}…"), false),
+            NodeState::Waiting { reason } => (reason.clone(), false),
             NodeState::Disconnected { reason } => (reason.clone(), true),
             state @ NodeState::Ended { .. } => (state.ended_text().unwrap_or_default(), true),
             NodeState::Attached => ("No windows. ⌘T opens one.".to_owned(), false),
@@ -1734,7 +2128,7 @@ impl Workspace {
                 div()
                     .text_size(px(16.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(host),
+                    .child(title),
             )
             .child(
                 div()

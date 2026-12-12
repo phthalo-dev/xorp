@@ -82,7 +82,9 @@ impl TasksPanel {
             loop {
                 cx.background_executor().timer(CLOCK).await;
                 let alive = this.update(cx, |panel, cx| {
-                    if panel.drawn_text(unix_now()) != panel.drawn {
+                    // Not drawn without a server: nothing to keep current.
+                    let has_servers = panel.servers.read(cx).iter().next().is_some();
+                    if has_servers && panel.drawn_text(unix_now()) != panel.drawn {
                         cx.notify();
                     }
                 });
@@ -107,6 +109,7 @@ impl TasksPanel {
             _clock: clock,
         };
         panel.refresh(cx);
+        panel.drawn = panel.drawn_text(unix_now());
         panel
     }
 
@@ -158,6 +161,9 @@ impl TasksPanel {
             let rows = &self.rows;
             self.open.retain(|u| rows.iter().any(|r| r.upid.0 == *u));
             self.rebuild_lines();
+            // What the render this asks for draws, so the clock doesn't
+            // ask again before it (or ever, if the panel isn't drawn).
+            self.drawn = self.drawn_text(unix_now());
             cx.notify();
         }
     }
@@ -567,5 +573,24 @@ mod view_tests {
 
         cx.simulate_keystrokes(window.into(), "escape");
         assert_eq!(events.borrow().as_slice(), &[TasksPanelEvent::Escape]);
+    }
+
+    /// With no server the panel isn't drawn: its clock never asks for a
+    /// redraw, before a first render or after.
+    #[test]
+    fn clock_is_quiet_without_servers() {
+        let mut cx = TestAppContext::single();
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let servers = cx.new(|cx| Servers::new(None, store, cx));
+        let panel = cx.new(|cx| TasksPanel::new(servers.clone(), false, cx));
+        let notified = Rc::new(RefCell::new(0));
+        let count = notified.clone();
+        cx.update(|cx| {
+            cx.observe(&panel, move |_, _| *count.borrow_mut() += 1)
+                .detach()
+        });
+        cx.executor().advance_clock(CLOCK * 5);
+        cx.run_until_parked();
+        assert_eq!(*notified.borrow(), 0);
     }
 }
