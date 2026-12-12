@@ -24,8 +24,8 @@ enum Num {
     S(String),
 }
 
-/// Target types for [`de_num`].
-pub trait FromNum: Sized {
+/// Target types for `de_num`.
+pub(crate) trait FromNum: Sized {
     fn from_f64(v: f64) -> Option<Self>;
     fn from_u64(v: u64) -> Option<Self>;
     fn from_i64(v: i64) -> Option<Self>;
@@ -36,12 +36,11 @@ macro_rules! int_num {
     ($t:ty) => {
         impl FromNum for $t {
             fn from_f64(v: f64) -> Option<Self> {
-                (v.is_finite() && v >= 0.0 && v.fract() == 0.0 && v <= <$t>::MAX as f64)
-                    .then(|| v as $t)
-                    .or_else(|| {
-                        (v < 0.0 && <$t>::MIN != 0 && v >= <$t>::MIN as f64 && v.fract() == 0.0)
-                            .then(|| v as $t)
-                    })
+                if !v.is_finite() || v.fract() != 0.0 {
+                    return None;
+                }
+                // `MAX as f64` rounds up to a power of two, so use `<`.
+                (v >= <$t>::MIN as f64 && v < <$t>::MAX as f64).then(|| v as $t)
             }
             fn from_u64(v: u64) -> Option<Self> {
                 <$t>::try_from(v).ok()
@@ -89,7 +88,7 @@ fn convert<T: FromNum, E: serde::de::Error>(n: Num) -> Result<T, E> {
 
 /// Accepts an integer, a float or a numeric string. Use with
 /// `#[serde(deserialize_with = "de_num")]` for required numbers.
-pub fn de_num<'de, D, T>(d: D) -> Result<T, D::Error>
+pub(crate) fn de_num<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: FromNum,
@@ -97,8 +96,8 @@ where
     convert::<T, D::Error>(Num::deserialize(d)?)
 }
 
-/// Optional variant of [`de_num`]; `null` and absent give `None`.
-pub fn de_opt_num<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+/// Optional variant of `de_num`; `null` and absent give `None`.
+pub(crate) fn de_opt_num<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: FromNum,
@@ -107,6 +106,31 @@ where
         None => Ok(None),
         Some(n) => convert::<T, D::Error>(n).map(Some),
     }
+}
+
+/// Display-only numbers: anything unconvertible becomes `None` instead of failing the entry.
+fn de_lenient<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromNum,
+{
+    let v = Option::<Value>::deserialize(d)?;
+    Ok(v.and_then(|v| serde_json::from_value::<Num>(v).ok())
+        .and_then(|n| convert::<T, serde::de::value::Error>(n).ok()))
+}
+
+/// Like `de_lenient` for CPU counts: fractional values (LXC `cpulimit`) round up.
+fn de_lenient_cpus<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let v = Option::<Value>::deserialize(d)?;
+    let f = match v {
+        Some(Value::Number(n)) => n.as_f64(),
+        Some(Value::String(s)) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    };
+    Ok(
+        f.filter(|f| f.is_finite() && *f >= 0.0 && f.ceil() < u32::MAX as f64)
+            .map(|f| f.ceil() as u32),
+    )
 }
 
 /// `1`, `true`, `"1"` and `"true"` are true; everything else is false.
@@ -198,17 +222,17 @@ struct RawResource {
     plugintype: Option<String>,
     #[serde(default, deserialize_with = "de_opt_num")]
     vmid: Option<u32>,
-    #[serde(default, deserialize_with = "de_opt_num")]
+    #[serde(default, deserialize_with = "de_lenient")]
     cpu: Option<f64>,
-    #[serde(default, deserialize_with = "de_opt_num")]
+    #[serde(default, deserialize_with = "de_lenient_cpus")]
     maxcpu: Option<u32>,
-    #[serde(default, deserialize_with = "de_opt_num")]
+    #[serde(default, deserialize_with = "de_lenient")]
     mem: Option<u64>,
-    #[serde(default, deserialize_with = "de_opt_num")]
+    #[serde(default, deserialize_with = "de_lenient")]
     maxmem: Option<u64>,
-    #[serde(default, deserialize_with = "de_opt_num")]
+    #[serde(default, deserialize_with = "de_lenient")]
     disk: Option<u64>,
-    #[serde(default, deserialize_with = "de_opt_num")]
+    #[serde(default, deserialize_with = "de_lenient")]
     maxdisk: Option<u64>,
     #[serde(default, deserialize_with = "de_flag")]
     template: bool,

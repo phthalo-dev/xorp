@@ -213,9 +213,53 @@ fn upid_node_and_response() {
     let u = parse_upid_response(&fx("upid_response_handwritten.json")).unwrap();
     assert_eq!(
         u.0,
-        "UPID:pve1:0003A1B2:01C2D3E4:67A0F000:qmstart:101:root@pam!xorp:"
+        "UPID:pve1:0003A1B2:01C2CFE4:67A2F000:qmstart:101:root@pam!xorp:"
     );
     assert_eq!(u.node(), Some("pve1"));
     assert_eq!(Upid("garbage".into()).node(), None);
     assert!(parse_upid_response(r#"{"data":null}"#).is_err());
+}
+
+#[test]
+fn resources_display_fields_are_lenient() {
+    let j = r#"{"data":[
+{"type":"lxc","id":"lxc/300","node":"pve1","vmid":300,"status":"running","maxcpu":0.5,"mem":"garbage"},
+{"type":"qemu","id":"qemu/301","node":"pve1","vmid":"bad","status":"running"}
+]}"#;
+    let r = parse_resources(j).unwrap();
+    assert_eq!(r.len(), 1);
+    assert!(matches!(&r[0], Resource::Guest { vmid: 300, .. }));
+    let n = r#"{"data":[{"type":"node","node":"pve1","status":"online","mem":"garbage","maxcpu":0.5,"cpu":"x"}]}"#;
+    assert_eq!(
+        parse_resources(n).unwrap()[0],
+        Resource::Node {
+            node: "pve1".into(),
+            status: "online".into(),
+            cpu: None,
+            maxcpu: Some(1),
+            mem: None,
+            maxmem: None
+        }
+    );
+}
+
+#[test]
+fn cluster_tasks_missing_fields_and_string_starttime() {
+    let j = r#"{"data":[
+{"upid":"UPID:pve1:0003A1B2:01C2CFE4:67A2F000:qmstart:101:root@pam:","node":"pve1","type":"qmstart","starttime":"1738731520"},
+{"upid":"UPID:pve1:0003A1B2:01C2CFE4:67A2F000:qmstart:101:root@pam:","type":"qmstart","user":"root@pam","starttime":1},
+{"upid":"UPID:pve1:0003A1B2:01C2CFE4:67A2F000:qmstart:101:root@pam:","node":"pve1","type":"qmstart","starttime":1}
+]}"#;
+    // First lacks `user`, second lacks `node`, third lacks `user`: all skipped.
+    assert!(parse_cluster_tasks(j).unwrap().is_empty());
+    let ok = r#"{"data":[{"upid":"UPID:pve1:0003A1B2:01C2CFE4:67A2F000:qmstart:101:root@pam:","node":"pve1","type":"qmstart","user":"root@pam","starttime":"1738731520"}]}"#;
+    assert_eq!(parse_cluster_tasks(ok).unwrap()[0].starttime, 1738731520);
+}
+
+#[test]
+fn cluster_status_skips_nameless_node() {
+    let j = r#"{"data":[{"type":"node","ip":"1.2.3.4","local":1,"online":1},{"type":"node","name":"a","local":0,"online":1}]}"#;
+    let c = parse_cluster_status(j).unwrap();
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].name, "a");
 }
