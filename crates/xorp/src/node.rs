@@ -689,6 +689,8 @@ impl NodeSession {
             Action::Create { pane, size } => {
                 let entity = cx.new(|cx| TerminalPane::new(tmux(pane), size, window, cx));
                 self.panes.insert(pane, entity);
+                // The workspace shows panes as they appear.
+                cx.notify();
             }
             Action::Reseed { pane, size } => {
                 if let Some(entity) = self.panes.get(&pane) {

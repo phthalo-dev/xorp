@@ -37,6 +37,12 @@ pub fn spawn_open(
     on_tokio(open(spec, size))
 }
 
+/// Connect and authenticate on the tokio runtime, without opening a channel:
+/// the node probes tmux and opens its own. Await from a GPUI task.
+pub fn spawn_connect(spec: HostSpec) -> impl Future<Output = Result<SshConnection, SshError>> {
+    on_tokio(async move { SshConnection::connect(&spec, &known_hosts_path()?).await })
+}
+
 /// Runs `work` on the tokio runtime; the returned future (awaited from a
 /// GPUI task) yields its result.
 fn on_tokio<T: Send + 'static>(

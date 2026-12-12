@@ -1,0 +1,332 @@
+//! The tab bar across nodes: which tabs exist, in what order, and which one
+//! takes focus when the active one goes away (pure, tested), plus the bar's
+//! element.
+
+use std::rc::Rc;
+
+use gpui::{
+    App, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+};
+use xorp_tmux::WindowId;
+
+use crate::theme::TerminalTheme;
+
+/// Height of the tab bar.
+pub const TAB_BAR_HEIGHT: f32 = 30.;
+
+/// One tab. `node` is the node's index in the workspace, in the order nodes
+/// were added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TabKey {
+    /// A tmux window.
+    Window { node: usize, window: WindowId },
+    /// The node's plain shell (no usable tmux).
+    Plain { node: usize },
+    /// A tmux node with no window to show: connecting, disconnected before
+    /// any window was seen, or the session ended.
+    Status { node: usize },
+}
+
+impl TabKey {
+    pub fn node(&self) -> usize {
+        match *self {
+            TabKey::Window { node, .. } | TabKey::Plain { node } | TabKey::Status { node } => node,
+        }
+    }
+}
+
+/// What a node contributes to the tab bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeTabs {
+    /// Its tmux windows as `(id, index)`, in any order. Empty means a status
+    /// tab.
+    Windows(Vec<(WindowId, u32)>),
+    Plain,
+    Status,
+}
+
+/// Tabs grouped by node in the order nodes were added, then by tmux window
+/// index.
+pub fn tab_order(nodes: &[NodeTabs]) -> Vec<TabKey> {
+    let mut order = Vec::new();
+    for (node, tabs) in nodes.iter().enumerate() {
+        match tabs {
+            NodeTabs::Windows(windows) if !windows.is_empty() => {
+                let mut windows = windows.clone();
+                windows.sort_by_key(|&(id, index)| (index, id));
+                order.extend(
+                    windows
+                        .into_iter()
+                        .map(|(window, _)| TabKey::Window { node, window }),
+                );
+            }
+            NodeTabs::Plain => order.push(TabKey::Plain { node }),
+            NodeTabs::Windows(_) | NodeTabs::Status => order.push(TabKey::Status { node }),
+        }
+    }
+    order
+}
+
+/// Of `order`, the tab to focus when the tab at `closed` goes: the next one,
+/// else the previous one; `None` when it was the only tab. An index into
+/// `order`.
+pub fn focus_after_close(order: &[TabKey], closed: usize) -> Option<usize> {
+    if closed + 1 < order.len() {
+        Some(closed + 1)
+    } else if closed > 0 && closed < order.len() {
+        Some(closed - 1)
+    } else {
+        None
+    }
+}
+
+/// ⌘1…⌘9: the index of tab `n` (1-based), or `None` when there is no such
+/// tab, which leaves the selection as it is.
+pub fn select_tab(order: &[TabKey], n: usize) -> Option<usize> {
+    n.checked_sub(1).filter(|&i| i < order.len())
+}
+
+/// ⌘⇧[ / ⌘⇧]: the tab after (or before) `current` of `len`, wrapping
+/// around.
+pub fn step_tab(len: usize, current: usize, forward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let current = current.min(len - 1);
+    Some(if forward {
+        (current + 1) % len
+    } else {
+        (current + len - 1) % len
+    })
+}
+
+/// `key` once node `removed` is gone: `None` for its own tabs, later nodes
+/// move down one.
+pub fn without_node(key: TabKey, removed: usize) -> Option<TabKey> {
+    let node = key.node();
+    let node = match node.cmp(&removed) {
+        std::cmp::Ordering::Less => node,
+        std::cmp::Ordering::Equal => return None,
+        std::cmp::Ordering::Greater => node - 1,
+    };
+    Some(match key {
+        TabKey::Window { window, .. } => TabKey::Window { node, window },
+        TabKey::Plain { .. } => TabKey::Plain { node },
+        TabKey::Status { .. } => TabKey::Status { node },
+    })
+}
+
+/// The tab to make active after the tabs went from `old` to `new`.
+/// `active` indexes `old`; `map` renumbers an old key for `new` (`None`: its
+/// node is gone). The active tab itself if it survived; else its node's
+/// status or plain tab (a session that ended or fell back keeps its place);
+/// else the nearest survivor after it, then before it
+/// ([`focus_after_close`]'s order); else the first tab.
+pub fn retarget(
+    old: &[TabKey],
+    new: &[TabKey],
+    active: usize,
+    map: impl Fn(TabKey) -> Option<TabKey>,
+) -> Option<usize> {
+    let find = |key: TabKey| new.iter().position(|k| *k == key);
+    let first = (!new.is_empty()).then_some(0);
+    let Some(&key) = old.get(active) else {
+        return first;
+    };
+    if let Some(key) = map(key) {
+        if let Some(i) = find(key) {
+            return Some(i);
+        }
+        let own_status = new
+            .iter()
+            .position(|k| k.node() == key.node() && !matches!(k, TabKey::Window { .. }));
+        if own_status.is_some() {
+            return own_status;
+        }
+    }
+    if let Some(i) = focus_after_close(old, active)
+        .and_then(|next| map(old[next]))
+        .and_then(find)
+    {
+        return Some(i);
+    }
+    let after = old.iter().skip(active + 1);
+    let before = old[..active].iter().rev();
+    after
+        .chain(before)
+        .find_map(|&k| map(k).and_then(find))
+        .or(first)
+}
+
+/// One tab as drawn.
+pub struct TabView {
+    pub label: String,
+    pub active: bool,
+    /// The node is not attached: muted further.
+    pub dimmed: bool,
+}
+
+/// A row of tabs, subtle in the Zed manner: the active tab sits on the
+/// terminal's background, the others are muted on a darker bar, no heavy
+/// borders. `on_select` gets the clicked tab's index.
+pub fn render_tab_bar(
+    tabs: Vec<TabView>,
+    theme: &TerminalTheme,
+    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let on_select = Rc::new(on_select);
+    let bar_bg = theme.ansi[0].opacity(0.6).blend(theme.background);
+    div()
+        .id("tab-bar")
+        .flex_none()
+        .h(px(TAB_BAR_HEIGHT))
+        .w_full()
+        .flex()
+        .items_end()
+        .overflow_x_scroll()
+        .bg(bar_bg)
+        .border_b_1()
+        .border_color(theme.selection.opacity(0.6))
+        .text_size(px(12.5))
+        .children(tabs.into_iter().enumerate().map(|(i, tab)| {
+            let on_select = on_select.clone();
+            let mut fg = if tab.active {
+                theme.foreground
+            } else {
+                theme.ansi[8]
+            };
+            if tab.dimmed {
+                fg = fg.opacity(0.55);
+            }
+            div()
+                .id(("tab", i))
+                .flex_none()
+                .h_full()
+                .max_w(px(240.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_color(fg)
+                .when(tab.active, |d| {
+                    d.bg(theme.background).font_weight(FontWeight::MEDIUM)
+                })
+                .when(!tab.active, |d| {
+                    d.hover(|s| s.bg(theme.selection.opacity(0.4)))
+                })
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    on_select(i, window, cx)
+                })
+                .child(tab.label)
+        }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn w(node: usize, window: u32) -> TabKey {
+        TabKey::Window {
+            node,
+            window: WindowId(window),
+        }
+    }
+
+    #[test]
+    fn tab_order_groups_by_node_then_index() {
+        let nodes = [
+            // Window ids and indexes disagree: the index orders.
+            NodeTabs::Windows(vec![(WindowId(7), 2), (WindowId(3), 0), (WindowId(5), 1)]),
+            NodeTabs::Plain,
+            NodeTabs::Windows(vec![(WindowId(1), 1), (WindowId(0), 0)]),
+            NodeTabs::Status,
+            NodeTabs::Windows(vec![]),
+        ];
+        assert_eq!(
+            tab_order(&nodes),
+            vec![
+                w(0, 3),
+                w(0, 5),
+                w(0, 7),
+                TabKey::Plain { node: 1 },
+                w(2, 0),
+                w(2, 1),
+                TabKey::Status { node: 3 },
+                TabKey::Status { node: 4 },
+            ]
+        );
+        assert_eq!(tab_order(&[]), vec![]);
+    }
+
+    #[test]
+    fn focus_after_pane_close() {
+        let order = [w(0, 0), w(0, 1), w(1, 0)];
+        // Middle: the next tab.
+        assert_eq!(focus_after_close(&order, 1), Some(2));
+        // Last: the previous tab.
+        assert_eq!(focus_after_close(&order, 2), Some(1));
+        // First: the next tab.
+        assert_eq!(focus_after_close(&order, 0), Some(1));
+        // Only: nothing.
+        assert_eq!(focus_after_close(&order[..1], 0), None);
+        assert_eq!(focus_after_close(&[], 0), None);
+    }
+
+    #[test]
+    fn select_tab_out_of_range_is_noop() {
+        let order = [w(0, 0), w(0, 1), TabKey::Plain { node: 1 }];
+        assert_eq!(select_tab(&order, 1), Some(0));
+        assert_eq!(select_tab(&order, 3), Some(2));
+        assert_eq!(select_tab(&order, 4), None);
+        assert_eq!(select_tab(&order, 9), None);
+        assert_eq!(select_tab(&order, 0), None);
+        assert_eq!(select_tab(&[], 1), None);
+    }
+
+    #[test]
+    fn active_tab_follows_order_changes() {
+        let same = |k: TabKey| Some(k);
+        let old = [w(0, 0), w(0, 1), w(1, 0)];
+        // Still there: stays, wherever it moved.
+        assert_eq!(retarget(&old, &[w(0, 1), w(1, 0)], 1, same), Some(0));
+        // Window closed in the middle: the next tab.
+        assert_eq!(retarget(&old, &[w(0, 0), w(1, 0)], 1, same), Some(1));
+        // The last tab closed: the previous one.
+        assert_eq!(retarget(&old, &[w(0, 0), w(0, 1)], 2, same), Some(1));
+        // Session ended: the node's status tab.
+        let ended = [TabKey::Status { node: 0 }, w(1, 0)];
+        assert_eq!(retarget(&old, &ended, 1, same), Some(0));
+        // Node 0 removed: node 1 renumbers to 0 and takes focus.
+        assert_eq!(
+            retarget(&old, &[w(0, 0)], 0, |k| without_node(k, 0)),
+            Some(0)
+        );
+        assert_eq!(
+            without_node(TabKey::Plain { node: 2 }, 1),
+            Some(TabKey::Plain { node: 1 })
+        );
+        assert_eq!(
+            without_node(TabKey::Status { node: 0 }, 1),
+            Some(TabKey::Status { node: 0 })
+        );
+        // Neighbours gone too: walks on until a survivor.
+        let old = [w(0, 0), w(1, 0), w(1, 1), w(2, 0)];
+        assert_eq!(retarget(&old, &[w(0, 0)], 1, same), Some(0));
+        assert_eq!(retarget(&old, &[w(2, 0)], 1, same), Some(0));
+        // Nothing left.
+        assert_eq!(retarget(&old, &[], 1, same), None);
+    }
+
+    #[test]
+    fn step_tab_wraps() {
+        assert_eq!(step_tab(3, 0, true), Some(1));
+        assert_eq!(step_tab(3, 2, true), Some(0));
+        assert_eq!(step_tab(3, 0, false), Some(2));
+        assert_eq!(step_tab(1, 0, false), Some(0));
+        assert_eq!(step_tab(0, 0, true), None);
+    }
+}

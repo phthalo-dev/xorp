@@ -1,5 +1,6 @@
 //! The first screen: a host input, the recent hosts, inline errors, and the
-//! host key prompt. On success it hands the PTY to `on_connected`.
+//! host key prompt. On success it hands the authenticated connection to
+//! `on_connected`; the node probes tmux and opens its own channel.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -9,13 +10,12 @@ use gpui::{
     IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Task, Window, div,
     prelude::FluentBuilder, px,
 };
-use xorp_ssh::{HostSpec, PtyChannel, SshError};
+use xorp_ssh::{HostSpec, SshConnection, SshError};
 
 use crate::host_key_prompt::{PendingTrust, PromptEvent};
 use crate::keymap::{CONNECT_CONTEXT, CancelConnect, Submit};
 use crate::session::{self, OpenFailure, error_message};
 use crate::settings::Settings;
-use crate::terminal::INITIAL_SIZE;
 use crate::text_input::TextInput;
 use crate::theme::TerminalTheme;
 
@@ -23,8 +23,12 @@ const PLACEHOLDER: &str = "Host: e.g. pve1 or root@10.0.0.5";
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const SPINNER_INTERVAL: Duration = Duration::from_millis(80);
 
-/// Called with the host as typed, its spec, and the open PTY.
-pub type OnConnected = Box<dyn Fn(String, HostSpec, PtyChannel, &mut Window, &mut App)>;
+/// Called with the host as typed, its spec, and the authenticated connection.
+pub type OnConnected = Box<dyn Fn(String, HostSpec, SshConnection, &mut Window, &mut App)>;
+
+/// Called with the host as typed before connecting; `true` means the host is
+/// already open and was taken care of, so no connection is made.
+pub type AlreadyOpen = Box<dyn Fn(&str, &mut Window, &mut App) -> bool>;
 
 enum State {
     Idle,
@@ -45,6 +49,7 @@ pub struct ConnectView {
     settings: Settings,
     settings_path: Option<PathBuf>,
     on_connected: OnConnected,
+    already_open: Option<AlreadyOpen>,
 }
 
 impl ConnectView {
@@ -68,7 +73,13 @@ impl ConnectView {
             settings,
             settings_path,
             on_connected,
+            already_open: None,
         }
+    }
+
+    /// Checked before each connect: see [`AlreadyOpen`].
+    pub fn set_already_open(&mut self, check: AlreadyOpen) {
+        self.already_open = Some(check);
     }
 
     /// Put `host` in the input, e.g. when coming back from a terminal.
@@ -90,12 +101,16 @@ impl ConnectView {
         self.connect(host, window, cx);
     }
 
+    /// Esc cancels a connect or clears an error; with nothing to cancel it
+    /// propagates, so an overlay's owner can close the view.
     fn cancel(&mut self, _: &CancelConnect, window: &mut Window, cx: &mut Context<Self>) {
         if matches!(self.state, State::Connecting { .. } | State::Error(_)) {
             // Dropping the task drops the connection attempt's receiver.
             self.state = State::Idle;
             self.focus_input(window, cx);
             cx.notify();
+        } else {
+            cx.propagate();
         }
     }
 
@@ -112,6 +127,11 @@ impl ConnectView {
         if host.is_empty() || self.busy() {
             return;
         }
+        if let Some(check) = &self.already_open
+            && check(&host, window, cx)
+        {
+            return;
+        }
         match session::resolve(&host) {
             Ok(spec) => self.start(host, spec, window, cx),
             Err(e) => self.fail(&e, &host, window, cx),
@@ -119,7 +139,7 @@ impl ConnectView {
     }
 
     fn start(&mut self, host: String, spec: HostSpec, window: &mut Window, cx: &mut Context<Self>) {
-        let open = session::spawn_open(spec.clone(), INITIAL_SIZE);
+        let open = session::spawn_connect(spec.clone());
         let task_host = host.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = open.await;
@@ -156,12 +176,12 @@ impl ConnectView {
         &mut self,
         host: String,
         spec: HostSpec,
-        result: Result<PtyChannel, SshError>,
+        result: Result<SshConnection, SshError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match result {
-            Ok(channel) => {
+            Ok(connection) => {
                 self.settings.push_recent(&host);
                 if let Some(path) = &self.settings_path
                     && let Err(e) = self.settings.save(path)
@@ -169,7 +189,7 @@ impl ConnectView {
                     eprintln!("xorp: could not save {}: {e}", path.display());
                 }
                 self.state = State::Idle;
-                (self.on_connected)(host, spec, channel, window, cx);
+                (self.on_connected)(host, spec, connection, window, cx);
             }
             Err(e) => match OpenFailure::from_error(e, &host) {
                 OpenFailure::NeedsTrust { fingerprint, key } => {

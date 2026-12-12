@@ -9,25 +9,29 @@
 //! channel. If the host key is now unknown (say the user removed a changed
 //! key's line), the shared host key prompt opens over the terminal for
 //! exactly the presented key. "Back to connect" (⌘⇧N or the banner button)
-//! asks the root to show the connect screen again.
+//! asks the workspace to drop this node and open the add-node overlay.
 //!
-//! Reconnect and back-to-connect are bound in the pane's `Terminal` key
-//! context; their listeners sit on this view's root, an ancestor of the
-//! pane, so the actions bubble up to them from the focused pane.
+//! Reconnect (⌘R) and add-node (⌘⇧N) are workspace bindings; their
+//! listeners here sit on this view's root, an ancestor of the pane, so the
+//! actions reach them first from the focused pane. While connected, ⌘⇧N
+//! goes on to the workspace as a plain add-node.
+//!
+//! The window title belongs to the workspace (the active tab's label), so
+//! titles set by the remote side are not shown.
 
 use async_channel::Receiver;
 use gpui::{
     App, AppContext, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
+    StatefulInteractiveElement, Styled, Task, Window, div, px,
 };
 use xorp_ssh::{HostSpec, PtyChannel, PtyEvent, SshError};
 
 use crate::host_key_prompt::{PendingTrust, PromptEvent};
-use crate::keymap::{BackToConnect, Reconnect};
+use crate::keymap::{AddNode, Reconnect};
 use crate::session::{self, OpenFailure, error_message};
 use crate::terminal::pump::{Batch, run_pump, yield_to_ui};
-use crate::terminal::{INITIAL_SIZE, PaneEvent, PaneIo, TerminalPane};
+use crate::terminal::{INITIAL_SIZE, PaneIo, TerminalPane};
 use crate::theme::TerminalTheme;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,7 +60,6 @@ pub struct PlainShell {
     host_key: Option<PendingTrust>,
     /// A one-line notice above the terminal (why this is a plain shell).
     notice: Option<String>,
-    _pane_events: Subscription,
     _pump: Task<()>,
     _reconnect: Option<Task<()>>,
 }
@@ -74,7 +77,6 @@ impl PlainShell {
     ) -> Self {
         let pump = Self::start_pump(channel.events.clone(), window, cx);
         let pane = cx.new(|cx| TerminalPane::new(PaneIo::Pty(channel), INITIAL_SIZE, window, cx));
-        let pane_events = cx.subscribe_in(&pane, window, Self::on_pane_event);
         Self {
             host,
             spec,
@@ -83,7 +85,6 @@ impl PlainShell {
             theme: TerminalTheme::default_dark(),
             host_key: None,
             notice: None,
-            _pane_events: pane_events,
             _pump: pump,
             _reconnect: None,
         }
@@ -120,22 +121,6 @@ impl PlainShell {
             self.pane
                 .update(cx, |pane, _| pane.set_io(PaneIo::Detached));
             self.set_status(TerminalStatus::Disconnected(reason), cx);
-        }
-    }
-
-    fn on_pane_event(
-        &mut self,
-        _: &Entity<TerminalPane>,
-        event: &PaneEvent,
-        window: &mut Window,
-        _: &mut Context<Self>,
-    ) {
-        match event {
-            PaneEvent::TitleChanged(title) if title.is_empty() => {
-                window.set_window_title(&self.host);
-            }
-            PaneEvent::TitleChanged(title) => window.set_window_title(title),
-            PaneEvent::Focused => {}
         }
     }
 
@@ -211,8 +196,14 @@ impl PlainShell {
         matches!(self.status, TerminalStatus::Disconnected(_)) && self.host_key.is_none()
     }
 
-    fn back_to_connect(&mut self, _: &BackToConnect, _: &mut Window, cx: &mut Context<Self>) {
-        self.request_connect_screen(cx);
+    /// ⌘⇧N: back to connect while disconnected, else the workspace's
+    /// add-node.
+    fn add_node(&mut self, _: &AddNode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.is_disconnected() {
+            self.request_connect_screen(cx);
+        } else {
+            cx.propagate();
+        }
     }
 
     /// Only while disconnected: a live session is never dropped this way.
@@ -231,7 +222,6 @@ impl PlainShell {
             pane.replace_model(cx);
             pane.set_io(PaneIo::Pty(channel));
         });
-        window.set_window_title(&self.host);
         self.set_status(TerminalStatus::Connected, cx);
     }
 
@@ -342,7 +332,7 @@ impl Render for PlainShell {
             .relative()
             .size_full()
             .on_action(cx.listener(Self::reconnect))
-            .on_action(cx.listener(Self::back_to_connect))
+            .on_action(cx.listener(Self::add_node))
             .child(body)
             .children(banner)
             .children(self.host_key.as_ref().map(PendingTrust::prompt))
