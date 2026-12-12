@@ -310,7 +310,46 @@ async fn cert_problems_surface() {
     assert_eq!(version.version, "9.0.3");
     assert_eq!(seen.presented, Some(presented));
     assert!(!seen.accepted_by_system);
+    assert_eq!(
+        observer.snapshot(),
+        Default::default(),
+        "the probe's handshake is recorded apart"
+    );
+}
+
+#[tokio::test]
+async fn probe_has_its_own_trust_record() {
+    let (ca, server) = trusted_server(|_| ok(&fx("version_handwritten.json"))).await;
+    let (api, observer) = ApiClient::with_base_verifier(
+        endpoint(server.addr.port()),
+        Secret::new(SECRET),
+        CertTrust::Unknown,
+        ca.base_verifier(),
+    )
+    .unwrap();
+
+    // The probe's handshake doesn't touch the ordinary calls' record...
+    let (_, seen) = api.probe().await.unwrap();
+    assert!(seen.accepted_by_system && seen.presented.is_some());
+    assert_eq!(observer.snapshot(), Default::default());
+
+    // ...and theirs, even a refusal, doesn't touch the probe's.
+    api.version().await.unwrap();
     assert_eq!(observer.snapshot(), seen);
+    server.stop().await;
+    let s = self_signed(&["localhost", HOST]);
+    let bad = serve_http(&s, |_| ok(&fx("version_handwritten.json"))).await;
+    let (other, other_observer) = ApiClient::with_base_verifier(
+        endpoint(bad.addr.port()),
+        Secret::new(SECRET),
+        CertTrust::Unknown,
+        ca.base_verifier(),
+    )
+    .unwrap();
+    assert!(matches!(other.version().await, Err(ApiError::Cert { .. })));
+    assert!(other_observer.snapshot().problem.is_some());
+    // A probe failing on that host reports the refusal from its own record.
+    assert!(matches!(other.probe().await, Err(ApiError::Cert { .. })));
 }
 
 #[tokio::test]

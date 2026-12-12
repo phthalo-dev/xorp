@@ -1,11 +1,17 @@
 //! The configured Proxmox servers and their pollers.
 //!
 //! [`Servers`] holds one [`ServerState`] per server in settings. Each server
-//! has one [`ApiClient`], built from its config and the Keychain secret, and
-//! one poll loop: a GPUI task that ticks every second, asks the server's
-//! [`PollClock`] what is due and runs each due request on tokio. Results come
-//! back through the entity's weak handle; removing the server (or dropping
-//! the entity) drops its loop and in-flight requests, which aborts them.
+//! has one [`ApiClient`], built off the UI thread from its config and the
+//! Keychain secret, and one poll loop: a GPUI task that ticks every second,
+//! asks the server's [`PollClock`] what is due and runs each due request on
+//! tokio. Results come back through the entity's weak handle; removing the
+//! server (or dropping the entity) drops its loop and in-flight requests,
+//! which aborts them.
+//!
+//! Trust is only ever recorded from [`ApiClient::probe`], which has its own
+//! handshake record: the `Status` job probes first (on connect, then every
+//! minute, catching certificate renewals), and the other kinds don't run
+//! until a probe has succeeded.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -15,8 +21,8 @@ use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime};
 
-use gpui::{Context, EventEmitter, Task};
-use proxmox_api::tls::{CertProblem, CertTrust, Fingerprint, ObservedTrust, TrustObserver};
+use gpui::{AppContext, Context, EventEmitter, Task};
+use proxmox_api::tls::{CertProblem, CertTrust, Fingerprint, ObservedTrust};
 use proxmox_api::{
     ApiClient, ApiError, ClusterNode, Endpoint, Resource, Secret, SecretError, SecretStore,
     TaskSummary, Version,
@@ -31,8 +37,8 @@ const TICK: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServersEvent {
-    /// Something shown for this server changed (data, error, staleness), or
-    /// it was added, edited or removed.
+    /// Something shown for this server changed (data, error, staleness,
+    /// connecting), or it was added, edited or removed.
     Changed(String),
     /// The server's certificate was refused; it stops polling until it is
     /// trusted ([`Servers::trust_presented`]) or edited.
@@ -46,8 +52,10 @@ pub enum ServerError {
     Api(ApiError),
     /// No secret is stored for the server.
     NoSecret { label: String },
-    /// The secret store failed.
+    /// Reading the secret store failed.
     Secret { label: String, error: SecretError },
+    /// Writing the secret store failed.
+    SaveSecret { label: String, error: SecretError },
 }
 
 impl ServerError {
@@ -61,6 +69,9 @@ impl ServerError {
             ServerError::Secret { label, error } => {
                 format!("Couldn't read the API token for {label} from Keychain: {error}")
             }
+            ServerError::SaveSecret { label, error } => {
+                format!("Couldn't save the API token for {label} to Keychain: {error}")
+            }
         }
     }
 }
@@ -71,7 +82,7 @@ impl fmt::Display for ServerError {
     }
 }
 
-/// One poll's answer.
+/// One data request's answer.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PollData {
     Resources(Vec<Resource>),
@@ -79,36 +90,54 @@ pub enum PollData {
     Tasks(Vec<TaskSummary>),
 }
 
-/// What applying a poll result asks of the caller.
+/// One finished poll job.
+#[derive(Debug)]
+pub enum Job {
+    /// `Resources` or `Tasks`: a plain request. Never carries trust.
+    Poll(Result<PollData, ApiError>),
+    /// `Status`: the probe, and only if it succeeded, its handshake record
+    /// and `/cluster/status`'s result.
+    Status(Result<(ObservedTrust, Result<Vec<ClusterNode>, ApiError>), ApiError>),
+}
+
+/// What applying a job asks of the caller.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     /// Something shown changed: emit `Changed`.
     pub changed: bool,
-    /// The server's trust was updated to this system-trusted fingerprint:
-    /// save settings and rebuild the client.
+    /// A successful probe found a new system-trusted certificate, already
+    /// recorded in `config`: save settings and rebuild the client.
     pub record_trust: Option<Fingerprint>,
-    /// The certificate was refused: emit `CertProblem`. Polling stops.
+    /// The certificate was just refused: emit `CertProblem`. Polling stops.
     pub cert_problem: Option<CertProblem>,
 }
 
 /// One configured server: its config, client, last data and health.
 pub struct ServerState {
     pub config: ServerConfig,
-    /// `None` when it can't be built (no secret, bad host).
+    /// `None` while connecting, or when it can't be built (no secret, bad
+    /// host).
     pub client: Option<ApiClient>,
     pub resources: Vec<Resource>,
     pub nodes: Vec<ClusterNode>,
     pub tasks: Vec<TaskSummary>,
     /// When a poll last succeeded. Not a `Changed` trigger on its own.
     pub last_ok: Option<SystemTime>,
-    pub error: Option<ServerError>,
-    /// The last poll failed, so the data shown may be out of date.
+    /// Some poll kind is failing, so the data shown may be out of date.
     pub stale: bool,
     pub cert_problem: Option<CertProblem>,
-    observer: Option<TrustObserver>,
+    /// The client is being built (Keychain read) off the UI thread.
+    pub connecting: bool,
+    /// Why the client couldn't be built.
+    setup_error: Option<ServerError>,
+    /// The last error of each kind that is currently failing.
+    kind_errors: HashMap<PollKind, ServerError>,
+    /// Bumped by every (re)connect; results from an older one are dropped.
+    connect_gen: u64,
     clock: PollClock,
     /// The request in flight (or last run) per kind. Dropping one aborts it.
     requests: HashMap<PollKind, Task<()>>,
+    connect_task: Option<Task<()>>,
     _poll: Option<Task<()>>,
 }
 
@@ -121,64 +150,104 @@ impl ServerState {
             nodes: Vec::new(),
             tasks: Vec::new(),
             last_ok: None,
-            error: None,
             stale: false,
             cert_problem: None,
-            observer: None,
-            clock: PollClock::new(now),
+            connecting: false,
+            setup_error: None,
+            kind_errors: HashMap::new(),
+            connect_gen: 0,
+            clock: PollClock::before_probe(now),
             requests: HashMap::new(),
+            connect_task: None,
             _poll: None,
         }
     }
 
-    /// Not polling: no client, or a refused certificate.
+    /// What is shown as the server's error: a setup failure, else a refused
+    /// certificate, else the first failing kind's error.
+    pub fn error(&self) -> Option<&ServerError> {
+        self.setup_error.as_ref().or_else(|| {
+            let failing = || {
+                PollKind::ALL
+                    .into_iter()
+                    .filter_map(|k| self.kind_errors.get(&k))
+            };
+            failing()
+                .find(|e| matches!(e, ServerError::Api(ApiError::Cert { .. })))
+                .or_else(|| failing().next())
+        })
+    }
+
+    fn error_message(&self) -> Option<String> {
+        self.error().map(ServerError::message)
+    }
+
+    /// Not polling: connecting, no client, or a refused certificate.
     pub fn halted(&self) -> bool {
-        self.client.is_none() || self.cert_problem.is_some()
+        self.connecting || self.client.is_none() || self.cert_problem.is_some()
     }
 
-    /// (Re)builds the client from the config and the stored secret, drops
-    /// any in-flight requests and restarts the schedule (so status polls at
-    /// once). Clears the error and certificate problem.
-    fn connect(&mut self, secrets: &dyn SecretStore, now: Instant) {
+    /// Starts a (re)connect: drops the client and in-flight requests, shuts
+    /// the clock until the next successful probe and clears errors. Returns
+    /// the generation the connect's result must carry.
+    fn begin_connect(&mut self, now: Instant) -> u64 {
+        self.connect_gen += 1;
+        self.connecting = true;
         self.requests.clear();
-        self.clock = PollClock::new(now);
+        self.connect_task = None;
+        self.clock = PollClock::before_probe(now);
         self.client = None;
-        self.observer = None;
         self.cert_problem = None;
-        self.error = None;
-        let label = self.config.label.clone();
-        let secret = match secrets.get(&self.config.id) {
-            Ok(Some(secret)) => secret,
-            Ok(None) => {
-                self.error = Some(ServerError::NoSecret { label });
-                return;
-            }
-            Err(error) => {
-                self.error = Some(ServerError::Secret { label, error });
-                return;
-            }
-        };
-        match ApiClient::new(self.config.endpoint(), secret, self.config.trust()) {
-            Ok((client, observer)) => {
-                self.client = Some(client);
-                self.observer = Some(observer);
-            }
-            Err(e) => self.error = Some(ServerError::Api(e)),
-        }
+        self.setup_error = None;
+        self.kind_errors.clear();
+        self.stale = false;
+        self.connect_gen
     }
 
-    /// Stores one poll's result. `observed` is the trust observer's
-    /// snapshot taken right after the request.
-    pub fn apply_result(
+    /// Takes a connect's result, unless a newer connect has begun. Whether
+    /// it was taken.
+    fn finish_connect(&mut self, connect_gen: u64, result: Result<ApiClient, ServerError>) -> bool {
+        if connect_gen != self.connect_gen {
+            return false;
+        }
+        self.connecting = false;
+        self.connect_task = None;
+        match result {
+            Ok(client) => self.client = Some(client),
+            Err(e) => self.setup_error = Some(e),
+        }
+        true
+    }
+
+    /// Stores one finished job.
+    pub fn apply_job(
         &mut self,
         kind: PollKind,
-        result: Result<PollData, ApiError>,
-        observed: &ObservedTrust,
+        job: Job,
         wall: SystemTime,
         now: Instant,
     ) -> Outcome {
+        let (probed, result) = match job {
+            Job::Poll(result) => (None, result),
+            Job::Status(Err(e)) => (None, Err(e)),
+            Job::Status(Ok((observed, status))) => (Some(observed), status.map(PollData::Status)),
+        };
         self.clock.finished(kind, result.is_ok(), now);
         let mut outcome = Outcome::default();
+        if self.cert_problem.is_some() {
+            // Halted on a refused certificate: a late answer changes nothing
+            // until the user trusts it or edits the server.
+            return outcome;
+        }
+        if let Some(observed) = &probed {
+            self.clock.opened();
+            if let Some(fp) = trust_to_record(&self.config, observed) {
+                self.config.record_trust(fp, true);
+                outcome.record_trust = Some(fp);
+            }
+        }
+
+        let before = (self.error_message(), self.stale);
         match result {
             Ok(data) => {
                 outcome.changed = match data {
@@ -186,27 +255,19 @@ impl ServerState {
                     PollData::Status(v) => replace(&mut self.nodes, v),
                     PollData::Tasks(v) => replace(&mut self.tasks, v),
                 };
-                outcome.changed |= self.error.is_some() || self.stale;
-                self.error = None;
-                self.stale = false;
+                self.kind_errors.remove(&kind);
                 self.last_ok = Some(wall);
-                if let Some(fp) = trust_to_record(&self.config, observed) {
-                    self.config.record_trust(fp, true);
-                    outcome.record_trust = Some(fp);
-                }
             }
             Err(e) => {
                 if let ApiError::Cert { problem, .. } = &e {
                     self.cert_problem = Some(problem.clone());
                     outcome.cert_problem = Some(problem.clone());
                 }
-                let message = e.message();
-                outcome.changed =
-                    !self.stale || self.error.as_ref().map(ServerError::message) != Some(message);
-                self.error = Some(ServerError::Api(e));
-                self.stale = true;
+                self.kind_errors.insert(kind, ServerError::Api(e));
             }
         }
+        self.stale = !self.kind_errors.is_empty();
+        outcome.changed |= before != (self.error_message(), self.stale);
         outcome
     }
 }
@@ -221,7 +282,7 @@ fn replace<T: PartialEq>(slot: &mut T, new: T) -> bool {
     }
 }
 
-/// The fingerprint to record as system-trusted after a successful request:
+/// The fingerprint to record as system-trusted after a successful probe:
 /// the system accepted the certificate and it is new to us (first contact,
 /// or a renewal).
 fn trust_to_record(config: &ServerConfig, observed: &ObservedTrust) -> Option<Fingerprint> {
@@ -235,6 +296,37 @@ fn trust_to_record(config: &ServerConfig, observed: &ObservedTrust) -> Option<Fi
             (last != presented).then_some(presented)
         }
     }
+}
+
+/// Builds a server's client: stores `new_secret` first if given, then reads
+/// the secret back. Blocking (Keychain): run off the UI thread.
+fn build_client(
+    config: &ServerConfig,
+    secrets: &dyn SecretStore,
+    new_secret: Option<Secret>,
+) -> Result<ApiClient, ServerError> {
+    let label = || config.label.clone();
+    if let Some(secret) = new_secret {
+        secrets
+            .set(&config.id, &secret)
+            .map_err(|error| ServerError::SaveSecret {
+                label: label(),
+                error,
+            })?;
+    }
+    let secret = match secrets.get(&config.id) {
+        Ok(Some(secret)) => secret,
+        Ok(None) => return Err(ServerError::NoSecret { label: label() }),
+        Err(error) => {
+            return Err(ServerError::Secret {
+                label: label(),
+                error,
+            });
+        }
+    };
+    ApiClient::new(config.endpoint(), secret, config.trust())
+        .map(|(client, _observer)| client)
+        .map_err(ServerError::Api)
 }
 
 /// The SSH address for `node` of a server: the override, else the server's
@@ -261,7 +353,8 @@ pub struct Servers {
 impl EventEmitter<ServersEvent> for Servers {}
 
 impl Servers {
-    /// Loads the servers from settings and starts each one's poll loop.
+    /// Loads the servers from settings and starts each one's connect (off
+    /// the UI thread) and poll loop.
     pub fn new(
         settings_path: Option<PathBuf>,
         secrets: Arc<dyn SecretStore>,
@@ -277,7 +370,7 @@ impl Servers {
             secrets,
         };
         for config in configs {
-            servers.insert(config, cx);
+            servers.insert(config, None, cx);
         }
         servers
     }
@@ -296,24 +389,17 @@ impl Servers {
         ssh_address(&state.config, &state.nodes, node)
     }
 
-    /// Stores the secret in Keychain and the config in settings, then starts
-    /// polling. An existing id is an [`update`](Self::update).
+    /// Saves the config to settings, stores the secret in Keychain (off the
+    /// UI thread) and starts polling. An existing id is an
+    /// [`update`](Self::update).
     pub fn add(&mut self, config: ServerConfig, secret: Secret, cx: &mut Context<Self>) {
         if self.state(&config.id).is_some() {
             self.update(config, Some(secret), cx);
             return;
         }
-        let secret_error = self.secrets.set(&config.id, &secret).err();
         self.save_settings(|s| s.upsert_server(config.clone()));
         let id = config.id.clone();
-        let label = config.label.clone();
-        self.insert(config, cx);
-        if let Some(error) = secret_error
-            && let Some(state) = self.state_mut(&id)
-        {
-            eprintln!("xorp: could not store the API token for {label}: {error}");
-            state.error = Some(ServerError::Secret { label, error });
-        }
+        self.insert(config, Some(secret), cx);
         cx.emit(ServersEvent::Changed(id));
         cx.notify();
     }
@@ -322,46 +408,39 @@ impl Servers {
     /// reconnects. Resumes polling after a certificate problem.
     pub fn update(&mut self, config: ServerConfig, secret: Option<Secret>, cx: &mut Context<Self>) {
         let id = config.id.clone();
-        let secrets = self.secrets.clone();
         let Some(state) = self.state_mut(&id) else {
             return;
         };
-        let secret_error = secret.and_then(|secret| secrets.set(&id, &secret).err());
         if state.config.endpoint() != config.endpoint() {
             // Another server, perhaps: don't show the old one's data.
             state.resources.clear();
             state.nodes.clear();
             state.tasks.clear();
             state.last_ok = None;
-            state.stale = false;
         }
         state.config = config.clone();
-        state.connect(secrets.as_ref(), Instant::now());
-        if let Some(error) = secret_error {
-            eprintln!(
-                "xorp: could not store the API token for {}: {error}",
-                state.config.label
-            );
-            let label = state.config.label.clone();
-            state.error = Some(ServerError::Secret { label, error });
-            state.client = None;
-        }
         self.save_settings(|s| s.upsert_server(config));
+        self.connect(&id, secret, cx);
         cx.emit(ServersEvent::Changed(id));
         cx.notify();
     }
 
-    /// Stops the server's poller, deletes its secret and removes it from
-    /// settings.
+    /// Stops the server's poller at once, deletes its secret (off the UI
+    /// thread) and removes it from settings.
     pub fn remove(&mut self, id: &str, cx: &mut Context<Self>) {
         let Some(i) = self.servers.iter().position(|s| s.config.id == id) else {
             return;
         };
-        // Drops its poll loop and in-flight requests.
+        // Drops its poll loop, connect and in-flight requests.
         self.servers.remove(i);
-        if let Err(e) = self.secrets.delete(id) {
-            eprintln!("xorp: could not delete the API token from Keychain: {e}");
-        }
+        let secrets = self.secrets.clone();
+        let account = id.to_owned();
+        cx.background_spawn(async move {
+            if let Err(e) = secrets.delete(&account) {
+                eprintln!("xorp: could not delete the API token from Keychain: {e}");
+            }
+        })
+        .detach();
         self.save_settings(|s| {
             s.remove_server(id);
         });
@@ -371,19 +450,18 @@ impl Servers {
 
     /// The user trusts the certificate `fp`: pin it, save, and reconnect.
     pub fn trust_presented(&mut self, id: &str, fp: Fingerprint, cx: &mut Context<Self>) {
-        let secrets = self.secrets.clone();
         let Some(state) = self.state_mut(id) else {
             return;
         };
         state.config.record_trust(fp, false);
-        state.connect(secrets.as_ref(), Instant::now());
         self.save_trust(id, fp, false);
+        self.connect(id, None, cx);
         cx.emit(ServersEvent::Changed(id.to_owned()));
         cx.notify();
     }
 
     /// Makes `kind` due now for server `id` (unless it is in flight) and
-    /// starts it.
+    /// starts it if the server is polling.
     pub fn poll_now(&mut self, id: &str, kind: PollKind, cx: &mut Context<Self>) {
         if let Some(state) = self.state_mut(id) {
             state.clock.poll_now(kind, Instant::now());
@@ -395,13 +473,14 @@ impl Servers {
         self.servers.iter_mut().find(|s| s.config.id == id)
     }
 
-    fn insert(&mut self, config: ServerConfig, cx: &mut Context<Self>) {
+    /// Adds a server's state and poll loop, and connects it.
+    fn insert(&mut self, config: ServerConfig, secret: Option<Secret>, cx: &mut Context<Self>) {
         let id = config.id.clone();
         let mut state = ServerState::new(config, Instant::now());
-        state.connect(self.secrets.as_ref(), Instant::now());
+        let loop_id = id.clone();
         state._poll = Some(cx.spawn(async move |this, cx| {
             loop {
-                let alive = this.update(cx, |servers, cx| servers.tick(&id, cx));
+                let alive = this.update(cx, |servers, cx| servers.tick(&loop_id, cx));
                 if !matches!(alive, Ok(true)) {
                     break;
                 }
@@ -409,6 +488,38 @@ impl Servers {
             }
         }));
         self.servers.push(state);
+        self.connect(&id, secret, cx);
+    }
+
+    /// (Re)builds server `id`'s client off the UI thread: stores `secret`
+    /// if given, reads the secret, builds the client. Polling (from the
+    /// probe) starts when it is done.
+    fn connect(&mut self, id: &str, secret: Option<Secret>, cx: &mut Context<Self>) {
+        let secrets = self.secrets.clone();
+        let Some(state) = self.state_mut(id) else {
+            return;
+        };
+        let connect_gen = state.begin_connect(Instant::now());
+        let config = state.config.clone();
+        let job =
+            cx.background_spawn(async move { build_client(&config, secrets.as_ref(), secret) });
+        let id = id.to_owned();
+        state.connect_task = Some(cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |servers, cx| {
+                let Some(state) = servers.state_mut(&id) else {
+                    return;
+                };
+                if let Err(e) = &result {
+                    eprintln!("xorp: {}", e.message());
+                }
+                if state.finish_connect(connect_gen, result) {
+                    servers.tick(&id, cx);
+                    cx.emit(ServersEvent::Changed(id.clone()));
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     /// Starts every due request of server `id`. `false` once the server is
@@ -420,21 +531,22 @@ impl Servers {
         if state.halted() {
             return true;
         }
-        let (Some(client), Some(observer)) = (state.client.clone(), state.observer.clone()) else {
+        let Some(client) = state.client.clone() else {
             return true;
         };
         let now = Instant::now();
+        let connect_gen = state.connect_gen;
         for kind in PollKind::ALL {
             if !state.clock.due(kind, now) {
                 continue;
             }
             state.clock.started(kind, now);
-            let work = request(client.clone(), observer.clone(), kind);
+            let work = request(client.clone(), kind);
             let id = id.to_owned();
             let task = cx.spawn(async move |this, cx| {
-                let (result, observed) = work.await;
+                let job = work.await;
                 let _ = this.update(cx, |servers, cx| {
-                    servers.on_result(&id, kind, result, observed, cx)
+                    servers.on_job(&id, connect_gen, kind, job, cx)
                 });
             });
             state.requests.insert(kind, task);
@@ -442,29 +554,30 @@ impl Servers {
         true
     }
 
-    fn on_result(
+    fn on_job(
         &mut self,
         id: &str,
+        connect_gen: u64,
         kind: PollKind,
-        result: Result<PollData, ApiError>,
-        observed: ObservedTrust,
+        job: Job,
         cx: &mut Context<Self>,
     ) {
-        let secrets = self.secrets.clone();
         let Some(state) = self.state_mut(id) else {
             return;
         };
-        let outcome =
-            state.apply_result(kind, result, &observed, SystemTime::now(), Instant::now());
+        if state.connect_gen != connect_gen {
+            return;
+        }
+        let outcome = state.apply_job(kind, job, SystemTime::now(), Instant::now());
         if let Some(fp) = outcome.record_trust {
-            // A new client so the recorded trust is the one checked against.
-            state.connect(secrets.as_ref(), Instant::now());
             self.save_trust(id, fp, true);
+            // A new client, so the recorded trust is the one checked against.
+            self.connect(id, None, cx);
         }
         if let Some(problem) = outcome.cert_problem {
             cx.emit(ServersEvent::CertProblem(id.to_owned(), problem));
         }
-        if outcome.changed {
+        if outcome.changed || outcome.record_trust.is_some() {
             cx.emit(ServersEvent::Changed(id.to_owned()));
             cx.notify();
         }
@@ -499,25 +612,29 @@ impl Servers {
     }
 }
 
-/// Runs one poll on tokio; yields its result and the trust snapshot taken
-/// right after it.
-fn request(
-    client: ApiClient,
-    observer: TrustObserver,
-    kind: PollKind,
-) -> impl Future<Output = (Result<PollData, ApiError>, ObservedTrust)> {
+/// Runs one poll job on tokio. `Status` probes first and only asks for
+/// `/cluster/status` if the probe succeeded.
+fn request(client: ApiClient, kind: PollKind) -> impl Future<Output = Job> {
     let host = client.host().to_owned();
     let work = on_tokio(async move {
-        let result = match kind {
-            PollKind::Resources => client.cluster_resources().await.map(PollData::Resources),
-            PollKind::Status => client.cluster_status().await.map(PollData::Status),
-            PollKind::Tasks => client.cluster_tasks().await.map(PollData::Tasks),
-        };
-        (result, observer.snapshot())
+        match kind {
+            PollKind::Resources => {
+                Job::Poll(client.cluster_resources().await.map(PollData::Resources))
+            }
+            PollKind::Tasks => Job::Poll(client.cluster_tasks().await.map(PollData::Tasks)),
+            PollKind::Status => match client.probe().await {
+                Err(e) => Job::Status(Err(e)),
+                Ok((_version, observed)) => {
+                    Job::Status(Ok((observed, client.cluster_status().await)))
+                }
+            },
+        }
     });
     async move {
-        work.await
-            .unwrap_or_else(|| (Err(task_stopped(host)), ObservedTrust::default()))
+        work.await.unwrap_or_else(|| match kind {
+            PollKind::Status => Job::Status(Err(task_stopped(host))),
+            _ => Job::Poll(Err(task_stopped(host))),
+        })
     }
 }
 
@@ -613,14 +730,30 @@ mod tests {
         }
     }
 
-    fn apply(
-        state: &mut ServerState,
-        kind: PollKind,
-        result: Result<PollData, ApiError>,
-        observed: &ObservedTrust,
-    ) -> Outcome {
+    fn unauthorized() -> ApiError {
+        ApiError::Unauthorized {
+            host: "pve.lan".into(),
+        }
+    }
+
+    fn cert(problem: &CertProblem) -> ApiError {
+        ApiError::Cert {
+            host: "pve.lan".into(),
+            problem: problem.clone(),
+        }
+    }
+
+    fn apply(state: &mut ServerState, kind: PollKind, job: Job) -> Outcome {
         state.clock.started(kind, Instant::now());
-        state.apply_result(kind, result, observed, SystemTime::now(), Instant::now())
+        state.apply_job(kind, job, SystemTime::now(), Instant::now())
+    }
+
+    fn ok_status(observed: ObservedTrust, nodes: Vec<ClusterNode>) -> Job {
+        Job::Status(Ok((observed, Ok(nodes))))
+    }
+
+    fn message(s: &ServerState) -> Option<String> {
+        s.error_message()
     }
 
     #[test]
@@ -632,8 +765,7 @@ mod tests {
         let out = apply(
             &mut s,
             PollKind::Status,
-            Ok(PollData::Status(nodes.clone())),
-            &none,
+            ok_status(none.clone(), nodes.clone()),
         );
         assert_eq!(
             out,
@@ -643,119 +775,150 @@ mod tests {
             }
         );
         assert_eq!(s.nodes, nodes);
-        assert!(s.last_ok.is_some() && !s.stale && s.error.is_none());
+        assert!(s.last_ok.is_some() && !s.stale && s.error().is_none());
         assert!(!s.clock.in_flight(PollKind::Status));
 
-        let first_ok = s.last_ok;
-        let out = apply(
-            &mut s,
-            PollKind::Status,
-            Ok(PollData::Status(nodes.clone())),
-            &none,
-        );
+        let out = apply(&mut s, PollKind::Status, ok_status(none, nodes.clone()));
         assert!(!out.changed, "same data: no re-render");
-        assert!(s.last_ok >= first_ok);
 
         let out = apply(
             &mut s,
             PollKind::Tasks,
-            Ok(PollData::Tasks(Vec::new())),
-            &none,
+            Job::Poll(Ok(PollData::Tasks(Vec::new()))),
         );
         assert!(!out.changed, "empty tasks into empty tasks");
         assert_eq!(s.nodes, nodes, "other kinds untouched");
     }
 
     #[test]
+    fn a_successful_probe_opens_the_clock() {
+        let t0 = Instant::now();
+        let mut s = ServerState::new(config("a"), t0);
+        assert!(!s.clock.due(PollKind::Resources, t0));
+
+        // A failed probe keeps it shut and backs off.
+        apply(&mut s, PollKind::Status, Job::Status(Err(timeout())));
+        assert!(!s.clock.is_open());
+        assert!(s.stale);
+
+        // A probe that succeeds opens it, even if /cluster/status fails.
+        let job = Job::Status(Ok((ObservedTrust::default(), Err(timeout()))));
+        apply(&mut s, PollKind::Status, job);
+        assert!(s.clock.is_open());
+        assert!(s.clock.due(PollKind::Resources, Instant::now()));
+    }
+
+    #[test]
     fn failure_keeps_data_and_marks_stale() {
         let mut s = ServerState::new(config("a"), Instant::now());
         let nodes = vec![node("pve1", Some("10.0.0.1"), true)];
-        let none = ObservedTrust::default();
         apply(
             &mut s,
             PollKind::Status,
-            Ok(PollData::Status(nodes.clone())),
-            &none,
+            ok_status(ObservedTrust::default(), nodes.clone()),
         );
 
-        let out = apply(&mut s, PollKind::Resources, Err(timeout()), &none);
+        let out = apply(&mut s, PollKind::Resources, Job::Poll(Err(timeout())));
         assert!(out.changed);
         assert_eq!(out.record_trust, None);
         assert_eq!(out.cert_problem, None);
         assert!(s.stale);
         assert_eq!(
-            s.error.as_ref().unwrap().message(),
-            "pve.lan didn't answer within 10 seconds."
+            message(&s).as_deref(),
+            Some("pve.lan didn't answer within 10 seconds.")
         );
         assert_eq!(s.nodes, nodes, "data kept");
 
-        let out = apply(&mut s, PollKind::Tasks, Err(timeout()), &none);
+        let out = apply(&mut s, PollKind::Resources, Job::Poll(Err(timeout())));
         assert!(!out.changed, "same failure again: nothing new to show");
 
-        let out = apply(
-            &mut s,
-            PollKind::Tasks,
-            Err(ApiError::Unauthorized {
-                host: "pve.lan".into(),
-            }),
-            &none,
-        );
+        let out = apply(&mut s, PollKind::Resources, Job::Poll(Err(unauthorized())));
         assert!(out.changed, "a different error is shown");
 
         let out = apply(
             &mut s,
-            PollKind::Status,
-            Ok(PollData::Status(nodes.clone())),
-            &none,
+            PollKind::Resources,
+            Job::Poll(Ok(PollData::Resources(Vec::new()))),
         );
         assert!(
             out.changed,
             "recovery clears the error even with the same data"
         );
-        assert!(!s.stale && s.error.is_none());
+        assert!(!s.stale && s.error().is_none());
+    }
+
+    #[test]
+    fn errors_are_per_kind() {
+        let mut s = ServerState::new(config("a"), Instant::now());
+        let tasks_ok = || Job::Poll(Ok(PollData::Tasks(Vec::new())));
+
+        let out = apply(&mut s, PollKind::Resources, Job::Poll(Err(timeout())));
+        assert!(out.changed && s.stale);
+
+        // Another kind succeeding doesn't clear resources' failure.
+        let out = apply(&mut s, PollKind::Tasks, tasks_ok());
+        assert!(!out.changed, "no flapping");
+        assert!(s.stale);
+        assert_eq!(
+            message(&s).as_deref(),
+            Some("pve.lan didn't answer within 10 seconds.")
+        );
+        let out = apply(&mut s, PollKind::Resources, Job::Poll(Err(timeout())));
+        assert!(!out.changed);
+        let out = apply(&mut s, PollKind::Tasks, tasks_ok());
+        assert!(!out.changed);
+
+        // Tasks failing too: the first failing kind's (resources') error is
+        // still shown.
+        let out = apply(&mut s, PollKind::Tasks, Job::Poll(Err(unauthorized())));
+        assert!(!out.changed, "shown error and staleness unchanged");
+        let out = apply(
+            &mut s,
+            PollKind::Resources,
+            Job::Poll(Ok(PollData::Resources(Vec::new()))),
+        );
+        assert!(out.changed, "now tasks' error shows");
+        assert!(s.stale);
+        assert!(message(&s).unwrap().contains("rejected the API token"));
+        let out = apply(&mut s, PollKind::Tasks, tasks_ok());
+        assert!(out.changed);
+        assert!(!s.stale && s.error().is_none());
     }
 
     #[test]
     fn failures_back_off_through_the_clock() {
         let t0 = Instant::now();
         let mut s = ServerState::new(config("a"), t0);
-        let none = ObservedTrust::default();
-        s.clock.started(PollKind::Resources, t0);
-        s.apply_result(
-            PollKind::Resources,
-            Err(timeout()),
-            &none,
+        s.clock.started(PollKind::Status, t0);
+        s.apply_job(
+            PollKind::Status,
+            Job::Status(Err(timeout())),
             SystemTime::now(),
             t0,
         );
-        assert!(
-            !s.clock
-                .due(PollKind::Resources, t0 + Duration::from_secs(4))
-        );
-        assert!(
-            s.clock
-                .due(PollKind::Resources, t0 + Duration::from_secs(5))
-        );
+        assert!(!s.clock.due(PollKind::Status, t0 + Duration::from_secs(4)));
+        assert!(s.clock.due(PollKind::Status, t0 + Duration::from_secs(5)));
     }
 
     #[test]
-    fn system_accepted_trust_is_recorded_when_new() {
+    fn trust_is_recorded_only_from_a_successful_probe() {
         let a = Fingerprint::of_der(b"a");
         let b = Fingerprint::of_der(b"b");
-        let empty = PollData::Tasks(Vec::new());
 
         // First contact (Unknown): recorded as system-trusted.
         let mut s = ServerState::new(config("x"), Instant::now());
-        let out = apply(&mut s, PollKind::Tasks, Ok(empty.clone()), &system(a));
+        let out = apply(&mut s, PollKind::Status, ok_status(system(a), Vec::new()));
         assert_eq!(out.record_trust, Some(a));
         assert_eq!(s.config.trust(), CertTrust::System { last: a });
 
         // Same certificate again: nothing to save.
-        let out = apply(&mut s, PollKind::Tasks, Ok(empty.clone()), &system(a));
+        let out = apply(&mut s, PollKind::Status, ok_status(system(a), Vec::new()));
         assert_eq!(out.record_trust, None);
 
-        // A renewal the system trusts: recorded.
-        let out = apply(&mut s, PollKind::Tasks, Ok(empty.clone()), &system(b));
+        // A renewal the system trusts: recorded, even if /cluster/status
+        // then fails (the probe itself succeeded).
+        let job = Job::Status(Ok((system(b), Err(timeout()))));
+        let out = apply(&mut s, PollKind::Status, job);
         assert_eq!(out.record_trust, Some(b));
         assert_eq!(s.config.trust(), CertTrust::System { last: b });
 
@@ -766,88 +929,203 @@ mod tests {
             accepted_by_system: false,
             ..system(a)
         };
-        let out = apply(&mut p, PollKind::Tasks, Ok(empty.clone()), &pinned);
+        let out = apply(&mut p, PollKind::Status, ok_status(pinned, Vec::new()));
         assert_eq!(out.record_trust, None);
         assert_eq!(p.config.trust(), CertTrust::Pinned(a));
 
-        // No presented fingerprint recorded: nothing to save.
+        // No presented fingerprint: nothing.
         let mut u = ServerState::new(config("u"), Instant::now());
         let blank = ObservedTrust {
             presented: None,
             ..system(a)
         };
-        assert_eq!(
-            apply(&mut u, PollKind::Tasks, Ok(empty), &blank).record_trust,
-            None
-        );
+        let out = apply(&mut u, PollKind::Status, ok_status(blank, Vec::new()));
+        assert_eq!(out.record_trust, None);
 
-        // Never from a failed request, even if the check accepted it.
-        let out = apply(&mut u, PollKind::Tasks, Err(timeout()), &system(a));
+        // A failed probe carries no record at all.
+        let out = apply(&mut u, PollKind::Status, Job::Status(Err(timeout())));
         assert_eq!(out.record_trust, None);
         assert_eq!(u.config.trust(), CertTrust::Unknown);
     }
 
     #[test]
-    fn cert_error_halts_until_reconnected() {
+    fn poll_results_never_record_trust() {
+        let mut s = ServerState::new(config("x"), Instant::now());
+        s.clock.opened();
+        let jobs = [
+            (
+                PollKind::Resources,
+                Job::Poll(Ok(PollData::Resources(Vec::new()))),
+            ),
+            (PollKind::Tasks, Job::Poll(Ok(PollData::Tasks(Vec::new())))),
+            (PollKind::Resources, Job::Poll(Err(timeout()))),
+        ];
+        for (kind, job) in jobs {
+            assert_eq!(apply(&mut s, kind, job).record_trust, None);
+            assert_eq!(s.config.trust(), CertTrust::Unknown);
+        }
+    }
+
+    #[test]
+    fn cert_error_halts_once_until_reconnected() {
         let a = Fingerprint::of_der(b"a");
+        let mut s = ServerState::new(config("x"), Instant::now());
+        let g = s.begin_connect(Instant::now());
         let secrets = MemorySecrets::new();
         secrets.set("x", &Secret::new("s3cret")).unwrap();
-        let mut s = ServerState::new(config("x"), Instant::now());
-        s.connect(&secrets, Instant::now());
+        assert!(s.finish_connect(g, build_client(&s.config.clone(), &secrets, None)));
         assert!(!s.halted());
 
         let problem = CertProblem::Untrusted { presented: a };
-        let err = ApiError::Cert {
-            host: "pve.lan".into(),
-            problem: problem.clone(),
-        };
-        let out = apply(
-            &mut s,
-            PollKind::Status,
-            Err(err),
-            &ObservedTrust::default(),
-        );
+        let out = apply(&mut s, PollKind::Status, Job::Status(Err(cert(&problem))));
         assert_eq!(out.cert_problem, Some(problem.clone()));
         assert!(out.changed);
-        assert_eq!(s.cert_problem, Some(problem));
+        assert_eq!(s.cert_problem, Some(problem.clone()));
         assert!(s.halted(), "no more polling against a refused certificate");
+        let shown = message(&s);
+        assert!(shown.as_deref().unwrap().contains("doesn't trust"));
+
+        // Late answers while halted: no second event, the error is kept.
+        let out = apply(&mut s, PollKind::Status, Job::Status(Err(cert(&problem))));
+        assert_eq!(out, Outcome::default());
+        let out = apply(&mut s, PollKind::Resources, Job::Poll(Err(timeout())));
+        assert_eq!(out, Outcome::default());
+        assert_eq!(message(&s), shown);
 
         // Trusting it (or editing the server) reconnects and resumes.
         s.config.record_trust(a, false);
-        s.connect(&secrets, Instant::now());
+        let g = s.begin_connect(Instant::now());
+        assert!(s.halted(), "connecting");
+        assert!(s.cert_problem.is_none() && s.error().is_none());
+        assert!(s.finish_connect(g, build_client(&s.config.clone(), &secrets, None)));
         assert!(!s.halted());
-        assert!(s.cert_problem.is_none() && s.error.is_none());
         assert!(
             s.clock.due(PollKind::Status, Instant::now()),
-            "status on connect"
+            "probe on connect"
         );
+        assert!(
+            !s.clock.due(PollKind::Resources, Instant::now()),
+            "after it"
+        );
+    }
+
+    #[test]
+    fn a_stale_connect_is_ignored() {
+        let secrets = MemorySecrets::new();
+        let mut s = ServerState::new(config("x"), Instant::now());
+        let old = s.begin_connect(Instant::now());
+        let new = s.begin_connect(Instant::now());
+        assert!(!s.finish_connect(
+            old,
+            Err(ServerError::NoSecret {
+                label: "Lab".into()
+            })
+        ));
+        assert!(s.connecting && s.error().is_none());
+        secrets.set("x", &Secret::new("s3cret")).unwrap();
+        assert!(s.finish_connect(new, build_client(&config("x"), &secrets, None)));
+        assert!(!s.connecting && s.client.is_some());
     }
 
     #[test]
     fn missing_secret_does_not_poll() {
         let secrets = MemorySecrets::new();
         let mut s = ServerState::new(config("x"), Instant::now());
-        s.connect(&secrets, Instant::now());
+        let g = s.begin_connect(Instant::now());
+        s.finish_connect(g, build_client(&config("x"), &secrets, None));
         assert!(s.halted());
         assert!(s.client.is_none());
         assert_eq!(
-            s.error.as_ref().unwrap().message(),
-            "No API token in Keychain for Lab. Edit the server to add it."
+            message(&s).as_deref(),
+            Some("No API token in Keychain for Lab. Edit the server to add it.")
         );
+    }
+
+    #[test]
+    fn build_client_stores_a_new_secret_first() {
+        let secrets = MemorySecrets::new();
+        assert!(build_client(&config("x"), &secrets, Some(Secret::new("s3cret"))).is_ok());
+        assert_eq!(secrets.get("x").unwrap().unwrap().expose(), "s3cret");
+        assert!(build_client(&config("x"), &secrets, None).is_ok());
     }
 
     #[test]
     fn bad_host_is_an_error_not_a_client() {
         let secrets = MemorySecrets::new();
         secrets.set("x", &Secret::new("s3cret")).unwrap();
-        let mut s = ServerState::new(config("x"), Instant::now());
-        s.config.host = "bad host/name".into();
-        s.connect(&secrets, Instant::now());
-        assert!(s.halted());
+        let mut c = config("x");
+        c.host = "bad host/name".into();
         assert!(matches!(
-            s.error,
-            Some(ServerError::Api(ApiError::Connect { .. }))
+            build_client(&c, &secrets, None),
+            Err(ServerError::Api(ApiError::Connect { .. }))
         ));
+    }
+
+    /// A real loop against a local listener that never answers: removing
+    /// the server mid-request drops its state, settings entry and secret,
+    /// and aborts the request (the connection closes).
+    #[test]
+    fn remove_while_a_request_is_in_flight_leaves_nothing_behind() {
+        use std::io::Read;
+        use std::sync::mpsc;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, accepted) = mpsc::channel();
+        let (closed_tx, closed) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            accepted_tx.send(()).unwrap();
+            conn.set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            let mut buf = [0u8; 4096];
+            // Read the ClientHello and wait, never answering, until the
+            // client closes (0) or resets (Err).
+            while let Ok(n) = conn.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+            }
+            let _ = closed_tx.send(());
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut c = config("x");
+        c.host = "127.0.0.1".into();
+        c.port = port;
+        let mut settings = Settings::default();
+        settings.upsert_server(c);
+        settings.save(&path).unwrap();
+        let secrets = Arc::new(MemorySecrets::new());
+        secrets.set("x", &Secret::new("s3cret")).unwrap();
+
+        let mut cx = gpui::TestAppContext::single();
+        let store: Arc<dyn SecretStore> = secrets.clone();
+        let servers = cx.new(|cx| Servers::new(Some(path.clone()), store, cx));
+        cx.run_until_parked();
+        accepted
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the status probe connected");
+        servers.read_with(&cx, |s, _| {
+            let state = s.state("x").unwrap();
+            assert!(!state.connecting && state.client.is_some());
+            assert!(state.clock.in_flight(PollKind::Status));
+            assert!(state.requests.contains_key(&PollKind::Status));
+        });
+
+        servers.update(&mut cx, |s, cx| s.remove("x", cx));
+        cx.run_until_parked();
+        servers.read_with(&cx, |s, _| {
+            assert!(s.state("x").is_none());
+            assert_eq!(s.iter().count(), 0);
+        });
+        assert!(Settings::load(&path).unwrap().servers.is_empty());
+        assert!(secrets.get("x").unwrap().is_none(), "secret deleted");
+        // Well inside the 10 s request timeout: the abort closed it.
+        closed
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the in-flight request was aborted");
     }
 
     #[test]

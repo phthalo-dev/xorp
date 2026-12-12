@@ -56,19 +56,46 @@ struct KindClock {
 /// One server's poll schedule. Every kind is due at creation (so
 /// `/cluster/status` runs on connect); a kind is never due while it is in
 /// flight.
+///
+/// A clock made with [`before_probe`](Self::before_probe) is shut: only
+/// `Status` (whose job starts with the trust probe) is due until
+/// [`opened`](Self::opened).
 #[derive(Debug, Clone)]
 pub struct PollClock {
     kinds: [KindClock; 3],
+    open: bool,
 }
 
 impl PollClock {
+    /// Every kind due now.
     pub fn new(now: Instant) -> PollClock {
         let kind = KindClock {
             next: now,
             in_flight: false,
             failures: 0,
         };
-        PollClock { kinds: [kind; 3] }
+        PollClock {
+            kinds: [kind; 3],
+            open: true,
+        }
+    }
+
+    /// Only `Status` due now; the others wait for [`opened`](Self::opened).
+    pub fn before_probe(now: Instant) -> PollClock {
+        PollClock {
+            open: false,
+            ..PollClock::new(now)
+        }
+    }
+
+    /// The probe succeeded: the other kinds may run (at once, if their
+    /// wait is over).
+    pub fn opened(&mut self) {
+        self.open = true;
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.open
     }
 
     fn kind(&self, kind: PollKind) -> &KindClock {
@@ -79,14 +106,16 @@ impl PollClock {
         &mut self.kinds[kind.index()]
     }
 
-    /// Whether `kind` should start now: not in flight, and its wait is over.
+    /// Whether `kind` should start now: not in flight, its wait is over,
+    /// and (unless it is `Status`) the clock is open.
     pub fn due(&self, kind: PollKind, now: Instant) -> bool {
         let k = self.kind(kind);
-        !k.in_flight && now >= k.next
+        (self.open || kind == PollKind::Status) && !k.in_flight && now >= k.next
     }
 
     /// `kind`'s request has been sent; it is not due again until
-    /// [`finished`](Self::finished).
+    /// [`finished`](Self::finished). `now` is ignored (the schedule runs
+    /// from when a request finishes); it is taken for symmetry.
     pub fn started(&mut self, kind: PollKind, now: Instant) {
         let _ = now;
         self.kind_mut(kind).in_flight = true;
@@ -232,6 +261,31 @@ mod tests {
 
         // Status is untouched by either.
         assert!(c.due(PollKind::Status, t0 + secs(7)));
+    }
+
+    #[test]
+    fn before_probe_only_status_is_due() {
+        let t0 = Instant::now();
+        let mut c = PollClock::before_probe(t0);
+        let (s, r, k) = (PollKind::Status, PollKind::Resources, PollKind::Tasks);
+        assert!(c.due(s, t0));
+        assert!(!c.due(r, t0 + secs(100)) && !c.due(k, t0 + secs(100)));
+
+        // A failed probe backs off; the others stay shut.
+        c.started(s, t0);
+        c.finished(s, false, t0);
+        assert_eq!(next_due(&c, s, t0, 0), 5);
+        assert!(!c.due(r, t0 + secs(100)));
+        c.poll_now(r, t0 + secs(1));
+        assert!(!c.due(r, t0 + secs(1)), "poll_now doesn't open the gate");
+
+        // The probe succeeds: resources and tasks are due at once.
+        c.started(s, t0 + secs(5));
+        c.opened();
+        assert!(c.due(r, t0 + secs(5)) && c.due(k, t0 + secs(5)));
+        assert!(!c.due(s, t0 + secs(5)), "status still in flight");
+        assert!(c.is_open());
+        assert!(PollClock::new(t0).is_open());
     }
 
     #[test]

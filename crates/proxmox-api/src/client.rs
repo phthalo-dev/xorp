@@ -117,13 +117,15 @@ impl PowerAction {
 #[derive(Clone)]
 pub struct ApiClient {
     http: reqwest::Client,
-    /// No connection pool: see [`probe`](Self::probe).
+    /// No connection pool and its own TLS config: see [`probe`](Self::probe).
     probe_http: reqwest::Client,
     host: String,
     base: Url,
     /// `PVEAPIToken=…`, marked sensitive.
     auth: HeaderValue,
     observer: TrustObserver,
+    /// Records only the probe client's handshakes.
+    probe_observer: TrustObserver,
 }
 
 impl fmt::Debug for ApiClient {
@@ -136,16 +138,16 @@ impl fmt::Debug for ApiClient {
 
 impl ApiClient {
     /// A client using the platform verifier for system trust. The returned
-    /// observer records what each handshake presented: after a successful
-    /// call, its snapshot says whether the system accepted the certificate
-    /// (see [`probe`](Self::probe)).
+    /// observer records what the handshakes of the ordinary calls presented
+    /// (it is shared by concurrent calls, and a pooled call makes no
+    /// handshake). To decide what trust to record, use
+    /// [`probe`](Self::probe), which has its own record.
     pub fn new(
         endpoint: Endpoint,
         secret: Secret,
         trust: CertTrust,
     ) -> Result<(ApiClient, TrustObserver), ApiError> {
-        let (config, observer) = client_config(trust);
-        Self::build(endpoint, secret, config, observer, TIMEOUT)
+        Self::build(endpoint, secret, || client_config(trust.clone()), TIMEOUT)
     }
 
     /// As [`new`](Self::new), over an explicit base verifier (tests use a
@@ -156,8 +158,8 @@ impl ApiClient {
         trust: CertTrust,
         base: Arc<dyn ServerCertVerifier>,
     ) -> Result<(ApiClient, TrustObserver), ApiError> {
-        let (config, observer) = client_config_with_base(trust, base);
-        Self::build(endpoint, secret, config, observer, TIMEOUT)
+        let make = || client_config_with_base(trust.clone(), base.clone());
+        Self::build(endpoint, secret, make, TIMEOUT)
     }
 
     /// As [`with_base_verifier`](Self::with_base_verifier) with a shorter
@@ -170,15 +172,14 @@ impl ApiClient {
         base: Arc<dyn ServerCertVerifier>,
         timeout: Duration,
     ) -> Result<(ApiClient, TrustObserver), ApiError> {
-        let (config, observer) = client_config_with_base(trust, base);
-        Self::build(endpoint, secret, config, observer, timeout)
+        let make = || client_config_with_base(trust.clone(), base.clone());
+        Self::build(endpoint, secret, make, timeout)
     }
 
     fn build(
         endpoint: Endpoint,
         secret: Secret,
-        mut config: ClientConfig,
-        observer: TrustObserver,
+        make_config: impl Fn() -> (ClientConfig, TrustObserver),
         timeout: Duration,
     ) -> Result<(ApiClient, TrustObserver), ApiError> {
         let host = endpoint.host.clone();
@@ -200,12 +201,20 @@ impl ApiClient {
             .map_err(|_| connect("the token ID or secret contains characters HTTP can't carry"))?;
         auth.set_sensitive(true);
 
-        // reqwest sets no ALPN on a preconfigured config; offer only what
-        // this build speaks (no HTTP/2).
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        // Every new connection runs the full certificate check, so the
-        // observer always describes the handshake a connection made.
-        config.resumption = Resumption::disabled();
+        let make = || {
+            let (mut config, observer) = make_config();
+            // reqwest sets no ALPN on a preconfigured config; offer only
+            // what this build speaks (no HTTP/2).
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            // Every new connection runs the full certificate check, so the
+            // observer always describes the handshake a connection made.
+            config.resumption = Resumption::disabled();
+            (config, observer)
+        };
+        let (config, observer) = make();
+        // The probe gets its own config, verifier and observer, so no
+        // other request's handshake can land in the probe's record.
+        let (probe_config, probe_observer) = make();
         let builder = || {
             reqwest::Client::builder()
                 .http1_only()
@@ -215,13 +224,12 @@ impl ApiClient {
                 .no_proxy()
         };
         let http = builder()
-            .tls_backend_preconfigured(config.clone())
+            .tls_backend_preconfigured(config)
             .build()
             .map_err(|e| connect(&detail(&e)))?;
-        // Same config (same verifier and observer), but never reuses a
-        // connection: each probe makes a fresh handshake.
+        // Never reuses a connection: each probe makes a fresh handshake.
         let probe_http = builder()
-            .tls_backend_preconfigured(config)
+            .tls_backend_preconfigured(probe_config)
             .pool_max_idle_per_host(0)
             .build()
             .map_err(|e| connect(&detail(&e)))?;
@@ -233,6 +241,7 @@ impl ApiClient {
             base,
             auth,
             observer: observer.clone(),
+            probe_observer,
         };
         Ok((client, observer))
     }
@@ -249,16 +258,26 @@ impl ApiClient {
 
     /// `GET /version` over a fresh connection (no pooled connection, no
     /// TLS resumption), then what that handshake's certificate check saw.
-    /// On `Ok` the connection succeeded, so `accepted_by_system` is
-    /// meaningful and the trust can be persisted. A handshake made
-    /// concurrently by another call on this client can replace the record
-    /// in between; callers probe before starting other calls.
+    /// On `Ok` the handshake and request succeeded, so `accepted_by_system`
+    /// is meaningful and the trust can be persisted.
+    ///
+    /// The probe has its own TLS config and observer, separate from the
+    /// other calls' (and from the observer [`new`](Self::new) returns):
+    /// other calls on this client, concurrent or not, never touch its
+    /// record. Run one probe at a time per client; two concurrent probes
+    /// share that record.
     pub async fn probe(&self) -> Result<(Version, ObservedTrust), ApiError> {
         let body = self
-            .call_with(&self.probe_http, Method::GET, &["version"], None)
+            .call_with(
+                &self.probe_http,
+                &self.probe_observer,
+                Method::GET,
+                &["version"],
+                None,
+            )
             .await?;
         let version = self.parse(parse_version(&body))?;
-        Ok((version, self.observer.snapshot()))
+        Ok((version, self.probe_observer.snapshot()))
     }
 
     /// `GET /cluster/resources`.
@@ -342,12 +361,14 @@ impl ApiClient {
         path: &[&str],
         query: Option<(&str, &str)>,
     ) -> Result<String, ApiError> {
-        self.call_with(&self.http, method, path, query).await
+        self.call_with(&self.http, &self.observer, method, path, query)
+            .await
     }
 
     async fn call_with(
         &self,
         http: &reqwest::Client,
+        observer: &TrustObserver,
         method: Method,
         path: &[&str],
         query: Option<(&str, &str)>,
@@ -355,11 +376,18 @@ impl ApiClient {
         let request = http
             .request(method, self.url(path, query))
             .header(AUTHORIZATION, self.auth.clone());
-        self.send(request).await
+        self.send(request, observer).await
     }
 
-    async fn send(&self, request: RequestBuilder) -> Result<String, ApiError> {
-        let response = request.send().await.map_err(|e| self.request_error(e))?;
+    async fn send(
+        &self,
+        request: RequestBuilder,
+        observer: &TrustObserver,
+    ) -> Result<String, ApiError> {
+        let response = request
+            .send()
+            .await
+            .map_err(|e| self.request_error(e, observer))?;
         let status = response.status();
         let phrase = response
             .extensions()
@@ -368,7 +396,10 @@ impl ApiClient {
             .filter(|p| !p.is_empty());
 
         if status.is_success() {
-            return response.text().await.map_err(|e| self.request_error(e));
+            return response
+                .text()
+                .await
+                .map_err(|e| self.request_error(e, observer));
         }
 
         let host = self.host.clone();
@@ -404,13 +435,13 @@ impl ApiClient {
     /// observer, the single source of [`crate::tls::CertProblem`], then
     /// supplies the details. An older refusal still in the observer never
     /// turns a later refused connection or reset into `Cert`.
-    fn request_error(&self, err: reqwest::Error) -> ApiError {
+    fn request_error(&self, err: reqwest::Error, observer: &TrustObserver) -> ApiError {
         let host = self.host.clone();
         if err.is_timeout() {
             return ApiError::Timeout { host };
         }
         if certificate_refused(&err)
-            && let Some(problem) = self.observer.snapshot().problem
+            && let Some(problem) = observer.snapshot().problem
         {
             return ApiError::Cert { host, problem };
         }
