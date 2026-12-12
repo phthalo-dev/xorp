@@ -644,17 +644,19 @@ fn seed_batch_is_atomic_under_output() {
 /// without reading pane output in between.
 fn check_batch_uninterrupted(c: &Client) {
     let lines: Vec<&[u8]> = c.raw.split(|b| *b == b'\n').collect();
-    // The modes reply: 17 numbers, as `command::pane_modes` asks for. The
-    // batch is that reply and the two captures (`seed::SEED_CAPTURES`), as
-    // `client.rs` sends them: 3 replies in all.
+    // The modes reply: 18 numbers, as `command::pane_modes` asks for (the
+    // last is empty on tmux without `bracket_paste_flag`). The batch is that
+    // reply and the two captures (`seed::SEED_CAPTURES`), as `client.rs`
+    // sends them: 3 replies in all.
     let modes = lines
         .iter()
         .position(|l| {
             let fields: Vec<&[u8]> = l.split(|b| *b == b' ').collect();
-            fields.len() == 17
+            fields.len() == 18
                 && fields
                     .iter()
-                    .all(|f| !f.is_empty() && f.iter().all(u8::is_ascii_digit))
+                    .enumerate()
+                    .all(|(i, f)| (i == 17 || !f.is_empty()) && f.iter().all(u8::is_ascii_digit))
         })
         .expect("a modes reply in the raw stream");
     assert!(
@@ -741,6 +743,31 @@ fn mouse_modes_seeded() {
     assert!(contains(&seed, b"\x1b[?1000h"), "{text:?}");
     assert!(contains(&seed, b"\x1b[?1006h"), "{text:?}");
     assert!(!contains(&seed, b"\x1b[?1003h"), "{text:?}");
+}
+
+#[test]
+fn bracketed_paste_seeded() {
+    let server = tmux_or_skip!();
+    let mut client = server.attach();
+    let pane = client.first_pane();
+    client.run(pane, "printf '\\033[?2004h'; echo PASTE_$((2*3))");
+    client.wait_output(pane, b"PASTE_6");
+
+    let fresh = server.attach();
+    let seed = fresh.seed(pane);
+    let text = String::from_utf8_lossy(&seed);
+    assert!(contains(&seed, b"\x1b[?2004h"), "{text:?}");
+    assert!(!contains(&seed, b"\x1b[?2004l"), "{text:?}");
+    drop(fresh);
+
+    // Off is seeded off: tmux said so, rather than leaving it unknown.
+    client.run(pane, "printf '\\033[?2004l'; echo PASTE_$((2*4))");
+    client.wait_output(pane, b"PASTE_8");
+    let fresh = server.attach();
+    let seed = fresh.seed(pane);
+    let text = String::from_utf8_lossy(&seed);
+    assert!(contains(&seed, b"\x1b[?2004l"), "{text:?}");
+    assert!(!contains(&seed, b"\x1b[?2004h"), "{text:?}");
 }
 
 #[test]

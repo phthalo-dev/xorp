@@ -110,6 +110,11 @@ impl server::Handler for TestServer {
                 session.eof(channel)?;
                 session.close(channel)?;
             }
+            // stderr, then stdout, then stays open.
+            b"noisy" => {
+                session.extended_data(channel, 1, b"oops\n".to_vec())?;
+                session.data(channel, b"out\n".to_vec())?;
+            }
             // Anything else (e.g. `cat`) stays open and echoes via `data`.
             _ => {}
         }
@@ -562,6 +567,16 @@ async fn loopback_open_stream_requests_no_pty() {
         "no pty must be requested"
     );
     assert!(fx.sizes.lock().unwrap().is_empty(), "no window change sent");
+}
+
+#[tokio::test]
+async fn loopback_stream_drops_stderr() {
+    let fx = start(true).await;
+    fx.trust();
+    let conn = fx.connect().await.expect("connect");
+    // A control-mode stream: stderr must never reach the parser as data.
+    let stream = conn.open_stream("noisy").await.expect("open_stream");
+    assert_eq!(next_event(&stream).await, PtyEvent::Data(b"out\n".to_vec()));
 }
 
 #[tokio::test]

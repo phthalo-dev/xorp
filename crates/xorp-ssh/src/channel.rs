@@ -25,7 +25,9 @@ const EVENT_BUFFER: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtyEvent {
-    /// Output from the remote side (stdout and stderr alike).
+    /// Output from the remote side: stdout, and stderr too on a PTY
+    /// channel. A stream without a PTY carries stdout only; its stderr goes
+    /// to the app's own stderr, so it never mixes into a protocol.
     Data(Vec<u8>),
     /// The channel is gone; always the last event. `reason` is `None` for an
     /// orderly close and says what happened otherwise.
@@ -89,7 +91,15 @@ pub(crate) async fn open(
     let (events_tx, events_rx) = async_channel::bounded(EVENT_BUFFER);
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = oneshot::channel();
-    tokio::spawn(read_loop(read, early, events_tx, stop_tx, handle.clone()));
+    let merge_stderr = pty.is_some();
+    tokio::spawn(read_loop(
+        read,
+        early,
+        merge_stderr,
+        events_tx,
+        stop_tx,
+        handle.clone(),
+    ));
     tokio::spawn(write_loop(
         write,
         commands_rx,
@@ -192,6 +202,8 @@ async fn await_reply(
 struct Exit {
     status: Option<u32>,
     signal: Option<String>,
+    /// Forward stderr as data (a PTY); else it is logged, not forwarded.
+    merge_stderr: bool,
 }
 
 impl Exit {
@@ -200,7 +212,14 @@ impl Exit {
     fn handle(&mut self, msg: ChannelMsg) -> Option<Option<Vec<u8>>> {
         match msg {
             ChannelMsg::Data { data } => Some(Some(data.to_vec())),
-            ChannelMsg::ExtendedData { data, .. } => Some(Some(data.to_vec())),
+            ChannelMsg::ExtendedData { data, .. } if self.merge_stderr => Some(Some(data.to_vec())),
+            ChannelMsg::ExtendedData { data, .. } => {
+                eprintln!(
+                    "xorp: remote stderr: {}",
+                    String::from_utf8_lossy(&data).trim_end()
+                );
+                Some(None)
+            }
             ChannelMsg::ExitStatus { exit_status } => {
                 self.status = Some(exit_status);
                 Some(None)
@@ -233,11 +252,15 @@ impl Exit {
 async fn read_loop(
     mut read: ChannelReadHalf,
     early: Vec<ChannelMsg>,
+    merge_stderr: bool,
     events: async_channel::Sender<PtyEvent>,
     _stop_writer: oneshot::Sender<()>,
     _session: Arc<Handle<ClientHandler>>,
 ) {
-    let mut exit = Exit::default();
+    let mut exit = Exit {
+        merge_stderr,
+        ..Exit::default()
+    };
     let mut early = early.into_iter();
     let closed = loop {
         let msg = match early.next() {

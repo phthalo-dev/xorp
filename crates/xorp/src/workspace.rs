@@ -31,7 +31,7 @@
 //! tmux reports the new layout.
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{
     App, AppContext, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable,
@@ -73,6 +73,8 @@ const PICKER_HEIGHT: f32 = 480.;
 const FOCUS_BORDER_ALPHA: f32 = 0.45;
 /// The veil over a split window's other panes, in the background color.
 const INACTIVE_VEIL_ALPHA: f32 = 0.25;
+/// How long a node's notice (a failed ⌘T or ⌘D) stays up.
+const NOTICE_DURATION: Duration = Duration::from_secs(4);
 
 /// Hosts compare as typed, trimmed and lowercased: `PVE1 ` is `pve1`.
 pub fn host_key(host: &str) -> String {
@@ -91,6 +93,10 @@ struct NodeEntry {
     /// False once the session ended, until the next attach: the old windows
     /// are dead, so the node shows its status tab instead.
     show_windows: bool,
+    /// tmux's message for a command that failed, shown over the node's tabs
+    /// until `_notice_timer` clears it.
+    notice: Option<String>,
+    _notice_timer: Option<Task<()>>,
     _events: Subscription,
     _observe: Subscription,
     _plain_events: Option<Subscription>,
@@ -272,6 +278,8 @@ impl Workspace {
             focused: HashMap::new(),
             rects: HashMap::new(),
             show_windows: true,
+            notice: None,
+            _notice_timer: None,
             _events: events,
             _observe: observe,
             _plain_events: None,
@@ -380,7 +388,27 @@ impl Workspace {
             NodeEvent::WindowsChanged | NodeEvent::WindowLayout(_) => {
                 self.rebuild(Some, window, cx);
             }
+            NodeEvent::Notice(message) => self.show_notice(index, message.clone(), cx),
         }
+    }
+
+    /// Shows `message` over the node's tabs for [`NOTICE_DURATION`]; a newer
+    /// one replaces it and restarts the clock.
+    fn show_notice(&mut self, index: usize, message: String, cx: &mut Context<Self>) {
+        let entry = &mut self.nodes[index];
+        let id = entry.node.entity_id();
+        entry.notice = Some(message);
+        entry._notice_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_DURATION).await;
+            let _ = this.update(cx, |ws, cx| {
+                if let Some(entry) = ws.nodes.iter_mut().find(|e| e.node.entity_id() == id) {
+                    entry.notice = None;
+                    entry._notice_timer = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
     }
 
     /// Records every pane's current rect; a pane missing from the layout
@@ -429,7 +457,7 @@ impl Workspace {
         let plain = node.plain_shell();
         let entry = &mut self.nodes[index];
         match state {
-            NodeState::Ended => entry.show_windows = false,
+            NodeState::Ended { .. } => entry.show_windows = false,
             NodeState::Attached => entry.show_windows = true,
             _ => {}
         }
@@ -469,7 +497,7 @@ impl Workspace {
                 let node = entry.node.read(cx);
                 match &node.state {
                     NodeState::Plain { .. } if node.plain_shell().is_some() => NodeTabs::Plain,
-                    NodeState::Plain { .. } | NodeState::Ended => NodeTabs::Status,
+                    NodeState::Plain { .. } | NodeState::Ended { .. } => NodeTabs::Status,
                     _ if !entry.show_windows => NodeTabs::Status,
                     _ => {
                         NodeTabs::Windows(node.windows().iter().map(|w| (w.id, w.index)).collect())
@@ -713,7 +741,7 @@ impl Workspace {
             )),
             NodeState::Disconnected { reason } => Some(format!("Disconnected: {reason}")),
             NodeState::Connecting => Some("Reconnecting…".to_owned()),
-            NodeState::Ended => Some("Session ended".to_owned()),
+            state @ NodeState::Ended { .. } => state.ended_text(),
         }
     }
 
@@ -1166,6 +1194,29 @@ impl Workspace {
         )
     }
 
+    /// The active node's notice, small, in the content's top-right corner.
+    fn notice(&self) -> Option<gpui::AnyElement> {
+        let node = self.active_key()?.node();
+        let message = self.nodes.get(node)?.notice.clone()?;
+        Some(
+            div()
+                .absolute()
+                .top(px(8.))
+                .right(px(8.))
+                .max_w(px(420.))
+                .px(px(10.))
+                .py(px(4.))
+                .rounded(px(4.))
+                .bg(self.theme.selection)
+                .border_1()
+                .border_color(self.theme.ansi[1].opacity(0.6))
+                .text_color(self.theme.foreground)
+                .text_size(px(12.))
+                .child(message)
+                .into_any_element(),
+        )
+    }
+
     /// The body of a node with nothing else to show.
     fn status_body(&self, node: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
         let session = self.nodes[node].node.read(cx);
@@ -1173,7 +1224,7 @@ impl Workspace {
         let (text, can_reconnect) = match &session.state {
             NodeState::Connecting => (format!("Connecting to {host}…"), false),
             NodeState::Disconnected { reason } => (reason.clone(), true),
-            NodeState::Ended => ("Session ended".to_owned(), true),
+            state @ NodeState::Ended { .. } => (state.ended_text().unwrap_or_default(), true),
             NodeState::Attached => ("No windows. ⌘T opens one.".to_owned(), false),
             NodeState::Plain { hint } => (hint.clone(), false),
         };
@@ -1353,6 +1404,7 @@ impl Render for Workspace {
             .min_h_0()
             .overflow_hidden()
             .child(self.body(window, cx))
+            .children(self.notice())
             .child(self.sizer(cx))
             .children(self.drag.is_some().then(|| self.drag_tracker(cx)));
 

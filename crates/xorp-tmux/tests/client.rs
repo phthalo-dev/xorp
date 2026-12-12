@@ -59,6 +59,8 @@ fn modes(cx: u16, cy: u16, alt: bool, rows: u16) -> PaneModes {
         wrap: true,
         mouse: MouseReport::Off,
         sgr_mouse: false,
+        // The rows above have no `bracket_paste_flag`: unknown, so on.
+        bracketed_paste: true,
         scroll_region: (0, rows - 1),
         rows,
     }

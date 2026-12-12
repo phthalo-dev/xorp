@@ -33,6 +33,8 @@ pub struct PaneModes {
     pub wrap: bool,
     pub mouse: MouseReport,
     pub sgr_mouse: bool,
+    /// `?2004`. On when tmux did not say (see [`PaneModes::parse`]).
+    pub bracketed_paste: bool,
     /// `(top, bottom)`, 0-based and inclusive.
     pub scroll_region: (u16, u16),
     /// Pane height in rows, from its layout rect. A scroll region of
@@ -41,7 +43,8 @@ pub struct PaneModes {
 }
 
 impl Default for PaneModes {
-    /// A fresh terminal's modes, used when the pane's modes reply failed.
+    /// A fresh terminal's modes, used when the pane's modes reply failed;
+    /// bracketed paste is on, as for any unknown `bracket_paste_flag`.
     fn default() -> Self {
         PaneModes {
             cursor: (0, 0),
@@ -54,6 +57,7 @@ impl Default for PaneModes {
             wrap: true,
             mouse: MouseReport::Off,
             sgr_mouse: false,
+            bracketed_paste: true,
             scroll_region: (0, 0),
             rows: 0,
         }
@@ -63,11 +67,17 @@ impl Default for PaneModes {
 impl PaneModes {
     /// Parses a [`pane_modes`](crate::command::pane_modes) reply line. `rows`
     /// is left 0 for the caller to fill from the layout.
+    ///
+    /// The 18th field, `bracket_paste_flag`, is newer than tmux 3.5a, which
+    /// expands it to nothing. Missing, empty or unreadable, it is unknown,
+    /// and unknown seeds bracketed paste on: a shell that wants it gets it,
+    /// and a multi-line paste never runs line by line. `0` is off, `1` on.
     pub(crate) fn parse(line: &str) -> Option<Self> {
         let fields: Vec<&str> = line.split(' ').collect();
-        if fields.len() != 17 {
+        if !(17..=18).contains(&fields.len()) {
             return None;
         }
+        let bracketed_paste = fields.get(17).and_then(|f| f.parse::<u8>().ok()) != Some(0);
         let n = |i: usize| fields[i].parse::<u16>().ok();
         let b = |i: usize| fields[i].parse::<u8>().ok().map(|v| v != 0);
         // `mouse_any_flag` (10) only says some mouse mode is on.
@@ -97,6 +107,7 @@ impl PaneModes {
             wrap: b(7)?,
             mouse,
             sgr_mouse: b(11)?,
+            bracketed_paste,
             scroll_region: (n(12)?, n(13)?),
             rows: 0,
         })
@@ -104,8 +115,8 @@ impl PaneModes {
 }
 
 /// Escape sequences that put a fresh model into the pane's modes: DECCKM,
-/// DECKPAM, IRM, DECAWM, mouse modes, DECSTBM (only when the region is not the
-/// full screen), cursor position, then cursor visibility last.
+/// DECKPAM, IRM, DECAWM, mouse modes, bracketed paste, DECSTBM (only when the
+/// region is not the full screen), cursor position, then cursor visibility last.
 ///
 /// It does not switch to the alternate screen: the seed does that itself,
 /// before the alternate capture, because a second `?1049h` would clear it.
@@ -124,6 +135,7 @@ pub fn mode_sequence(modes: &PaneModes) -> Vec<u8> {
         MouseReport::Any => s.push_str("\x1b[?1003h"),
     }
     let _ = write!(s, "\x1b[?1006{}", flag(modes.sgr_mouse));
+    let _ = write!(s, "\x1b[?2004{}", flag(modes.bracketed_paste));
     let (top, bottom) = modes.scroll_region;
     if (top, bottom) != (0, modes.rows.saturating_sub(1)) {
         let _ = write!(s, "\x1b[{};{}r", u32::from(top) + 1, u32::from(bottom) + 1);
@@ -187,4 +199,48 @@ pub(crate) fn seed_bytes(
     out.extend(mode_sequence(modes));
     out.extend_from_slice(held);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A `pane_modes` row from before `bracket_paste_flag`: 17 fields.
+    const OLD: &str = "3 4 0 1 0 0 0 1 0 0 0 0 0 23 0 4294967295 4294967295";
+
+    fn parsed(line: &str) -> PaneModes {
+        PaneModes::parse(line).unwrap_or_else(|| panic!("{line:?} did not parse"))
+    }
+
+    #[test]
+    fn bracketed_paste_from_the_modes_row() {
+        // tmux 3.5a has no `bracket_paste_flag`: it expands to nothing,
+        // which is unknown, and unknown seeds bracketed paste on.
+        let empty = parsed(&format!("{OLD} "));
+        assert!(empty.bracketed_paste);
+        assert_eq!(empty.cursor, (3, 4), "the other fields still parse");
+        assert!(!parsed(&format!("{OLD} 0")).bracketed_paste);
+        assert!(parsed(&format!("{OLD} 1")).bracketed_paste);
+        // The old field count parses too, as unknown.
+        assert!(parsed(OLD).bracketed_paste);
+        assert_eq!(parsed(OLD).cursor, (3, 4));
+        // A garbled value is unknown, not a failed row.
+        assert!(parsed(&format!("{OLD} x")).bracketed_paste);
+        assert_eq!(PaneModes::parse("1 2 3"), None);
+    }
+
+    #[test]
+    fn mode_sequence_sets_bracketed_paste() {
+        let on = PaneModes {
+            bracketed_paste: true,
+            ..PaneModes::default()
+        };
+        let off = PaneModes {
+            bracketed_paste: false,
+            ..PaneModes::default()
+        };
+        let has = |m: &PaneModes, s: &[u8]| mode_sequence(m).windows(s.len()).any(|w| w == s);
+        assert!(has(&on, b"\x1b[?2004h") && !has(&on, b"\x1b[?2004l"));
+        assert!(has(&off, b"\x1b[?2004l") && !has(&off, b"\x1b[?2004h"));
+    }
 }

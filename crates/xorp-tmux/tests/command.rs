@@ -114,8 +114,8 @@ fn list_formats_use_spaces() {
     let m = pane_modes(PaneId(4));
     assert!(m.starts_with("display-message -p -t %4 '#{cursor_x} #{cursor_y} #{alternate_on}"));
     assert!(m.ends_with(
-        "#{scroll_region_lower} #{mouse_all_flag} #{alternate_saved_x} #{alternate_saved_y}'"
+        "#{mouse_all_flag} #{alternate_saved_x} #{alternate_saved_y} #{bracket_paste_flag}'"
     ));
-    assert_eq!(m.matches("#{").count(), 17);
+    assert_eq!(m.matches("#{").count(), 18);
     assert!(!m.contains('\t'));
 }

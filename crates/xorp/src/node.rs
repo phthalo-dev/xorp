@@ -21,7 +21,9 @@
 //!
 //! A node restored on launch ([`NodeSession::restore`]) starts without an
 //! SSH connection or a resolved spec: its first open resolves the host as
-//! the connect view does and connects itself. It never prompts for a host
+//! the connect view does and connects itself. Every open without a live
+//! connection resolves the host again (keeping the last good spec if that
+//! fails). It never prompts for a host
 //! key; an unknown or changed key leaves it `Disconnected` with
 //! [`NodeSession::needs_trust`], and the connect view (which can prompt)
 //! hands it a connection through [`NodeSession::adopt`].
@@ -57,15 +59,35 @@ pub enum NodeState {
     Disconnected {
         reason: String,
     },
-    /// tmux sent `%exit`: the session is gone. Reconnect starts a new one.
-    Ended,
+    /// tmux sent `%exit`, with its reason if it gave one: this attach is
+    /// over. Reconnect attaches again (a new session if it is gone).
+    Ended {
+        reason: Option<String>,
+    },
 }
 
 impl NodeState {
     /// Only a dead tmux attach reconnects: not while one is in progress or
     /// live, and a plain shell reconnects itself.
     pub fn can_reconnect(&self) -> bool {
-        matches!(self, NodeState::Disconnected { .. } | NodeState::Ended)
+        matches!(
+            self,
+            NodeState::Disconnected { .. } | NodeState::Ended { .. }
+        )
+    }
+
+    /// What the status tab says once `%exit` came: another client's
+    /// `detach-client` by name, any other reason as tmux gave it.
+    pub fn ended_text(&self) -> Option<String> {
+        let NodeState::Ended { reason } = self else {
+            return None;
+        };
+        let reason = reason.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        Some(match reason {
+            None => "Session ended".to_owned(),
+            Some(r) if r.starts_with("detached") => "Detached by another client".to_owned(),
+            Some(r) => format!("Session ended: {r}"),
+        })
     }
 }
 
@@ -84,6 +106,8 @@ pub enum NodeEvent {
     NewWindow(WindowId, PaneId),
     /// A pane made by [`NodeSession::split`], emitted once it exists.
     NewPane(PaneId),
+    /// A command the user gave (⌘T, ⌘D) failed: tmux's message.
+    Notice(String),
 }
 
 /// Sends `refresh-client -C` only when the size changes. Driven only by the
@@ -121,8 +145,33 @@ fn parse_new_window_reply(line: &str) -> Option<(WindowId, PaneId)> {
     ))
 }
 
+/// What to tell the user about a reply: tmux's first non-blank line when a
+/// command they gave (one this attach is waiting on) failed, else nothing.
+fn reply_notice(pending: Option<Pending>, ok: bool, lines: &[String]) -> Option<String> {
+    if ok || pending.is_none() {
+        return None;
+    }
+    let first = lines.iter().map(|l| l.trim()).find(|l| !l.is_empty());
+    Some(first.unwrap_or("tmux command failed").to_owned())
+}
+
 fn parse_pane_id(s: &str) -> Option<PaneId> {
     Some(PaneId(s.trim().strip_prefix('%')?.parse().ok()?))
+}
+
+/// The spec to open with: the cached one while `live` (a live connection
+/// was made with it), else freshly resolved, falling back to the cached one
+/// when resolving fails.
+fn spec_for_open<E>(
+    live: bool,
+    cached: Option<&HostSpec>,
+    resolve: impl FnOnce() -> Result<HostSpec, E>,
+) -> Result<HostSpec, E> {
+    match cached {
+        Some(spec) if live => Ok(spec.clone()),
+        Some(spec) => Ok(resolve().unwrap_or_else(|_| spec.clone())),
+        None => resolve(),
+    }
 }
 
 /// tmux takes one command per line: user text must not break it. Every
@@ -173,8 +222,10 @@ enum Action {
     },
     Remove(PaneId),
     Emit(NodeEvent),
-    /// `%exit`.
-    Ended,
+    /// `%exit`, with tmux's reason.
+    Ended(Option<String>),
+    /// A command the user gave failed: tmux's message, shown briefly.
+    Notice(String),
 }
 
 /// The app's view of the node's windows and panes, kept from client events:
@@ -329,7 +380,9 @@ impl Mirror {
             }
             ClientEvent::Reply { token, ok, lines } => {
                 let first = lines.first().map(String::as_str).unwrap_or("");
-                let announce = match (self.pending.remove(&token), ok) {
+                let pending = self.pending.remove(&token);
+                out.extend(reply_notice(pending, ok, &lines).map(Action::Notice));
+                let announce = match (pending, ok) {
                     (Some(Pending::NewWindow), true) => parse_new_window_reply(first)
                         .map(|(window, pane)| NodeEvent::NewWindow(window, pane)),
                     (Some(Pending::Split), true) => parse_pane_id(first).map(NodeEvent::NewPane),
@@ -337,10 +390,10 @@ impl Mirror {
                 };
                 self.announce.extend(announce);
             }
-            ClientEvent::Exit(_) => {
+            ClientEvent::Exit(reason) => {
                 self.exited = true;
                 self.announce.clear();
-                out.push(Action::Ended);
+                out.push(Action::Ended(reason));
             }
         }
         self.flush_announcements(out);
@@ -616,21 +669,20 @@ impl NodeSession {
     /// Probe and open on the tokio runtime, then attach or fall back.
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.needs_trust = false;
-        // Resolved here, not when restored, so a fixed ~/.ssh/config is
-        // picked up by the next reconnect.
-        let spec = match &self.spec {
-            Some(spec) => spec.clone(),
-            None => match session::resolve(&self.host) {
-                Ok(spec) => {
-                    self.spec = Some(spec.clone());
-                    spec
-                }
-                Err(e) => {
-                    let reason = error_message(&e, &self.host);
-                    self.set_state(NodeState::Disconnected { reason }, cx);
-                    return;
-                }
-            },
+        // Without a live connection the next open connects anew, so the
+        // host is resolved again: a fixed ~/.ssh/config takes effect on
+        // Reconnect. If it no longer resolves, the last good spec is used.
+        let live = self.connection.as_ref().is_some_and(|c| !c.is_closed());
+        let spec = match spec_for_open(live, self.spec.as_ref(), || session::resolve(&self.host)) {
+            Ok(spec) => {
+                self.spec = Some(spec.clone());
+                spec
+            }
+            Err(e) => {
+                let reason = error_message(&e, &self.host);
+                self.set_state(NodeState::Disconnected { reason }, cx);
+                return;
+            }
         };
         self.set_state(NodeState::Connecting, cx);
         let opening = session::spawn_open_node(self.connection.clone(), spec.clone(), INITIAL_SIZE);
@@ -746,7 +798,7 @@ impl NodeSession {
             let actions = self.mirror.apply_all(events, link.client.windows());
             for action in actions {
                 // Nothing runs after `%exit`: the sink is dead.
-                let ended = action == Action::Ended;
+                let ended = matches!(action, Action::Ended(_));
                 self.run(action, &sink, window, cx);
                 if ended {
                     break;
@@ -803,10 +855,14 @@ impl NodeSession {
                 self.panes.remove(&pane);
             }
             Action::Emit(event) => cx.emit(event),
-            Action::Ended => {
+            Action::Notice(message) => {
+                eprintln!("xorp: {}: {message}", self.host);
+                cx.emit(NodeEvent::Notice(message));
+            }
+            Action::Ended(reason) => {
                 // Dropping the link closes the channel; tmux is gone anyway.
                 self.detach_panes(cx);
-                self.set_state(NodeState::Ended, cx);
+                self.set_state(NodeState::Ended { reason }, cx);
             }
         }
     }
@@ -1144,9 +1200,10 @@ mod tests {
             actions.last(),
             Some(&Action::Emit(NodeEvent::NewPane(PaneId(1))))
         );
-        // A failed split announces nothing; an unknown token is ignored.
+        // A failed split announces nothing (it raises a notice); an unknown
+        // token is ignored.
         m.expect(5, Pending::Split);
-        for token in [5, 99] {
+        for (token, notice) in [(5, true), (99, false)] {
             let actions = m.apply(
                 ClientEvent::Reply {
                     token,
@@ -1155,9 +1212,59 @@ mod tests {
                 },
                 &ws,
             );
-            assert!(actions.is_empty());
+            let want = notice.then(|| Action::Notice("no space for new pane".into()));
+            assert_eq!(actions, want.into_iter().collect::<Vec<_>>());
         }
         assert!(m.announce.is_empty() && m.pending.is_empty());
+    }
+
+    #[test]
+    fn failed_commands_raise_a_notice() {
+        let lines = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // A failed ⌘D or ⌘T: tmux's first line.
+        for what in [Pending::Split, Pending::NewWindow] {
+            assert_eq!(
+                reply_notice(
+                    Some(what),
+                    false,
+                    &lines(&["no space for new pane", "more"])
+                ),
+                Some("no space for new pane".to_string())
+            );
+        }
+        // Blank lines are skipped; no text at all still says something.
+        assert_eq!(
+            reply_notice(Some(Pending::Split), false, &lines(&["", "  bad  "])),
+            Some("bad".to_string())
+        );
+        assert_eq!(
+            reply_notice(Some(Pending::Split), false, &[]),
+            Some("tmux command failed".to_string())
+        );
+        // Success, or a token this attach never sent: nothing.
+        assert_eq!(
+            reply_notice(Some(Pending::Split), true, &lines(&["%3"])),
+            None
+        );
+        assert_eq!(reply_notice(None, false, &lines(&["x"])), None);
+
+        // Through the mirror.
+        let mut m = Mirror::default();
+        let ws = [window(0, 0, SPLIT)];
+        m.apply(ClientEvent::Attached, &ws);
+        m.expect(4, Pending::Split);
+        assert_eq!(
+            m.apply(
+                ClientEvent::Reply {
+                    token: 4,
+                    ok: false,
+                    lines: lines(&["no space for new pane"]),
+                },
+                &ws,
+            ),
+            vec![Action::Notice("no space for new pane".into())]
+        );
+        assert!(m.pending.is_empty());
     }
 
     #[test]
@@ -1184,7 +1291,10 @@ mod tests {
         );
         // Twice (or unknown): nothing.
         assert!(m.apply(ClientEvent::PaneClosed(PaneId(1)), &one).is_empty());
-        assert_eq!(m.apply(ClientEvent::Exit(None), &one), vec![Action::Ended]);
+        assert_eq!(
+            m.apply(ClientEvent::Exit(None), &one),
+            vec![Action::Ended(None)]
+        );
     }
 
     #[test]
@@ -1268,7 +1378,7 @@ mod tests {
             ],
             &ws,
         );
-        assert_eq!(actions, vec![Action::Ended]);
+        assert_eq!(actions, vec![Action::Ended(None)]);
         assert!(m.panes.is_empty());
     }
 
@@ -1292,14 +1402,86 @@ mod tests {
     }
 
     #[test]
+    fn exit_reason_reaches_the_status_text() {
+        let mut m = Mirror::default();
+        let ws = [window(0, 0, "b25d,80x24,0,0,0")];
+        m.apply(ClientEvent::Attached, &ws);
+        assert_eq!(
+            m.apply(ClientEvent::Exit(Some("detached".into())), &ws),
+            vec![Action::Ended(Some("detached".into()))]
+        );
+        let text = |reason: Option<&str>| {
+            NodeState::Ended {
+                reason: reason.map(str::to_owned),
+            }
+            .ended_text()
+        };
+        assert_eq!(text(None), Some("Session ended".to_owned()));
+        assert_eq!(
+            text(Some("detached")),
+            Some("Detached by another client".to_owned())
+        );
+        assert_eq!(
+            text(Some("detached (from session xorp)")),
+            Some("Detached by another client".to_owned())
+        );
+        assert_eq!(
+            text(Some("server exited unexpectedly")),
+            Some("Session ended: server exited unexpectedly".to_owned())
+        );
+        assert_eq!(text(Some("  ")), Some("Session ended".to_owned()));
+        assert_eq!(NodeState::Attached.ended_text(), None);
+    }
+
+    #[test]
     fn reconnect_only_from_disconnected_or_ended() {
         let reason = String::from("r");
         assert!(NodeState::Disconnected { reason }.can_reconnect());
-        assert!(NodeState::Ended.can_reconnect());
+        assert!(NodeState::Ended { reason: None }.can_reconnect());
         assert!(!NodeState::Connecting.can_reconnect());
         assert!(!NodeState::Attached.can_reconnect());
         let hint = String::from("h");
         assert!(!NodeState::Plain { hint }.can_reconnect());
+    }
+
+    fn spec(hostname: &str) -> HostSpec {
+        HostSpec {
+            alias: "pve1".into(),
+            hostname: hostname.into(),
+            port: 22,
+            user: "root".into(),
+            identity_files: vec![],
+            identity_agent: Default::default(),
+        }
+    }
+
+    #[test]
+    fn reconnect_resolves_the_host_again() {
+        let cached = spec("old");
+        // A live connection keeps the spec it was made with.
+        let mut called = false;
+        let got = spec_for_open(true, Some(&cached), || {
+            called = true;
+            Ok::<_, ()>(spec("new"))
+        });
+        assert_eq!(got, Ok(cached.clone()));
+        assert!(!called);
+        // Without one, every open resolves again: a fixed ~/.ssh/config
+        // is picked up.
+        assert_eq!(
+            spec_for_open(false, Some(&cached), || Ok::<_, ()>(spec("new"))),
+            Ok(spec("new"))
+        );
+        // A resolve failure falls back to the spec that worked before...
+        assert_eq!(
+            spec_for_open(false, Some(&cached), || Err("bad config")),
+            Ok(cached)
+        );
+        // ...and with none, is the error.
+        assert_eq!(
+            spec_for_open(false, None, || Err::<HostSpec, _>("bad config")),
+            Err("bad config")
+        );
     }
 
     #[test]
