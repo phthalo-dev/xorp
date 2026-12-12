@@ -1,5 +1,6 @@
-//! Proxmox VE API models and JSON parsing (GPUI-free).
+//! Proxmox VE API models, JSON parsing and TLS trust (GPUI-free).
 pub mod model;
+pub mod tls;
 pub mod upid;
 
 pub use model::*;
