@@ -30,7 +30,7 @@ use gpui::{
     App, AppContext, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable,
     FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window, canvas, div, point, px,
+    Subscription, Task, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 use xorp_ssh::{HostSpec, SshConnection};
 use xorp_terminal::TermSize;
@@ -113,6 +113,17 @@ struct DividerDrag {
     start: Point<Pixels>,
     cell: CellMetrics,
     throttle: ResizeThrottle,
+    /// Sends the size the throttle held back once a paused drag's interval
+    /// is up; dropped (cancelled) on the next send or on release.
+    trailing: Option<Task<()>>,
+}
+
+fn resize_cursor(divider: &Divider) -> CursorStyle {
+    if divider.vertical {
+        CursorStyle::ResizeLeftRight
+    } else {
+        CursorStyle::ResizeUpDown
+    }
 }
 
 impl Workspace {
@@ -670,6 +681,9 @@ impl Workspace {
         cell: CellMetrics,
         cx: &mut Context<Self>,
     ) {
+        let Some(target) = divider.resize else {
+            return;
+        };
         if self.nodes[node].node.read(cx).state != NodeState::Attached {
             return;
         }
@@ -678,7 +692,8 @@ impl Workspace {
             divider,
             start,
             cell,
-            throttle: ResizeThrottle::default(),
+            throttle: ResizeThrottle::new(target.current),
+            trailing: None,
         });
         cx.notify();
     }
@@ -693,21 +708,59 @@ impl Workspace {
         } else {
             at.y - drag.start.y
         };
-        let cells = drag_to_cells(&drag.divider, delta, drag.cell);
+        let Some(cells) = drag_to_cells(&drag.divider, delta, drag.cell) else {
+            // Not draggable (`start_drag` refuses these).
+            self.drag = None;
+            return;
+        };
         let now = Instant::now();
         let send = if released {
             drag.throttle.on_release(now, cells)
         } else {
             drag.throttle.on_move(now, cells)
         };
+        if send.is_some() {
+            drag.trailing = None;
+        }
+        let due = drag.throttle.pending_due_in(now);
         let (node, divider) = (drag.node, drag.divider);
         if released {
             self.drag = None;
             cx.notify();
+        } else if let Some(due) = due
+            && drag.trailing.is_none()
+        {
+            drag.trailing = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(due).await;
+                let _ = this.update(cx, |ws, cx| ws.flush_drag(cx));
+            }));
         }
-        if let (Some(cells), Some(entry)) = (send, self.nodes.get(node)) {
+        self.send_resize(node, divider, send, cx);
+    }
+
+    /// A paused drag's held-back size, once the throttle allows it.
+    fn flush_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = &mut self.drag else {
+            return;
+        };
+        drag.trailing = None;
+        let send = drag.throttle.flush(Instant::now());
+        let (node, divider) = (drag.node, drag.divider);
+        self.send_resize(node, divider, send, cx);
+    }
+
+    fn send_resize(
+        &self,
+        node: usize,
+        divider: Divider,
+        cells: Option<u16>,
+        cx: &mut Context<Self>,
+    ) {
+        if let (Some(cells), Some(target), Some(entry)) =
+            (cells, divider.resize, self.nodes.get(node))
+        {
             entry.node.update(cx, |node, _| {
-                node.resize_pane(divider.before, divider.vertical, cells)
+                node.resize_pane(target.pane, divider.vertical, cells)
             });
         }
     }
@@ -820,18 +873,16 @@ impl Workspace {
                     .top(gap.origin.y)
                     .w(gap.size.width)
                     .h(gap.size.height)
-                    .cursor(if divider.vertical {
-                        CursorStyle::ResizeLeftRight
-                    } else {
-                        CursorStyle::ResizeUpDown
+                    // A divider no single pane can move is drawn, not dragged.
+                    .when(divider.resize.is_some(), |d| {
+                        d.cursor(resize_cursor(&divider)).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                ws.start_drag(node, divider, e.position, cell, cx);
+                            }),
+                        )
                     })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
-                            cx.stop_propagation();
-                            ws.start_drag(node, divider, e.position, cell, cx);
-                        }),
-                    )
                     .child(line)
             })
             .collect();
@@ -848,9 +899,14 @@ impl Workspace {
     /// button is released.
     fn drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
+        let cursor = self.drag.as_ref().map(|d| resize_cursor(&d.divider));
         canvas(
             |_, _, _| {},
             move |_, (), window, _| {
+                // Over panes and off the divider too, until release.
+                if let Some(cursor) = cursor {
+                    window.set_window_cursor_style(cursor);
+                }
                 let on_move = this.clone();
                 window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
                     if phase == DispatchPhase::Bubble {

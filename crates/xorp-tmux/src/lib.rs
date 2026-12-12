@@ -13,7 +13,7 @@ pub use command::{
     pane_modes, quote, refresh_client_size, resize_pane, select_pane, send_keys,
     set_window_size_latest, split_window,
 };
-pub use layout::{Divider, LayoutError, LayoutNode, Rect, parse_layout};
+pub use layout::{Divider, LayoutError, LayoutNode, Rect, ResizeTarget, parse_layout};
 
 pub use protocol::{
     Line, LineSplitter, Notification, PaneId, ParseError, SessionId, WindowId, parse_line,

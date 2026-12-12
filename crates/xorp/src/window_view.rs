@@ -103,10 +103,12 @@ pub fn neighbor(layout: &LayoutNode, from: PaneId, dir: Direction) -> Option<Pan
         .map(|(_, _, p)| p)
 }
 
-/// The new size of `divider.before` after dragging the divider by
-/// `delta_px` (along x for a vertical divider, y for a horizontal one),
-/// rounded to whole cells and at least 1.
-pub fn drag_to_cells(divider: &Divider, delta_px: Pixels, cell: CellMetrics) -> u16 {
+/// The size to send for the divider's resize target (see
+/// [`xorp_tmux::ResizeTarget`]) after dragging the divider by `delta_px`
+/// (along x for a vertical divider, y for a horizontal one): rounded to
+/// whole cells, at least 1. `None` if no pane can move the divider.
+pub fn drag_to_cells(divider: &Divider, delta_px: Pixels, cell: CellMetrics) -> Option<u16> {
+    let target = divider.resize?;
     let unit = if divider.vertical {
         cell.width
     } else {
@@ -117,8 +119,9 @@ pub fn drag_to_cells(divider: &Divider, delta_px: Pixels, cell: CellMetrics) -> 
     } else {
         0.
     };
-    let size = f64::from(divider.before_size) + f64::from(cells);
-    size.clamp(1., f64::from(u16::MAX)) as u16
+    let moved = if target.after { -cells } else { cells };
+    let size = f64::from(target.current) + f64::from(moved);
+    Some(size.clamp(1., f64::from(u16::MAX)) as u16)
 }
 
 /// The pane in `candidates` closest to `rect` (a closed pane's last rect),
@@ -141,34 +144,75 @@ pub fn closest_pane(rect: Rect, candidates: &[(PaneId, Rect)]) -> Option<PaneId>
 pub const RESIZE_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Paces a divider drag's `resize-pane` commands: at most one per
-/// [`RESIZE_INTERVAL`] while moving, and the final size on release.
-#[derive(Debug, Default)]
+/// [`RESIZE_INTERVAL`] while moving. A size held back is sent once the
+/// interval is up ([`ResizeThrottle::flush`], on a timer) or on release.
+/// Never sends the size tmux already has, so a click without a drag sends
+/// nothing (and cannot undo another client's resize).
+#[derive(Debug)]
 pub struct ResizeThrottle {
-    last: Option<(Instant, u16)>,
+    /// The size tmux has, or will once the last command lands.
+    sent: u16,
+    last_sent_at: Option<Instant>,
+    pending: Option<u16>,
 }
 
 impl ResizeThrottle {
-    /// The size to send now for a move to `cells`, if any.
-    pub fn on_move(&mut self, now: Instant, cells: u16) -> Option<u16> {
-        match self.last {
-            Some((_, sent)) if sent == cells => None,
-            Some((at, _)) if now.saturating_duration_since(at) < RESIZE_INTERVAL => None,
-            _ => {
-                self.last = Some((now, cells));
-                Some(cells)
-            }
+    /// For a target whose size is `current` now.
+    pub fn new(current: u16) -> Self {
+        Self {
+            sent: current,
+            last_sent_at: None,
+            pending: None,
         }
     }
 
-    /// The size to send on release, unless it was the last one sent.
-    pub fn on_release(&mut self, now: Instant, cells: u16) -> Option<u16> {
-        match self.last {
-            Some((_, sent)) if sent == cells => None,
-            _ => {
-                self.last = Some((now, cells));
-                Some(cells)
-            }
+    /// The size to send now for a move to `cells`, if any; else it may be
+    /// held back for [`ResizeThrottle::flush`].
+    pub fn on_move(&mut self, now: Instant, cells: u16) -> Option<u16> {
+        if cells == self.sent {
+            self.pending = None;
+            return None;
         }
+        if self.due_in(now) > Duration::ZERO {
+            self.pending = Some(cells);
+            return None;
+        }
+        self.send(now, cells)
+    }
+
+    /// How long until the held-back size may go, if one is held back.
+    pub fn pending_due_in(&self, now: Instant) -> Option<Duration> {
+        self.pending.map(|_| self.due_in(now))
+    }
+
+    /// The held-back size, once its interval is up.
+    pub fn flush(&mut self, now: Instant) -> Option<u16> {
+        let cells = self.pending?;
+        if self.due_in(now) > Duration::ZERO {
+            return None;
+        }
+        self.send(now, cells)
+    }
+
+    /// The size to send on release, unless tmux has it already.
+    pub fn on_release(&mut self, now: Instant, cells: u16) -> Option<u16> {
+        self.pending = None;
+        (cells != self.sent)
+            .then(|| self.send(now, cells))
+            .flatten()
+    }
+
+    fn due_in(&self, now: Instant) -> Duration {
+        self.last_sent_at.map_or(Duration::ZERO, |at| {
+            RESIZE_INTERVAL.saturating_sub(now.saturating_duration_since(at))
+        })
+    }
+
+    fn send(&mut self, now: Instant, cells: u16) -> Option<u16> {
+        self.sent = cells;
+        self.last_sent_at = Some(now);
+        self.pending = None;
+        Some(cells)
     }
 }
 
@@ -244,6 +288,15 @@ mod tests {
         let row = parse_layout("80x24,0,0{26x24,0,0,0,26x24,27,0,1,26x24,54,0,2}").unwrap();
         assert_eq!(neighbor(&row, PaneId(0), Direction::Right), Some(PaneId(1)));
         assert_eq!(neighbor(&row, PaneId(2), Direction::Left), Some(PaneId(1)));
+        // Nearest wins even with less overlap: right of 0 (rows 0-11), 3 is
+        // 1 column away overlapping 8 rows, 2 is 21 away overlapping 12.
+        let l = parse_layout(
+            "80x24,0,0{20x24,0,0[20x12,0,0,0,20x11,0,13,4],19x24,21,0[19x3,21,0,1,19x20,21,4,3],39x24,41,0,2}",
+        )
+        .unwrap();
+        assert_eq!(neighbor(&l, PaneId(0), Direction::Right), Some(PaneId(3)));
+        assert_eq!(neighbor(&l, PaneId(3), Direction::Left), Some(PaneId(4)));
+        assert_eq!(neighbor(&l, PaneId(1), Direction::Right), Some(PaneId(2)));
     }
 
     #[test]
@@ -264,17 +317,40 @@ mod tests {
     fn drag_rounds_to_cells_and_clamps_min_1() {
         let d = three().dividers();
         let (v, h) = (&d[0], &d[1]);
-        assert!(v.vertical && v.before == PaneId(0) && v.before_size == 40);
-        assert!(!h.vertical && h.before == PaneId(1) && h.before_size == 13);
-        assert_eq!(drag_to_cells(v, px(0.), CELL), 40);
-        assert_eq!(drag_to_cells(v, px(3.9), CELL), 40);
-        assert_eq!(drag_to_cells(v, px(4.1), CELL), 41);
-        assert_eq!(drag_to_cells(v, px(-20.), CELL), 37);
-        assert_eq!(drag_to_cells(h, px(17.), CELL), 14);
-        assert_eq!(drag_to_cells(h, px(-25.), CELL), 11);
-        assert_eq!(drag_to_cells(v, px(-10_000.), CELL), 1);
-        assert_eq!(drag_to_cells(h, px(-208.), CELL), 1);
-        assert_eq!(drag_to_cells(v, px(1e9), CELL), u16::MAX);
+        let (tv, th) = (v.resize.unwrap(), h.resize.unwrap());
+        assert!(v.vertical && tv.pane == PaneId(0) && tv.current == 40 && !tv.after);
+        assert!(!h.vertical && th.pane == PaneId(1) && th.current == 13 && !th.after);
+        let drag = |d, px_| drag_to_cells(d, px_, CELL).unwrap();
+        assert_eq!(drag(v, px(0.)), 40);
+        assert_eq!(drag(v, px(3.9)), 40);
+        assert_eq!(drag(v, px(4.1)), 41);
+        assert_eq!(drag(v, px(-20.)), 37);
+        assert_eq!(drag(h, px(17.)), 14);
+        assert_eq!(drag(h, px(-25.)), 11);
+        assert_eq!(drag(v, px(-10_000.)), 1);
+        assert_eq!(drag(h, px(-208.)), 1);
+        assert_eq!(drag(v, px(1e9)), u16::MAX);
+    }
+
+    #[test]
+    fn drag_through_the_cell_after_runs_backwards() {
+        // {{0,3},1}: the outer divider is moved by sizing 1 (after it).
+        let l =
+            parse_layout("80x24,0,0{40x24,0,0{20x24,0,0,0,19x24,21,0,3},39x24,41,0,1}").unwrap();
+        let outer = l.dividers()[0];
+        assert_eq!(
+            outer.resize.map(|t| (t.pane, t.after)),
+            Some((PaneId(1), true))
+        );
+        assert_eq!(drag_to_cells(&outer, px(0.), CELL), Some(39));
+        assert_eq!(drag_to_cells(&outer, px(16.), CELL), Some(37));
+        assert_eq!(drag_to_cells(&outer, px(-24.), CELL), Some(42));
+        let none = parse_layout(
+            "11x10,0,0{5x10,0,0{2x10,0,0,1,2x10,3,0,2},5x10,6,0{2x10,6,0,3,2x10,9,0,4}}",
+        )
+        .unwrap()
+        .dividers()[0];
+        assert_eq!(drag_to_cells(&none, px(16.), CELL), None);
     }
 
     #[test]
@@ -295,7 +371,7 @@ mod tests {
     fn throttle_sends_at_most_every_50ms_and_the_final_size() {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
-        let mut t = ResizeThrottle::default();
+        let mut t = ResizeThrottle::new(40);
         assert_eq!(t.on_move(ms(0), 41), Some(41));
         assert_eq!(t.on_move(ms(10), 42), None);
         assert_eq!(t.on_move(ms(49), 43), None);
@@ -304,10 +380,37 @@ mod tests {
         assert_eq!(t.on_move(ms(201), 44), Some(44));
         assert_eq!(t.on_move(ms(210), 45), None);
         assert_eq!(t.on_release(ms(220), 45), Some(45));
-        let mut t = ResizeThrottle::default();
+        let mut t = ResizeThrottle::new(40);
         assert_eq!(t.on_move(ms(0), 41), Some(41));
         assert_eq!(t.on_release(ms(5), 41), None, "already sent");
-        let mut t = ResizeThrottle::default();
-        assert_eq!(t.on_release(ms(0), 40), Some(40));
+        assert_eq!(t.on_release(ms(6), 40), Some(40), "dragged back");
+    }
+
+    #[test]
+    fn throttle_click_without_drag_sends_nothing() {
+        let t0 = Instant::now();
+        let mut t = ResizeThrottle::new(40);
+        assert_eq!(t.on_move(t0, 40), None);
+        assert_eq!(t.on_release(t0, 40), None);
+    }
+
+    #[test]
+    fn throttle_flushes_the_held_back_size_after_the_interval() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let mut t = ResizeThrottle::new(40);
+        assert_eq!(t.pending_due_in(ms(0)), None);
+        assert_eq!(t.on_move(ms(0), 41), Some(41));
+        assert_eq!(t.on_move(ms(20), 44), None);
+        assert_eq!(t.pending_due_in(ms(20)), Some(Duration::from_millis(30)));
+        assert_eq!(t.flush(ms(49)), None, "too early");
+        assert_eq!(t.flush(ms(50)), Some(44));
+        assert_eq!(t.pending_due_in(ms(50)), None);
+        assert_eq!(t.flush(ms(200)), None, "nothing held back");
+        // Moving back to the size tmux has drops the held-back one.
+        assert_eq!(t.on_move(ms(60), 45), None);
+        assert_eq!(t.on_move(ms(70), 44), None);
+        assert_eq!(t.flush(ms(200)), None);
+        assert_eq!(t.on_release(ms(210), 44), None);
     }
 }

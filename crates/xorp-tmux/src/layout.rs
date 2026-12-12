@@ -35,10 +35,26 @@ pub struct Divider {
     pub at: u16,
     pub from: u16,
     pub to: u16,
-    /// Resize target: the pane left of / above the divider.
-    pub before: PaneId,
-    /// `before`'s current width (vertical divider) or height, in cells.
-    pub before_size: u16,
+    /// How `resize-pane` moves this divider; `None` if no single pane can.
+    pub resize: Option<ResizeTarget>,
+}
+
+/// `resize-pane -t {pane} -x/-y N` sets the width (vertical divider) or
+/// height of the layout cell on one side of the divider to N.
+///
+/// tmux resizes the child, of the pane's nearest ancestor split the same
+/// way, that holds the pane; if that child is the last one, the border
+/// before it moves, else the one after it. So a pane inside a same-axis
+/// nested split (`{{A,B},C}`) moves its inner border, and the outer one is
+/// reached through the cell after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResizeTarget {
+    pub pane: PaneId,
+    /// The size of the cell that N replaces, in cells, as laid out now.
+    pub current: u16,
+    /// The cell is after the divider (right of or below it): moving the
+    /// divider toward it shrinks it.
+    pub after: bool,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -212,6 +228,20 @@ impl LayoutNode {
         out
     }
 
+    /// A pane in this cell whose nearest ancestor split along `vertical`'s
+    /// axis (`Row` for a vertical divider) is this cell's parent: one not
+    /// inside a split of that kind within this cell.
+    fn resizable_pane(&self, vertical: bool) -> Option<PaneId> {
+        match self {
+            LayoutNode::Pane { pane, .. } => Some(*pane),
+            LayoutNode::Row { .. } if vertical => None,
+            LayoutNode::Column { .. } if !vertical => None,
+            LayoutNode::Row { children, .. } | LayoutNode::Column { children, .. } => {
+                children.iter().find_map(|c| c.resizable_pane(vertical))
+            }
+        }
+    }
+
     fn collect_dividers(&self, out: &mut Vec<Divider>) {
         let (rect, children, vertical) = match self {
             LayoutNode::Pane { .. } => return,
@@ -225,25 +255,34 @@ impl LayoutNode {
             } else {
                 (prev.y + prev.height, rect.x, rect.x + rect.width)
             };
-            let panes = pair[0].panes();
-            let touches = |r: &Rect| {
-                if vertical {
-                    r.x + r.width == at
-                } else {
-                    r.y + r.height == at
-                }
+            let extent = |n: &LayoutNode| {
+                let r = n.rect();
+                if vertical { r.width } else { r.height }
             };
-            let before = panes.iter().find(|(_, r)| touches(r)).or(panes.last());
-            if let Some(&(before, r)) = before {
-                out.push(Divider {
-                    vertical,
-                    at,
-                    from,
-                    to,
-                    before,
-                    before_size: if vertical { r.width } else { r.height },
+            let last = children.last().map(|c| std::ptr::eq(c, &pair[1])) == Some(true);
+            let resize = pair[0]
+                .resizable_pane(vertical)
+                .map(|pane| ResizeTarget {
+                    pane,
+                    current: extent(&pair[0]),
+                    after: false,
+                })
+                .or_else(|| {
+                    last.then(|| pair[1].resizable_pane(vertical))
+                        .flatten()
+                        .map(|pane| ResizeTarget {
+                            pane,
+                            current: extent(&pair[1]),
+                            after: true,
+                        })
                 });
-            }
+            out.push(Divider {
+                vertical,
+                at,
+                from,
+                to,
+                resize,
+            });
         }
         for c in children {
             c.collect_dividers(out);

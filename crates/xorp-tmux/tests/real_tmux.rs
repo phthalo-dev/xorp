@@ -13,7 +13,10 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use xorp_tmux::{ClientEvent, ControlClient, PaneId, kill_pane, send_keys, split_window};
+use xorp_tmux::{
+    Axis, ClientEvent, ControlClient, Divider, LayoutNode, PaneId, kill_pane, resize_pane,
+    send_keys, split_window,
+};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -462,6 +465,83 @@ fn split_then_kill() {
         c.events.contains(&ClientEvent::PaneClosed(second))
     });
     assert_eq!(client.panes(), vec![first]);
+}
+
+impl Client {
+    fn layout(&self) -> LayoutNode {
+        self.control.windows()[0].layout.clone()
+    }
+
+    /// Splits `pane` and returns the new one.
+    fn split(&mut self, pane: PaneId, horizontal: bool) -> PaneId {
+        let before = self.panes();
+        self.send(&split_window(pane, horizontal));
+        self.wait_for("the split", TIMEOUT, |c| {
+            c.panes().len() == before.len() + 1
+        });
+        *self.panes().iter().find(|p| !before.contains(p)).unwrap()
+    }
+
+    /// Moves `d` to `at` through its resize target and waits for tmux's layout.
+    fn drag(&mut self, d: &Divider, at: u16) {
+        let target = d.resize.expect("a resize target");
+        let moved = i32::from(at) - i32::from(d.at);
+        let size = if target.after {
+            i32::from(target.current) - moved
+        } else {
+            i32::from(target.current) + moved
+        };
+        let axis = if d.vertical {
+            Axis::Width
+        } else {
+            Axis::Height
+        };
+        self.send(&resize_pane(target.pane, axis, size as u16));
+        let (vertical, from) = (d.vertical, d.from);
+        self.wait_for("the divider to move", TIMEOUT, |c| {
+            c.layout()
+                .dividers()
+                .iter()
+                .any(|x| x.vertical == vertical && x.from == from && x.at == at)
+        });
+    }
+}
+
+/// `{{A,B},C}` (kept nested by tmux after `{[{A,B},D],C}` loses D): each
+/// divider's resize target moves that divider.
+#[test]
+fn nested_divider_targets_move_their_border() {
+    let server = tmux_or_skip!();
+    let mut c = server.attach();
+    let a = c.first_pane();
+    c.split(a, true);
+    let d = c.split(a, false);
+    c.split(a, true);
+    c.send(&kill_pane(d));
+    c.wait_for("{{A,B},C}", TIMEOUT, |c| {
+        matches!(c.layout(), LayoutNode::Row { ref children, .. }
+            if matches!(children[0], LayoutNode::Row { .. }))
+    });
+    let layout = c.layout();
+    let outer = layout.dividers()[0];
+    let inner = layout.dividers()[1];
+    assert!(outer.resize.unwrap().after, "{layout:?}");
+    c.drag(&outer, outer.at + 5);
+    // The outer move rescales the inner row; drag its divider as it is now.
+    let inner_now = c
+        .layout()
+        .dividers()
+        .into_iter()
+        .find(|x| x.at != outer.at + 5)
+        .unwrap_or_else(|| panic!("inner divider in {:?}", c.layout()));
+    assert!(!inner.resize.unwrap().after);
+    c.drag(&inner_now, inner_now.at - 3);
+    assert_eq!(
+        c.layout().dividers()[0].at,
+        outer.at + 5,
+        "outer stayed: {:?}",
+        c.layout()
+    );
 }
 
 #[test]
