@@ -18,6 +18,8 @@ pub const TEXT_INPUT_CONTEXT: &str = "TextInput";
 pub const HOST_KEY_PROMPT_CONTEXT: &str = "HostKeyPrompt";
 /// Key context of the workspace: the whole window once it holds a node.
 pub const WORKSPACE_CONTEXT: &str = "Workspace";
+/// Key context of the add-server form.
+pub const ADD_SERVER_CONTEXT: &str = "AddServer";
 /// Key context of the container picker overlay.
 pub const CONTAINER_PICKER_CONTEXT: &str = "ContainerPicker";
 
@@ -61,7 +63,7 @@ actions!(
         SelectTab7,
         SelectTab8,
         SelectTab9,
-        AddNode,
+        AddServer,
         ContainerShell,
     ]
 );
@@ -93,6 +95,8 @@ actions!(
 
 actions!(host_key_prompt, [CancelPrompt, FocusNext, FocusPrev]);
 
+actions!(add_server, [SubmitServer, CancelServer]);
+
 pub fn bind_keys(cx: &mut App) {
     let terminal = Some(TERMINAL_CONTEXT);
     let find_bar = Some(TERMINAL_FIND_PREDICATE);
@@ -101,6 +105,7 @@ pub fn bind_keys(cx: &mut App) {
     let prompt = Some(HOST_KEY_PROMPT_CONTEXT);
     let workspace = Some(WORKSPACE_CONTEXT);
     let picker = Some(CONTAINER_PICKER_CONTEXT);
+    let add_server = Some(ADD_SERVER_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
@@ -112,9 +117,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-pageup", ScrollPageUp, terminal),
         KeyBinding::new("shift-pagedown", ScrollPageDown, terminal),
         // Workspace bindings apply wherever focus is inside the window: a
-        // pane, a status tab or the add-node overlay.
+        // pane, a status tab or an overlay.
         KeyBinding::new("cmd-r", Reconnect, workspace),
-        KeyBinding::new("cmd-shift-n", AddNode, workspace),
+        KeyBinding::new("cmd-shift-n", AddServer, workspace),
         KeyBinding::new("cmd-t", NewTab, workspace),
         KeyBinding::new("cmd-w", ClosePane, workspace),
         KeyBinding::new("cmd-d", SplitRight, workspace),
@@ -161,6 +166,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", PickerClose, picker),
         KeyBinding::new("enter", Submit, connect),
         KeyBinding::new("escape", CancelConnect, connect),
+        // The certificate prompt is outside this context, like the host key
+        // prompt is outside Connect's.
+        KeyBinding::new("enter", SubmitServer, add_server),
+        KeyBinding::new("escape", CancelServer, add_server),
+        KeyBinding::new("tab", FocusNext, add_server),
+        KeyBinding::new("shift-tab", FocusPrev, add_server),
         // The prompt is outside the Connect and Terminal contexts and binds no Enter:
         // trusting takes a click, or Tab to the button and Enter/Space on it.
         KeyBinding::new("escape", CancelPrompt, prompt),

@@ -1,8 +1,12 @@
-//! `Workspace`: the window's root. With no node it is the connect view,
-//! full-window, as in M1. With nodes it is a tab bar across them (tmux
-//! windows as `{host}: {name}`, a plain shell or a status tab as `{host}`)
-//! over the active tab's body, and ⌘⇧N opens the connect view as a centered
-//! overlay (Esc closes it).
+//! `Workspace`: the window's root. With no node and no Proxmox server it is
+//! the add-server form, full-window; its `SSH only…` link switches to the
+//! SSH connect view and that view's `Proxmox server…` link back. With
+//! servers but no node it is an empty content area. With nodes it is a tab
+//! bar across them (tmux windows as `{host}: {name}`, a plain shell or a
+//! status tab as `{host}`) over the active tab's body. ⌘⇧N opens the
+//! add-server form as a centered overlay (Esc closes it); a plain shell's
+//! "back to connect" and a host-key reconnect open the connect view there,
+//! prefilled. One overlay at a time.
 //!
 //! Nodes stay in the order they were added; a tab's `node` is its index.
 //! Closing a node drops it, which detaches: the tmux session lives on.
@@ -12,7 +16,7 @@
 //! on launch: each restored node shows its status tab ("Connecting to …")
 //! and connects in the background, all at once. One that fails says why
 //! there, with Reconnect and Remove; one stopped by its host key reconnects
-//! through the add-node overlay, whose prompt confirms it.
+//! through the connect overlay, whose prompt confirms it.
 //!
 //! The content area below the tab bar is measured at layout, in cells, and
 //! every node's tmux client is sized to it (`set_client_size`) whenever it
@@ -44,12 +48,13 @@ use xorp_ssh::{HostSpec, SshConnection};
 use xorp_terminal::TermSize;
 use xorp_tmux::{Divider, PaneId, Rect, WindowId};
 
-use crate::connect_view::{AlreadyOpen, ConnectView, OnConnected};
+use crate::add_server::{AddServer, AddServerEvent};
+use crate::connect_view::{AlreadyOpen, ConnectView, OnConnected, SwitchToAddServer};
 use crate::container_picker::{Container, ContainerPicker, PickerEvent};
 use crate::keymap::{
-    AddNode, CancelConnect, ClosePane, ContainerShell, FocusDown, FocusLeft, FocusRight, FocusUp,
-    NewTab, NextTab, PrevTab, Reconnect, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
-    SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight,
+    AddServer as AddServerAction, CancelConnect, ClosePane, ContainerShell, FocusDown, FocusLeft,
+    FocusRight, FocusUp, NewTab, NextTab, PrevTab, Reconnect, SelectTab1, SelectTab2, SelectTab3,
+    SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight,
     WORKSPACE_CONTEXT,
 };
 use crate::node::{NodeEvent, NodeSession, NodeState};
@@ -70,6 +75,9 @@ use crate::window_view::{
 pub const APP_TITLE: &str = "Xorp";
 const OVERLAY_WIDTH: f32 = 620.;
 const OVERLAY_HEIGHT: f32 = 500.;
+const ADD_SERVER_HEIGHT: f32 = 600.;
+/// The empty content area's text, with servers but no node open.
+const EMPTY_TEXT: &str = "Press ⌘⇧N to add a server";
 const PICKER_HEIGHT: f32 = 480.;
 /// The focused pane's outline, over the cursor color, when a window is split.
 const FOCUS_BORDER_ALPHA: f32 = 0.45;
@@ -104,13 +112,41 @@ struct NodeEntry {
     _plain_events: Option<Subscription>,
 }
 
+/// The one open form, full-window or as an overlay.
+enum Overlay {
+    Connect {
+        view: Entity<ConnectView>,
+        _events: Subscription,
+    },
+    AddServer {
+        view: Entity<AddServer>,
+        _events: Subscription,
+    },
+}
+
+impl Overlay {
+    fn view(&self) -> gpui::AnyView {
+        match self {
+            Overlay::Connect { view, .. } => view.clone().into(),
+            Overlay::AddServer { view, .. } => view.clone().into(),
+        }
+    }
+
+    fn height(&self) -> f32 {
+        match self {
+            Overlay::Connect { .. } => OVERLAY_HEIGHT,
+            Overlay::AddServer { .. } => ADD_SERVER_HEIGHT,
+        }
+    }
+}
+
 pub struct Workspace {
     nodes: Vec<NodeEntry>,
     order: Vec<TabKey>,
     /// Index into `order`.
     active: Option<usize>,
-    /// Full-window with no nodes, else the add-node overlay while open.
-    connect: Option<Entity<ConnectView>>,
+    /// Full-window with no nodes and no servers, else the open overlay.
+    overlay: Option<Overlay>,
     /// The status body's, so a status tab can hold keyboard focus.
     status_focus: FocusHandle,
     /// What focus was last moved to; focus moves again only when the active
@@ -120,12 +156,13 @@ pub struct Workspace {
     content_size: Option<TermSize>,
     /// The divider being dragged, if any.
     drag: Option<DividerDrag>,
-    /// The container picker overlay. Never open with `connect` (one overlay
+    /// The container picker overlay. Never open with `overlay` (one overlay
     /// at a time).
     picker: Option<PickerState>,
     theme: TerminalTheme,
     /// The configured Proxmox servers, polled while the app runs.
     servers: Entity<Servers>,
+    _servers_observe: Option<Subscription>,
 }
 
 /// The open container picker and the node it lists.
@@ -157,15 +194,15 @@ fn resize_cursor(divider: &Divider) -> CursorStyle {
 }
 
 impl Workspace {
-    /// Reopens the nodes saved as open; with none, the full-window connect
-    /// view.
+    /// Reopens the nodes saved as open; with none and no servers, the
+    /// full-window add-server form.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         window.set_window_title(APP_TITLE);
         let mut ws = Self {
             nodes: Vec::new(),
             order: Vec::new(),
             active: None,
-            connect: None,
+            overlay: None,
             status_focus: cx.focus_handle(),
             last_target: None,
             content_size: None,
@@ -173,7 +210,15 @@ impl Workspace {
             picker: None,
             theme: TerminalTheme::default_dark(),
             servers: cx.new(|cx| Servers::new(settings::settings_path(), secret_store(), cx)),
+            _servers_observe: None,
         };
+        // The last server removed with no node open: the full-window form.
+        ws._servers_observe = Some(cx.observe_in(&ws.servers, window, |ws, _, window, cx| {
+            if ws.full_window(cx) && ws.overlay.is_none() {
+                ws.overlay = Some(ws.add_server_view(window, cx));
+            }
+            cx.notify();
+        }));
         let restore = settings::settings_path()
             .map(|path| settings::Settings::load_or_default(&path).open_nodes)
             .unwrap_or_default();
@@ -181,7 +226,11 @@ impl Workspace {
         let mut deduped = settings::Settings::default();
         deduped.set_open_nodes(&restore);
         if deduped.open_nodes.is_empty() {
-            ws.connect = Some(Self::connect_view(None, window, cx));
+            if ws.full_window(cx) {
+                ws.overlay = Some(ws.add_server_view(window, cx));
+            } else {
+                window.focus(&ws.status_focus, cx);
+            }
         } else {
             for entry in deduped.open_nodes {
                 // Tree nodes are restored once the sidebar exists.
@@ -197,11 +246,44 @@ impl Workspace {
         ws
     }
 
-    fn connect_view(
-        host: Option<&str>,
+    /// No node and no server: the form fills the window and can't be closed.
+    fn full_window(&self, cx: &App) -> bool {
+        self.nodes.is_empty() && self.servers.read(cx).iter().next().is_none()
+    }
+
+    fn add_server_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Overlay {
+        let servers = self.servers.clone();
+        let view = cx.new(|cx| AddServer::new(servers, None, window, cx));
+        let subscription = cx.subscribe_in(&view, window, Self::on_add_server_event);
+        Overlay::AddServer {
+            view,
+            _events: subscription,
+        }
+    }
+
+    fn on_add_server_event(
+        &mut self,
+        _: &Entity<AddServer>,
+        event: &AddServerEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Entity<ConnectView> {
+    ) {
+        match event {
+            AddServerEvent::Added(_) => {
+                self.overlay = None;
+                self.last_target = None;
+                self.focus_active(true, window, cx);
+                cx.notify();
+            }
+            AddServerEvent::SshOnly => {
+                self.overlay = Some(Self::connect_view(None, window, cx));
+                cx.notify();
+            }
+            AddServerEvent::Cancel => self.close_overlay(window, cx),
+        }
+    }
+
+    fn connect_view(host: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Overlay {
         let this = cx.weak_entity();
         let on_connected: OnConnected = Box::new(move |host, spec, connection, window, cx| {
             let _ = this.update(cx, |ws, cx| ws.add_node(host, spec, connection, window, cx));
@@ -219,7 +301,14 @@ impl Workspace {
         if let Some(host) = host {
             view.update(cx, |view, cx| view.set_host(host, window, cx));
         }
-        view
+        let subscription =
+            cx.subscribe_in(&view, window, |ws, _, _: &SwitchToAddServer, window, cx| {
+                ws.open_add_server(window, cx);
+            });
+        Overlay::Connect {
+            view,
+            _events: subscription,
+        }
     }
 
     // ---- nodes ----
@@ -241,7 +330,7 @@ impl Workspace {
             self.nodes[index]
                 .node
                 .update(cx, |node, cx| node.adopt(spec, connection, window, cx));
-            self.connect = None;
+            self.overlay = None;
             self.last_target = None;
             self.activate_node(index, window, cx);
             return;
@@ -253,7 +342,7 @@ impl Workspace {
         let node = cx.new(|cx| NodeSession::connect(host, spec, connection, window, cx));
         self.push_node(node, window, cx);
         let index = self.nodes.len() - 1;
-        self.connect = None;
+        self.overlay = None;
         self.rebuild(Some, window, cx);
         self.activate_node(index, window, cx);
         self.save_open_nodes(cx);
@@ -324,14 +413,15 @@ impl Workspace {
         else {
             return false;
         };
-        self.connect = None;
+        self.overlay = None;
         self.last_target = None;
         self.activate_node(index, window, cx);
         true
     }
 
     /// Drops the node (detaching it) and forgets it for the next launch.
-    /// With none left, the full-window connect view returns.
+    /// With none left and no servers, the full-window add-server form
+    /// returns.
     fn remove_node(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.nodes.len() {
             return;
@@ -342,9 +432,15 @@ impl Workspace {
         // Its node numbers may have shifted.
         self.picker = None;
         self.rebuild(|key| without_node(key, index), window, cx);
-        if self.nodes.is_empty() && self.connect.is_none() {
-            self.connect = Some(Self::connect_view(None, window, cx));
+        if self.nodes.is_empty() {
             window.set_window_title(APP_TITLE);
+            if self.overlay.is_none() {
+                if self.full_window(cx) {
+                    self.overlay = Some(self.add_server_view(window, cx));
+                } else {
+                    self.focus_active(true, window, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -491,7 +587,7 @@ impl Workspace {
     }
 
     /// A disconnected plain shell asked to go back to connect: drop its node
-    /// and open the add-node overlay with its host.
+    /// and open the connect overlay with its host.
     fn on_plain_event(
         &mut self,
         shell: &Entity<PlainShell>,
@@ -507,7 +603,7 @@ impl Workspace {
         if let Some(index) = index {
             self.remove_node(index, window, cx);
         }
-        self.open_overlay(Some(host), window, cx);
+        self.open_connect(Some(host), window, cx);
     }
 
     // ---- tabs ----
@@ -625,13 +721,16 @@ impl Workspace {
             })
     }
 
-    /// Where keyboard focus belongs; `None` while the overlay is open (it
-    /// keeps its own) or with no tab.
+    /// Where keyboard focus belongs; `None` while an overlay is open (it
+    /// keeps its own). With no tab, the empty content area.
     fn focus_target(&self, cx: &App) -> Option<FocusHandle> {
-        if self.connect.is_some() || self.picker.is_some() {
+        if self.overlay.is_some() || self.picker.is_some() {
             return None;
         }
-        let handle = match self.active_key()? {
+        let Some(key) = self.active_key() else {
+            return Some(self.status_focus.clone());
+        };
+        let handle = match key {
             TabKey::Window { node, window } => self
                 .focused_pane(node, window, cx)
                 .map(|(_, pane)| pane.focus_handle(cx)),
@@ -673,29 +772,44 @@ impl Workspace {
 
     // ---- overlay ----
 
-    fn open_overlay(&mut self, host: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+    /// The SSH connect view, with `host` in its input if given.
+    fn open_connect(&mut self, host: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
-        match (&self.connect, host) {
+        match (&self.overlay, host) {
             // Never pull focus off an open host key prompt.
-            (Some(view), None) => view.update(cx, |view, cx| {
+            (Some(Overlay::Connect { view, .. }), None) => view.update(cx, |view, cx| {
                 if !view.showing_prompt() {
                     view.focus_input(window, cx);
                 }
             }),
-            (Some(view), Some(host)) => {
+            (Some(Overlay::Connect { view, .. }), Some(host)) => {
                 view.update(cx, |view, cx| view.set_host(host, window, cx));
             }
-            (None, _) => self.connect = Some(Self::connect_view(host, window, cx)),
+            _ => self.overlay = Some(Self::connect_view(host, window, cx)),
+        }
+        self.last_target = None;
+        cx.notify();
+    }
+
+    /// The add-server form. An open host key prompt keeps the connect view.
+    fn open_add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None;
+        match &self.overlay {
+            Some(Overlay::AddServer { view, .. }) => {
+                view.update(cx, |view, cx| view.focus_form(window, cx));
+            }
+            Some(Overlay::Connect { view, .. }) if view.read(cx).showing_prompt() => {}
+            _ => self.overlay = Some(self.add_server_view(window, cx)),
         }
         self.last_target = None;
         cx.notify();
     }
 
     fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.nodes.is_empty() || self.connect.is_none() {
+        if self.full_window(cx) || self.overlay.is_none() {
             return;
         }
-        self.connect = None;
+        self.overlay = None;
         self.focus_active(true, window, cx);
         cx.notify();
     }
@@ -704,12 +818,18 @@ impl Workspace {
 
     /// Tab and pane actions are inert while an overlay is open.
     fn tabs_live(&self) -> bool {
-        self.connect.is_none() && self.picker.is_none() && !self.nodes.is_empty()
+        self.overlay.is_none() && self.picker.is_none() && !self.nodes.is_empty()
     }
 
-    fn add_node_action(&mut self, _: &AddNode, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.nodes.is_empty() && self.picker.is_none() {
-            self.open_overlay(None, window, cx);
+    /// ⌘⇧N. Not over the container picker (one overlay at a time).
+    fn add_server_action(
+        &mut self,
+        _: &AddServerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.picker.is_none() {
+            self.open_add_server(window, cx);
         }
     }
 
@@ -1001,7 +1121,7 @@ impl Workspace {
     }
 
     /// Reconnects the node; one waiting on its host key goes through the
-    /// add-node overlay, prefilled, whose prompt confirms the key.
+    /// connect overlay, prefilled, whose prompt confirms the key.
     fn reconnect_node(&mut self, node: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(entry) = self.nodes.get(node) else {
             return;
@@ -1009,7 +1129,7 @@ impl Workspace {
         let session = entry.node.read(cx);
         if session.needs_trust() {
             let host = session.host.clone();
-            self.open_overlay(Some(&host), window, cx);
+            self.open_connect(Some(&host), window, cx);
         } else {
             entry.node.update(cx, |node, cx| node.reconnect(window, cx));
         }
@@ -1364,7 +1484,7 @@ impl Render for Workspace {
             .relative()
             .size_full()
             .key_context(WORKSPACE_CONTEXT)
-            .on_action(cx.listener(Self::add_node_action))
+            .on_action(cx.listener(Self::add_server_action))
             .on_action(cx.listener(Self::cancel_connect))
             .on_action(cx.listener(Self::container_shell))
             .on_action(cx.listener(Self::new_tab))
@@ -1393,8 +1513,23 @@ impl Render for Workspace {
             .text_color(self.theme.foreground)
             .text_size(px(14.));
 
+        if self.full_window(cx) {
+            return root.children(self.overlay.as_ref().map(Overlay::view));
+        }
         if self.nodes.is_empty() {
-            return root.children(self.connect.clone());
+            let empty = div()
+                .track_focus(&self.status_focus)
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(self.theme.ansi[8])
+                .child(EMPTY_TEXT);
+            return root.child(empty).children(
+                self.overlay
+                    .as_ref()
+                    .map(|o| self.overlay("form-overlay", o.height(), o.view())),
+            );
         }
 
         let tabs = self
@@ -1435,9 +1570,9 @@ impl Render for Workspace {
             .child(tab_bar)
             .child(content)
             .children(
-                self.connect
-                    .clone()
-                    .map(|view| self.overlay("add-node-overlay", OVERLAY_HEIGHT, view)),
+                self.overlay
+                    .as_ref()
+                    .map(|o| self.overlay("form-overlay", o.height(), o.view())),
             )
             .children(
                 self.picker.as_ref().map(|p| {

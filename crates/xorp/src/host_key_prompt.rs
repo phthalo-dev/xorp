@@ -1,6 +1,8 @@
 //! Modal asking whether to trust an unknown host key, and [`PendingTrust`],
 //! the one path from that modal to known_hosts, shared by the connect screen
-//! and the terminal's reconnect.
+//! and the terminal's reconnect. The same modal, with its own copy
+//! ([`HostKeyPrompt::certificate`]), asks whether to trust a Proxmox
+//! server's certificate.
 //!
 //! Focus starts on the dialog itself, not a button, and the dialog binds no
 //! Enter: trusting takes a click, or Tab to **Trust and Connect** and then
@@ -81,8 +83,12 @@ pub enum PromptEvent {
 }
 
 pub struct HostKeyPrompt {
-    host: SharedString,
+    title: SharedString,
+    message: SharedString,
+    fingerprint_label: SharedString,
     fingerprint: SharedString,
+    note: SharedString,
+    trust_label: SharedString,
     focus_handle: FocusHandle,
     trust_focus: FocusHandle,
     cancel_focus: FocusHandle,
@@ -91,10 +97,31 @@ pub struct HostKeyPrompt {
 impl EventEmitter<PromptEvent> for HostKeyPrompt {}
 
 impl HostKeyPrompt {
+    /// For an unknown SSH host key.
     pub fn new(host: &str, fingerprint: &str, cx: &mut Context<Self>) -> Self {
         Self {
-            host: host.to_owned().into(),
+            title: "Unknown host key".into(),
+            message: format!("The authenticity of host {host} can't be established.").into(),
+            fingerprint_label: "Key fingerprint:".into(),
             fingerprint: fingerprint.to_owned().into(),
+            note: "Trusting adds this key to ~/.ssh/known_hosts.".into(),
+            trust_label: "Trust and Connect".into(),
+            focus_handle: cx.focus_handle(),
+            trust_focus: cx.focus_handle(),
+            cancel_focus: cx.focus_handle(),
+        }
+    }
+
+    /// For a Proxmox server's certificate the system doesn't trust.
+    pub fn certificate(host: &str, fingerprint: &str, cx: &mut Context<Self>) -> Self {
+        Self {
+            title: "Untrusted certificate".into(),
+            message: format!("{host} presented a certificate your Mac doesn't trust.").into(),
+            fingerprint_label: "SHA-256".into(),
+            fingerprint: two_lines(fingerprint).into(),
+            note: "Trusting pins this certificate: Xorp will accept only it from this server."
+                .into(),
+            trust_label: "Trust".into(),
             focus_handle: cx.focus_handle(),
             trust_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
@@ -135,9 +162,18 @@ impl Focusable for HostKeyPrompt {
     }
 }
 
+/// A colon-hex fingerprint split after its 16th pair, so it fits the
+/// dialog.
+fn two_lines(fingerprint: &str) -> String {
+    match fingerprint.match_indices(':').nth(15) {
+        Some((i, _)) => format!("{}:\n{}", &fingerprint[..i], &fingerprint[i + 1..]),
+        None => fingerprint.to_owned(),
+    }
+}
+
 fn button(
     id: &'static str,
-    label: &'static str,
+    label: SharedString,
     focus: &FocusHandle,
     focused: bool,
     fill: Hsla,
@@ -163,7 +199,7 @@ impl Render for HostKeyPrompt {
         let mono = "Menlo";
         let trust = button(
             "trust-host-key",
-            "Trust and Connect",
+            self.trust_label.clone(),
             &self.trust_focus,
             self.trust_focus.is_focused(window),
             theme.ansi[4].opacity(0.45),
@@ -172,7 +208,7 @@ impl Render for HostKeyPrompt {
         .on_click(cx.listener(|_, _, _, cx| cx.emit(PromptEvent::Trust)));
         let cancel = button(
             "cancel-host-key",
-            "Cancel",
+            "Cancel".into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
             theme.selection,
@@ -212,25 +248,24 @@ impl Render for HostKeyPrompt {
                     .child(
                         div()
                             .font_weight(FontWeight::BOLD)
-                            .child("Unknown host key"),
+                            .child(self.title.clone()),
                     )
-                    .child(div().child(format!(
-                        "The authenticity of host {} can't be established.",
-                        self.host
-                    )))
+                    .child(div().child(self.message.clone()))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .gap(px(6.))
-                            .child("Key fingerprint:")
-                            .child(div().font_family(mono).child(self.fingerprint.clone())),
+                            .child(self.fingerprint_label.clone())
+                            .child(div().font_family(mono).flex().flex_col().children(
+                                self.fingerprint.lines().map(|l| div().child(l.to_owned())),
+                            )),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(theme.ansi[8])
-                            .child("Trusting adds this key to ~/.ssh/known_hosts."),
+                            .child(self.note.clone()),
                     )
                     .child(
                         div()
@@ -241,5 +276,21 @@ impl Render for HostKeyPrompt {
                             .child(trust),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::two_lines;
+
+    #[test]
+    fn certificate_fingerprint_splits_in_half() {
+        let fp = vec!["AB"; 32].join(":");
+        let split = two_lines(&fp);
+        let lines: Vec<&str> = split.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], format!("{}:", vec!["AB"; 16].join(":")));
+        assert_eq!(lines[1], vec!["AB"; 16].join(":"));
+        assert_eq!(two_lines("SHA256:abc"), "SHA256:abc");
     }
 }

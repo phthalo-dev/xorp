@@ -1,14 +1,15 @@
 //! The first screen: a host input, the recent hosts, inline errors, and the
 //! host key prompt. On success it hands the authenticated connection to
-//! `on_connected`; the node probes tmux and opens its own channel.
+//! `on_connected`; the node probes tmux and opens its own channel. Its
+//! `Proxmox server…` link asks for the add-server form instead.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Task, Window, div,
-    prelude::FluentBuilder, px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Task, Window, div, prelude::FluentBuilder, px,
 };
 use xorp_ssh::{HostSpec, SshConnection, SshError};
 
@@ -29,6 +30,10 @@ pub type OnConnected = Box<dyn Fn(String, HostSpec, SshConnection, &mut Window, 
 /// Called with the host as typed before connecting; `true` means the host is
 /// already open and was taken care of, so no connection is made.
 pub type AlreadyOpen = Box<dyn Fn(&str, &mut Window, &mut App) -> bool>;
+
+/// The `Proxmox server…` link was clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwitchToAddServer;
 
 enum State {
     Idle,
@@ -254,6 +259,8 @@ impl ConnectView {
     }
 }
 
+impl EventEmitter<SwitchToAddServer> for ConnectView {}
+
 impl Focusable for ConnectView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -337,7 +344,21 @@ impl Render for ConnectView {
                     .child(self.input.clone()),
             )
             .children(status)
-            .children(recent_list);
+            .children(recent_list)
+            .child(
+                div()
+                    .id("proxmox-server")
+                    .text_color(theme.ansi[12])
+                    .text_size(px(13.))
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .child("Proxmox server…")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if !view.busy() {
+                            cx.emit(SwitchToAddServer);
+                        }
+                    })),
+            );
 
         let prompt = match &self.state {
             State::Prompt(pending) => Some(pending.prompt()),

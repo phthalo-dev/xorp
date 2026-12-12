@@ -384,6 +384,11 @@ impl Servers {
         self.servers.iter()
     }
 
+    /// Where the secrets live. Blocking: read it off the UI thread.
+    pub fn secrets(&self) -> Arc<dyn SecretStore> {
+        self.secrets.clone()
+    }
+
     pub fn ssh_address(&self, server_id: &str, node: &str) -> Option<String> {
         let state = self.state(server_id)?;
         ssh_address(&state.config, &state.nodes, node)

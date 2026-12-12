@@ -9,12 +9,13 @@
 //! channel. If the host key is now unknown (say the user removed a changed
 //! key's line), the shared host key prompt opens over the terminal for
 //! exactly the presented key. "Back to connect" (⌘⇧N or the banner button)
-//! asks the workspace to drop this node and open the add-node overlay.
+//! asks the workspace to drop this node and open the SSH connect overlay,
+//! prefilled with its host.
 //!
-//! Reconnect (⌘R) and add-node (⌘⇧N) are workspace bindings; their
+//! Reconnect (⌘R) and add-server (⌘⇧N) are workspace bindings; their
 //! listeners here sit on this view's root, an ancestor of the pane, so the
 //! actions reach them first from the focused pane. While connected, ⌘⇧N
-//! goes on to the workspace as a plain add-node.
+//! goes on to the workspace as a plain add-server.
 //!
 //! The window title belongs to the workspace (the active tab's label), so
 //! titles set by the remote side are not shown.
@@ -28,7 +29,7 @@ use gpui::{
 use xorp_ssh::{HostSpec, PtyChannel, PtyEvent, SshError};
 
 use crate::host_key_prompt::{PendingTrust, PromptEvent};
-use crate::keymap::{AddNode, Reconnect};
+use crate::keymap::{AddServer, Reconnect};
 use crate::session::{self, OpenFailure, error_message};
 use crate::terminal::pump::{Batch, run_pump, yield_to_ui};
 use crate::terminal::{INITIAL_SIZE, PaneIo, TerminalPane};
@@ -197,8 +198,8 @@ impl PlainShell {
     }
 
     /// ⌘⇧N: back to connect while disconnected, else the workspace's
-    /// add-node.
-    fn add_node(&mut self, _: &AddNode, _: &mut Window, cx: &mut Context<Self>) {
+    /// add-server.
+    fn add_server(&mut self, _: &AddServer, _: &mut Window, cx: &mut Context<Self>) {
         if self.is_disconnected() {
             self.request_connect_screen(cx);
         } else {
@@ -332,7 +333,7 @@ impl Render for PlainShell {
             .relative()
             .size_full()
             .on_action(cx.listener(Self::reconnect))
-            .on_action(cx.listener(Self::add_node))
+            .on_action(cx.listener(Self::add_server))
             .child(body)
             .children(banner)
             .children(self.host_key.as_ref().map(PendingTrust::prompt))

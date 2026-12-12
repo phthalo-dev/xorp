@@ -1,6 +1,10 @@
 //! A single-line text input on `EntityInputHandler`, trimmed down from
 //! GPUI's `examples/input.rs`. Cursor movement is per `char` (host names are
 //! ASCII in practice), with IME marked text, selection and clipboard.
+//!
+//! A masked input ([`TextInput::masked`]) draws one [`MASK`] per character,
+//! gives the text system only masks, and never copies or cuts; pasting in is
+//! allowed.
 
 use std::ops::Range;
 
@@ -17,9 +21,13 @@ use crate::keymap::{
     SelectLeft, SelectRight, TEXT_INPUT_CONTEXT,
 };
 
+/// What a masked input draws for each character.
+pub const MASK: char = '•';
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     content: String,
+    masked: bool,
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
@@ -43,6 +51,7 @@ impl TextInput {
         Self {
             focus_handle: cx.focus_handle(),
             content: String::new(),
+            masked: false,
             placeholder: placeholder.into(),
             selected_range: 0..0,
             selection_reversed: false,
@@ -55,6 +64,12 @@ impl TextInput {
             cursor_color: accent,
             selection_color: accent.opacity(0.35),
         }
+    }
+
+    /// Draw masks instead of the text, and refuse copy and cut.
+    pub fn masked(mut self, masked: bool) -> Self {
+        self.masked = masked;
+        self
     }
 
     pub fn text(&self) -> &str {
@@ -137,7 +152,7 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &InputCopy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.masked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -145,7 +160,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &InputCut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.masked && !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -210,7 +225,26 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        self.content_offset(line.closest_index_for_x(position.x - bounds.left()))
+    }
+
+    /// The text as drawn: itself, or one mask per character.
+    fn display_text(&self) -> String {
+        if self.masked {
+            masks(&self.content)
+        } else {
+            self.content.clone()
+        }
+    }
+
+    /// A content byte offset's byte offset in [`display_text`](Self::display_text).
+    fn display_offset(&self, offset: usize) -> usize {
+        display_offset(&self.content, offset, self.masked)
+    }
+
+    /// A byte offset in the drawn text's content byte offset.
+    fn content_offset(&self, display: usize) -> usize {
+        content_offset(&self.content, display, self.masked)
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -286,7 +320,13 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
-        Some(self.content[range].to_string())
+        let text = &self.content[range];
+        Some(if self.masked {
+            // One mask per UTF-16 unit, so lengths agree with the content's.
+            MASK.to_string().repeat(text.encode_utf16().count())
+        } else {
+            text.to_string()
+        })
     }
 
     fn selected_text_range(
@@ -387,13 +427,17 @@ impl EntityInputHandler for TextInput {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let line = self.last_layout.as_ref()?;
-        if line.text.as_ref() != self.content {
+        if line.text.as_ref() != self.display_text() {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
+        let (start, end) = (
+            self.display_offset(range.start),
+            self.display_offset(range.end),
+        );
         Some(Bounds::from_corners(
-            point(bounds.left() + line.x_for_index(range.start), bounds.top()),
-            point(bounds.left() + line.x_for_index(range.end), bounds.bottom()),
+            point(bounds.left() + line.x_for_index(start), bounds.top()),
+            point(bounds.left() + line.x_for_index(end), bounds.bottom()),
         ))
     }
 
@@ -405,10 +449,11 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let local = self.last_bounds?.localize(&point)?;
         let line = self.last_layout.as_ref()?;
-        if line.text.as_ref() != self.content {
+        if line.text.as_ref() != self.display_text() {
             return None;
         }
-        Some(self.offset_to_utf16(line.closest_index_for_x(local.x)))
+        let offset = self.content_offset(line.closest_index_for_x(local.x));
+        Some(self.offset_to_utf16(offset))
     }
 }
 
@@ -461,7 +506,7 @@ impl Element for TextElement {
         let (text, color): (SharedString, Hsla) = if input.content.is_empty() {
             (input.placeholder.clone(), input.placeholder_color)
         } else {
-            (input.content.clone().into(), input.text_color)
+            (input.display_text().into(), input.text_color)
         };
         let run = TextRun {
             len: text.len(),
@@ -471,7 +516,11 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        let runs = match input.marked_range.as_ref() {
+        let marked = input
+            .marked_range
+            .as_ref()
+            .map(|m| input.display_offset(m.start)..input.display_offset(m.end));
+        let runs = match marked {
             Some(marked) if !input.content.is_empty() => [
                 TextRun {
                     len: marked.start,
@@ -506,7 +555,7 @@ impl Element for TextElement {
             let x = if input.content.is_empty() {
                 px(0.)
             } else {
-                line.x_for_index(input.cursor_offset())
+                line.x_for_index(input.display_offset(input.cursor_offset()))
             };
             let cursor = fill(
                 Bounds::new(
@@ -520,11 +569,11 @@ impl Element for TextElement {
             let selection = fill(
                 Bounds::from_corners(
                     point(
-                        bounds.left() + line.x_for_index(selected.start),
+                        bounds.left() + line.x_for_index(input.display_offset(selected.start)),
                         bounds.top(),
                     ),
                     point(
-                        bounds.left() + line.x_for_index(selected.end),
+                        bounds.left() + line.x_for_index(input.display_offset(selected.end)),
                         bounds.bottom(),
                     ),
                 ),
@@ -614,5 +663,50 @@ impl Render for TextInput {
 impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+/// One [`MASK`] per character of `content`.
+fn masks(content: &str) -> String {
+    MASK.to_string().repeat(content.chars().count())
+}
+
+/// Byte `offset` of `content` as a byte offset in what is drawn.
+fn display_offset(content: &str, offset: usize, masked: bool) -> usize {
+    if masked {
+        content[..offset].chars().count() * MASK.len_utf8()
+    } else {
+        offset
+    }
+}
+
+/// Byte offset `display` in what is drawn as a byte offset of `content`.
+fn content_offset(content: &str, display: usize, masked: bool) -> usize {
+    if !masked {
+        return display;
+    }
+    let chars = display / MASK.len_utf8();
+    content
+        .char_indices()
+        .nth(chars)
+        .map_or(content.len(), |(i, _)| i)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masked_offsets_map_per_character() {
+        let content = "aé1";
+        assert_eq!(masks(content), "•••");
+        // Byte offsets 0, 1, 3, 4 are the char boundaries.
+        for (offset, shown) in [(0, 0), (1, 3), (3, 6), (4, 9)] {
+            assert_eq!(display_offset(content, offset, true), shown);
+            assert_eq!(content_offset(content, shown, true), offset);
+        }
+        assert_eq!(content_offset(content, 99, true), content.len());
+        assert_eq!(display_offset(content, 3, false), 3);
+        assert_eq!(content_offset(content, 3, false), 3);
     }
 }
