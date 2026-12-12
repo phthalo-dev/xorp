@@ -168,7 +168,8 @@ impl SshConnection {
     }
 
     /// Run `command` without a PTY and collect its output. Waits for the
-    /// channel to close, not just EOF. Gives up after 10 s; each output
+    /// channel to close, not just EOF. Gives up after 10 s, then spends at most
+    /// 2 s more closing the channel, so it returns within about 12 s; each output
     /// stream is capped at 1 MiB (see [`ExecOutput`]). The channel is closed
     /// on every exit path, including timeout.
     pub async fn exec(&self, command: &str) -> Result<ExecOutput, SshError> {

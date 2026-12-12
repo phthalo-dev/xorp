@@ -126,7 +126,8 @@ fn append_capped(buf: &mut Vec<u8>, data: &[u8]) {
 
 /// Run `command` on a fresh no-PTY channel and collect its output. Waits for
 /// the channel to close (not merely EOF). Gives up after `timeout` with
-/// `Protocol("command timed out")`. The channel is closed on every exit path.
+/// `Protocol("command timed out")`. The channel is closed on every exit path,
+/// which takes at most `CLOSE_TIMEOUT` more.
 pub(crate) async fn exec(
     handle: Arc<Handle<ClientHandler>>,
     command: &str,
