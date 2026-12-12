@@ -1,0 +1,8 @@
+{"data":[
+{"id":"node/pve2","type":"node","node":"pve2","status":"offline"},
+{"id":"qemu/105","type":"qemu","node":"pve1","vmid":"105","status":"running","maxmem":"1073741824","template":"1"},
+{"id":"lxc/206","type":"lxc","node":"pve1","vmid":206,"status":"stopped","template":true},
+{"id":"sdn/localnetwork/zone1","type":"sdn","node":"pve1","sdn":"localnetwork","status":"ok"},
+{"id":"qemu/bad","type":"qemu","node":"pve1","vmid":"not-a-number","status":"running"},
+{"id":"storage/pve1/nfs","type":"storage","node":"pve1","storage":"nfs","plugintype":"nfs","status":"available","shared":1,"disk":"1000","maxdisk":"2000"}
+]}
