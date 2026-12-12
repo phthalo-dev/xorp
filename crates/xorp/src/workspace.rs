@@ -37,10 +37,12 @@ use xorp_terminal::TermSize;
 use xorp_tmux::{Divider, PaneId, Rect, WindowId};
 
 use crate::connect_view::{AlreadyOpen, ConnectView, OnConnected};
+use crate::container_picker::{Container, ContainerPicker, PickerEvent};
 use crate::keymap::{
-    AddNode, CancelConnect, ClosePane, FocusDown, FocusLeft, FocusRight, FocusUp, NewTab, NextTab,
-    PrevTab, Reconnect, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
-    SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight, WORKSPACE_CONTEXT,
+    AddNode, CancelConnect, ClosePane, ContainerShell, FocusDown, FocusLeft, FocusRight, FocusUp,
+    NewTab, NextTab, PrevTab, Reconnect, SelectTab1, SelectTab2, SelectTab3, SelectTab4,
+    SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight,
+    WORKSPACE_CONTEXT,
 };
 use crate::node::{NodeEvent, NodeSession, NodeState};
 use crate::plain_shell::{PlainShell, TerminalEvent};
@@ -59,6 +61,7 @@ use crate::window_view::{
 pub const APP_TITLE: &str = "Xorp";
 const OVERLAY_WIDTH: f32 = 620.;
 const OVERLAY_HEIGHT: f32 = 500.;
+const PICKER_HEIGHT: f32 = 480.;
 /// The focused pane's outline, over the cursor color, when a window is split.
 const FOCUS_BORDER_ALPHA: f32 = 0.45;
 /// The veil over a split window's other panes, in the background color.
@@ -102,7 +105,17 @@ pub struct Workspace {
     content_size: Option<TermSize>,
     /// The divider being dragged, if any.
     drag: Option<DividerDrag>,
+    /// The container picker overlay. Never open with `connect` (one overlay
+    /// at a time).
+    picker: Option<PickerState>,
     theme: TerminalTheme,
+}
+
+/// The open container picker and the node it lists.
+struct PickerState {
+    view: Entity<ContainerPicker>,
+    node: usize,
+    _events: Subscription,
 }
 
 /// A divider drag in progress: sizes come from the total pointer travel
@@ -138,6 +151,7 @@ impl Workspace {
             last_target: None,
             content_size: None,
             drag: None,
+            picker: None,
             theme: TerminalTheme::default_dark(),
         }
     }
@@ -233,6 +247,8 @@ impl Workspace {
         }
         self.nodes.remove(index);
         self.drag = None;
+        // Its node numbers may have shifted.
+        self.picker = None;
         self.rebuild(|key| without_node(key, index), window, cx);
         if self.nodes.is_empty() && self.connect.is_none() {
             self.connect = Some(Self::connect_view(None, window, cx));
@@ -492,7 +508,7 @@ impl Workspace {
     /// Where keyboard focus belongs; `None` while the overlay is open (it
     /// keeps its own) or with no tab.
     fn focus_target(&self, cx: &App) -> Option<FocusHandle> {
-        if self.connect.is_some() {
+        if self.connect.is_some() || self.picker.is_some() {
             return None;
         }
         let handle = match self.active_key()? {
@@ -538,6 +554,7 @@ impl Workspace {
     // ---- overlay ----
 
     fn open_overlay(&mut self, host: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        self.picker = None;
         match (&self.connect, host) {
             // Never pull focus off an open host key prompt.
             (Some(view), None) => view.update(cx, |view, cx| {
@@ -565,13 +582,13 @@ impl Workspace {
 
     // ---- actions ----
 
-    /// Tab and pane actions are inert while the overlay is open.
+    /// Tab and pane actions are inert while an overlay is open.
     fn tabs_live(&self) -> bool {
-        self.connect.is_none() && !self.nodes.is_empty()
+        self.connect.is_none() && self.picker.is_none() && !self.nodes.is_empty()
     }
 
     fn add_node_action(&mut self, _: &AddNode, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.nodes.is_empty() {
+        if !self.nodes.is_empty() && self.picker.is_none() {
             self.open_overlay(None, window, cx);
         }
     }
@@ -579,6 +596,75 @@ impl Workspace {
     /// Esc in the connect view with nothing of its own to cancel.
     fn cancel_connect(&mut self, _: &CancelConnect, window: &mut Window, cx: &mut Context<Self>) {
         self.close_overlay(window, cx);
+    }
+
+    /// ⌘⇧E: the container picker for the active tab's node. A tmux node
+    /// lists its containers (`pct list`, off the UI thread); a plain shell
+    /// or a node without a live link says why there is nothing to list.
+    fn container_shell(&mut self, _: &ContainerShell, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(node) = self
+            .active_key()
+            .map(|k| k.node())
+            .filter(|_| self.tabs_live())
+        else {
+            return;
+        };
+        let session = self.nodes[node].node.read(cx);
+        let host = session.host.clone();
+        let connection = session.connection();
+        let message = match &session.state {
+            NodeState::Attached => None,
+            NodeState::Plain { .. } => Some(format!(
+                "Container shells need tmux, and {host} is running a plain shell."
+            )),
+            NodeState::Disconnected { reason } => Some(format!("Disconnected: {reason}")),
+            NodeState::Connecting => Some("Reconnecting…".to_owned()),
+            NodeState::Ended => Some("Session ended".to_owned()),
+        };
+        let view = cx.new(|cx| match message {
+            Some(message) => ContainerPicker::message(&host, message, window, cx),
+            None => ContainerPicker::load(&host, connection, window, cx),
+        });
+        let events = cx.subscribe_in(&view, window, Self::on_picker_event);
+        self.picker = Some(PickerState {
+            view,
+            node,
+            _events: events,
+        });
+        self.last_target = None;
+        cx.notify();
+    }
+
+    fn on_picker_event(
+        &mut self,
+        _: &Entity<ContainerPicker>,
+        event: &PickerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let node = self.picker.as_ref().map(|p| p.node);
+        self.close_picker(window, cx);
+        if let (PickerEvent::Choose(container), Some(node)) = (event, node) {
+            self.open_container(node, &container.clone(), cx);
+        }
+    }
+
+    /// Closes the picker and puts focus back on the active tab.
+    fn close_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.take().is_some() {
+            self.focus_active(true, window, cx);
+            cx.notify();
+        }
+    }
+
+    /// A new tmux window running `pct enter`. `NewWindow` then activates
+    /// its tab and focuses its pane.
+    fn open_container(&mut self, node: usize, container: &Container, cx: &mut Context<Self>) {
+        if let Some(entry) = self.nodes.get(node) {
+            entry.node.update(cx, |node, _| {
+                node.new_window(Some(&container.window_name()), Some(&container.command()))
+            });
+        }
     }
 
     fn new_tab(&mut self, _: &NewTab, _: &mut Window, cx: &mut Context<Self>) {
@@ -1065,9 +1151,9 @@ impl Workspace {
         .size_full()
     }
 
-    fn overlay(&self, view: Entity<ConnectView>) -> impl IntoElement {
+    fn overlay(&self, id: &'static str, height: f32, child: impl IntoElement) -> impl IntoElement {
         div()
-            .id("add-node-overlay")
+            .id(id)
             .absolute()
             .top_0()
             .left_0()
@@ -1080,13 +1166,13 @@ impl Workspace {
             .child(
                 div()
                     .w(px(OVERLAY_WIDTH))
-                    .h(px(OVERLAY_HEIGHT))
+                    .h(px(height))
                     .rounded(px(10.))
                     .overflow_hidden()
                     .border_1()
                     .border_color(self.theme.selection)
                     .shadow_lg()
-                    .child(view),
+                    .child(child),
             )
     }
 }
@@ -1099,6 +1185,7 @@ impl Render for Workspace {
             .key_context(WORKSPACE_CONTEXT)
             .on_action(cx.listener(Self::add_node_action))
             .on_action(cx.listener(Self::cancel_connect))
+            .on_action(cx.listener(Self::container_shell))
             .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(Self::close_pane))
             .on_action(cx.listener(Self::reconnect))
@@ -1146,7 +1233,7 @@ impl Render for Workspace {
         let this = cx.weak_entity();
         let tab_bar = render_tab_bar(tabs, &self.theme, move |i, window, cx| {
             let _ = this.update(cx, |ws, cx| {
-                if ws.connect.is_none() {
+                if ws.tabs_live() {
                     ws.activate_index(Some(i), window, cx);
                 }
             });
@@ -1165,6 +1252,15 @@ impl Render for Workspace {
             .flex_col()
             .child(tab_bar)
             .child(content)
-            .children(self.connect.clone().map(|view| self.overlay(view)))
+            .children(
+                self.connect
+                    .clone()
+                    .map(|view| self.overlay("add-node-overlay", OVERLAY_HEIGHT, view)),
+            )
+            .children(
+                self.picker.as_ref().map(|p| {
+                    self.overlay("container-picker-overlay", PICKER_HEIGHT, p.view.clone())
+                }),
+            )
     }
 }

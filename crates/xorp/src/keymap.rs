@@ -18,6 +18,8 @@ pub const TEXT_INPUT_CONTEXT: &str = "TextInput";
 pub const HOST_KEY_PROMPT_CONTEXT: &str = "HostKeyPrompt";
 /// Key context of the workspace: the whole window once it holds a node.
 pub const WORKSPACE_CONTEXT: &str = "Workspace";
+/// Key context of the container picker overlay.
+pub const CONTAINER_PICKER_CONTEXT: &str = "ContainerPicker";
 
 actions!(xorp, [Quit]);
 
@@ -84,6 +86,11 @@ actions!(
 
 actions!(connect, [Submit, CancelConnect]);
 
+actions!(
+    container_picker,
+    [PickerUp, PickerDown, PickerChoose, PickerClose]
+);
+
 actions!(host_key_prompt, [CancelPrompt, FocusNext, FocusPrev]);
 
 pub fn bind_keys(cx: &mut App) {
@@ -93,6 +100,7 @@ pub fn bind_keys(cx: &mut App) {
     let connect = Some(CONNECT_CONTEXT);
     let prompt = Some(HOST_KEY_PROMPT_CONTEXT);
     let workspace = Some(WORKSPACE_CONTEXT);
+    let picker = Some(CONTAINER_PICKER_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
@@ -147,6 +155,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-v", InputPaste, input),
         KeyBinding::new("cmd-c", InputCopy, input),
         KeyBinding::new("cmd-x", InputCut, input),
+        KeyBinding::new("up", PickerUp, picker),
+        KeyBinding::new("down", PickerDown, picker),
+        KeyBinding::new("enter", PickerChoose, picker),
+        KeyBinding::new("escape", PickerClose, picker),
         KeyBinding::new("enter", Submit, connect),
         KeyBinding::new("escape", CancelConnect, connect),
         // The prompt is outside the Connect and Terminal contexts and binds no Enter:

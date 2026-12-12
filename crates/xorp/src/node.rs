@@ -118,9 +118,12 @@ fn parse_pane_id(s: &str) -> Option<PaneId> {
     Some(PaneId(s.trim().strip_prefix('%')?.parse().ok()?))
 }
 
-/// tmux takes one command per line: user text must not break it.
+/// tmux takes one command per line: user text must not break it. Every
+/// control character (newline, NUL, tab, escape...) becomes a space.
 fn one_line(s: &str) -> String {
-    s.replace(['\n', '\r'], " ")
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 fn grid_size(rect: xorp_tmux::Rect) -> TermSize {
@@ -474,6 +477,11 @@ impl NodeSession {
 
     pub fn pane(&self, id: PaneId) -> Option<Entity<TerminalPane>> {
         self.panes.get(&id).cloned()
+    }
+
+    /// The node's SSH connection, for one-off commands (`exec`).
+    pub fn connection(&self) -> SshConnection {
+        self.connection.clone()
     }
 
     pub fn plain_shell(&self) -> Option<Entity<PlainShell>> {
@@ -1233,5 +1241,7 @@ mod tests {
         assert_eq!(parse_pane_id("%7"), Some(PaneId(7)));
         assert_eq!(parse_pane_id("7"), None);
         assert_eq!(one_line("a\nb\rc"), "a b c");
+        assert_eq!(one_line("a\tb\0c\x1bd"), "a b c d");
+        assert_eq!(one_line("db's é"), "db's é");
     }
 }

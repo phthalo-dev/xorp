@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use xorp_ssh::{HostSpec, PtyChannel, PublicKey, SshConnection, SshError, resolve_host};
+use xorp_ssh::{
+    ExecOutput, HostSpec, PtyChannel, PublicKey, SshConnection, SshError, resolve_host,
+};
 use xorp_terminal::TermSize;
 
 use crate::runtime;
@@ -41,6 +43,15 @@ pub fn spawn_open(
 /// the node probes tmux and opens its own. Await from a GPUI task.
 pub fn spawn_connect(spec: HostSpec) -> impl Future<Output = Result<SshConnection, SshError>> {
     on_tokio(async move { SshConnection::connect(&spec, &known_hosts_path()?).await })
+}
+
+/// Runs `command` on `connection` on the tokio runtime (bounded by `exec`'s
+/// own timeout). Await from a GPUI task.
+pub fn spawn_exec(
+    connection: SshConnection,
+    command: String,
+) -> impl Future<Output = Result<ExecOutput, SshError>> {
+    on_tokio(async move { connection.exec(&command).await })
 }
 
 /// Runs `work` on the tokio runtime; the returned future (awaited from a
