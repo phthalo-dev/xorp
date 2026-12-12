@@ -92,6 +92,11 @@ impl ConnectView {
         window.focus(&self.input.focus_handle(cx), cx);
     }
 
+    /// The host key prompt is open (it holds focus, not the host field).
+    pub fn showing_prompt(&self) -> bool {
+        matches!(self.state, State::Prompt(_))
+    }
+
     fn busy(&self) -> bool {
         matches!(self.state, State::Connecting { .. } | State::Prompt { .. })
     }

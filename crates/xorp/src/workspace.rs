@@ -145,8 +145,11 @@ impl Workspace {
         let events = cx.subscribe_in(&node, window, Self::on_node_event);
         // Panes appear on their first output without an event: follow the
         // node's notify to show and focus them.
-        let observe = cx.observe_in(&node, window, |ws, _, window, cx| {
-            ws.focus_active(false, window, cx);
+        let observe = cx.observe_in(&node, window, |ws, node, window, cx| {
+            let active_node = ws.active_key().map(|k| k.node());
+            if active_node.is_some() && active_node == ws.node_index(&node) {
+                ws.focus_active(false, window, cx);
+            }
             cx.notify();
         });
         self.nodes.push(NodeEntry {
@@ -447,7 +450,12 @@ impl Workspace {
 
     fn open_overlay(&mut self, host: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         match (&self.connect, host) {
-            (Some(view), None) => view.update(cx, |view, cx| view.focus_input(window, cx)),
+            // Never pull focus off an open host key prompt.
+            (Some(view), None) => view.update(cx, |view, cx| {
+                if !view.showing_prompt() {
+                    view.focus_input(window, cx);
+                }
+            }),
             (Some(view), Some(host)) => {
                 view.update(cx, |view, cx| view.set_host(host, window, cx));
             }
@@ -496,12 +504,16 @@ impl Workspace {
     }
 
     /// ⌘W: kills the focused pane of a tmux tab; closes (detaches) a plain
-    /// or status tab's node.
+    /// or status tab's node, or a tmux tab's node with no live link.
     fn close_pane(&mut self, _: &ClosePane, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.active_key().filter(|_| self.tabs_live()) else {
             return;
         };
         match key {
+            // No live link (disconnected or ended): close the node instead.
+            TabKey::Window { node, .. } if self.nodes[node].node.read(cx).state.can_reconnect() => {
+                self.remove_node(node, window, cx)
+            }
             TabKey::Window { node, window: id } => {
                 if let Some((pane, _)) = self.focused_pane(node, id, cx) {
                     self.nodes[node]

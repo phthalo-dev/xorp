@@ -120,8 +120,9 @@ pub fn without_node(key: TabKey, removed: usize) -> Option<TabKey> {
 /// The tab to make active after the tabs went from `old` to `new`.
 /// `active` indexes `old`; `map` renumbers an old key for `new` (`None`: its
 /// node is gone). The active tab itself if it survived; else its node's
-/// status or plain tab (a session that ended or fell back keeps its place);
-/// else the nearest survivor after it, then before it
+/// status or plain tab (a session that ended or fell back keeps its place),
+/// or, for a status or plain tab, the node's first tab (it attached); else
+/// the nearest survivor after it, then before it
 /// ([`focus_after_close`]'s order); else the first tab.
 pub fn retarget(
     old: &[TabKey],
@@ -138,11 +139,19 @@ pub fn retarget(
         if let Some(i) = find(key) {
             return Some(i);
         }
-        let own_status = new
-            .iter()
-            .position(|k| k.node() == key.node() && !matches!(k, TabKey::Window { .. }));
-        if own_status.is_some() {
-            return own_status;
+        // A status or plain tab that went away (the node attached): the
+        // node's first tab. A closed window: the node's status tab if the
+        // session ended or fell back; else a neighbour, below, as for any
+        // closed tab.
+        let same_node = |k: &TabKey| k.node() == key.node();
+        let successor = match key {
+            TabKey::Window { .. } => new
+                .iter()
+                .position(|k| same_node(k) && !matches!(k, TabKey::Window { .. })),
+            TabKey::Plain { .. } | TabKey::Status { .. } => new.iter().position(same_node),
+        };
+        if successor.is_some() {
+            return successor;
         }
     }
     if let Some(i) = focus_after_close(old, active)
@@ -297,6 +306,17 @@ mod tests {
         assert_eq!(retarget(&old, &[w(0, 0), w(1, 0)], 1, same), Some(1));
         // The last tab closed: the previous one.
         assert_eq!(retarget(&old, &[w(0, 0), w(0, 1)], 2, same), Some(1));
+        // A status tab whose node attached: that node's first window, not
+        // a neighbour on another host.
+        let old_status = [w(0, 0), TabKey::Status { node: 1 }];
+        assert_eq!(retarget(&old_status, &[w(0, 0), w(1, 0)], 1, same), Some(1));
+        // Reconnect after Ended, another node present: the reattached
+        // node's first window.
+        let ended_first = [TabKey::Status { node: 0 }, w(1, 0)];
+        assert_eq!(
+            retarget(&ended_first, &[w(0, 5), w(0, 6), w(1, 0)], 0, same),
+            Some(0)
+        );
         // Session ended: the node's status tab.
         let ended = [TabKey::Status { node: 0 }, w(1, 0)];
         assert_eq!(retarget(&old, &ended, 1, same), Some(0));
