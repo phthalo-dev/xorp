@@ -17,6 +17,12 @@
 //! view's ancestors dirty), but the sidebar is embedded cached, so the
 //! workspace's other re-renders don't re-render it.
 //!
+//! Below both, while a server is configured, the tasks panel's strip (⌘J
+//! expands it to its list and focuses it, Esc there returns focus to the
+//! active tab); whether it is expanded is saved. It is embedded cached at a
+//! fixed height, like the sidebar. A task Xorp started that finishes shows
+//! a window notice saying how it ended.
+//!
 //! Nodes stay in the order they were added; a tab's `node` is its index.
 //! Closing a node drops it, which detaches: the tmux session lives on.
 //!
@@ -66,7 +72,7 @@ use crate::keymap::{
     AddServer as AddServerAction, CancelConnect, ClosePane, ContainerShell, FocusDown, FocusLeft,
     FocusRight, FocusSidebar, FocusUp, NewTab, NextTab, PrevTab, Reconnect, SelectTab1, SelectTab2,
     SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9, SplitDown,
-    SplitRight, ToggleSidebar, WORKSPACE_CONTEXT,
+    SplitRight, ToggleSidebar, ToggleTasks, WORKSPACE_CONTEXT,
 };
 use crate::node::{NodeEvent, NodeSession, NodeState};
 use crate::plain_shell::{PlainShell, TerminalEvent};
@@ -78,6 +84,8 @@ use crate::tab_bar::{
     NodeTabs, TabKey, TabView, render_tab_bar, retarget, select_tab, step_tab, tab_order,
     without_node,
 };
+use crate::tasks::finish_notice;
+use crate::tasks_panel::{STRIP_HEIGHT, TasksPanel, TasksPanelEvent};
 use crate::terminal::{CellMetrics, TerminalPane, cell_metrics, size_for_bounds};
 use crate::theme::TerminalTheme;
 use crate::tree::RowKey;
@@ -192,6 +200,14 @@ pub struct Workspace {
     sidebar: Entity<Sidebar>,
     sidebar_settings: settings::SidebarSettings,
     _sidebar_events: Subscription,
+    /// The tasks strip below the sidebar and tabs while a server is
+    /// configured; ⌘J expands it to its list.
+    tasks_panel: Entity<TasksPanel>,
+    /// Saved as `tasks_expanded`.
+    tasks_expanded: bool,
+    /// The expanded panel's height, in logical pixels.
+    tasks_height: f32,
+    _tasks_events: Subscription,
 }
 
 /// The open action menu, for the row `key`, anchored at `anchor` (window
@@ -245,6 +261,10 @@ impl Workspace {
         let width = px(sidebar_settings.width as f32);
         let sidebar = cx.new(|cx| Sidebar::new(servers.clone(), width, cx));
         let sidebar_events = cx.subscribe_in(&sidebar, window, Self::on_sidebar_event);
+        let tasks_expanded = saved.tasks_expanded;
+        let tasks_height = saved.tasks_panel_height() as f32;
+        let tasks_panel = cx.new(|cx| TasksPanel::new(servers.clone(), tasks_expanded, cx));
+        let tasks_events = cx.subscribe_in(&tasks_panel, window, Self::on_tasks_event);
         let has_servers = servers.read(cx).iter().next().is_some();
         let servers_events = cx.subscribe(&servers, Self::on_servers_event);
         let mut ws = Self {
@@ -268,6 +288,10 @@ impl Workspace {
             sidebar,
             sidebar_settings,
             _sidebar_events: sidebar_events,
+            tasks_panel,
+            tasks_expanded,
+            tasks_height,
+            _tasks_events: tasks_events,
         };
         ws.sync_sidebar(cx);
         // Only the first server added or the last removed changes what the
@@ -280,8 +304,10 @@ impl Workspace {
                     if has_servers == ws.has_servers {
                         return;
                     }
-                    // Asked before the sidebar goes from the frame.
-                    let sidebar_focused = ws.sidebar.focus_handle(cx).contains_focused(window, cx);
+                    // Asked before the sidebar and tasks panel go from the
+                    // frame.
+                    let sidebar_focused = ws.sidebar.focus_handle(cx).contains_focused(window, cx)
+                        || ws.tasks_panel.focus_handle(cx).contains_focused(window, cx);
                     ws.has_servers = has_servers;
                     ws.sync_sidebar(cx);
                     if ws.full_window() && ws.overlay.is_none() {
@@ -386,6 +412,46 @@ impl Workspace {
         }
     }
 
+    // ---- tasks panel ----
+
+    /// ⌘J: expands the tasks panel and focuses it, or collapses it (focus
+    /// going back to the active tab if it had it). Not over an overlay.
+    fn toggle_tasks(&mut self, _: &ToggleTasks, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_tasks_expanded(!self.tasks_expanded, window, cx);
+    }
+
+    fn set_tasks_expanded(&mut self, expanded: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_servers || self.modal_open() || expanded == self.tasks_expanded {
+            return;
+        }
+        self.tasks_expanded = expanded;
+        self.tasks_panel
+            .update(cx, |p, cx| p.set_expanded(expanded, cx));
+        if let Some(path) = settings::settings_path() {
+            save_tasks_expanded(&path, expanded);
+        }
+        let handle = self.tasks_panel.focus_handle(cx);
+        if expanded {
+            window.focus(&handle, cx);
+        } else if handle.contains_focused(window, cx) {
+            self.focus_active(true, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn on_tasks_event(
+        &mut self,
+        _: &Entity<TasksPanel>,
+        event: &TasksPanelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            TasksPanelEvent::Toggle => self.set_tasks_expanded(!self.tasks_expanded, window, cx),
+            TasksPanelEvent::Escape => self.focus_active(true, window, cx),
+        }
+    }
+
     /// An overlay, the container picker or the action menu is open.
     fn modal_open(&self) -> bool {
         self.overlay.is_some() || self.picker.is_some() || self.menu.is_some()
@@ -474,9 +540,19 @@ impl Workspace {
             ServersEvent::ActionFailed { message, .. } => {
                 self.show_window_notice(message.clone(), cx)
             }
-            // Its guest is no longer pending: show its new state promptly.
-            ServersEvent::TaskFinished { server, .. } => {
-                servers.update(cx, |s, cx| s.poll_now(server, PollKind::Resources, cx))
+            // Say how it ended; read the tree and task list again at once
+            // (its guest, if pending, settles on that resources answer).
+            ServersEvent::TaskFinished {
+                server,
+                upid,
+                outcome,
+            } => {
+                let title = servers.read(cx).task_title(server, upid);
+                self.show_window_notice(finish_notice(&title, outcome), cx);
+                servers.update(cx, |s, cx| {
+                    s.poll_now(server, PollKind::Resources, cx);
+                    s.poll_now(server, PollKind::Tasks, cx);
+                })
             }
             ServersEvent::Changed(_) | ServersEvent::CertProblem(..) => {}
         }
@@ -1706,20 +1782,38 @@ impl Workspace {
     }
 
     /// The window's layout under any overlay: the sidebar (if shown) left
-    /// of `main`, with the tasks strip's slot below both (Task 9).
-    /// The sidebar is cached: re-rendered only when it notifies.
+    /// of `main`, with the tasks panel below both while a server is
+    /// configured. Both are cached: re-rendered only when they notify.
     fn frame(&self, sidebar: Option<Entity<Sidebar>>, main: impl IntoElement) -> impl IntoElement {
         let width = px(self.sidebar_settings.width as f32);
         let sidebar =
             sidebar.map(|s| s.cached(StyleRefinement::default().flex_none().w(width).h_full()));
-        div().size_full().flex().flex_col().child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .children(sidebar)
-                .child(div().flex_1().min_w_0().h_full().child(main)),
-        )
+        let height = if self.tasks_expanded {
+            self.tasks_height
+        } else {
+            STRIP_HEIGHT
+        };
+        let tasks = self.has_servers.then(|| {
+            self.tasks_panel.clone().cached(
+                StyleRefinement::default()
+                    .flex_none()
+                    .w_full()
+                    .h(px(height)),
+            )
+        });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .children(sidebar)
+                    .child(div().flex_1().min_w_0().h_full().child(main)),
+            )
+            .children(tasks)
     }
 
     /// The open action menu at its anchor, kept inside the window, over a
@@ -1811,6 +1905,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|ws, _: &SelectTab9, w, cx| ws.select(9, w, cx)))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(Self::focus_sidebar))
+            .on_action(cx.listener(Self::toggle_tasks))
             .bg(self.theme.background)
             .text_color(self.theme.foreground)
             .text_size(px(14.));
@@ -1932,6 +2027,22 @@ fn save_sidebar(path: &std::path::Path, sidebar: settings::SidebarSettings) {
         }
     };
     settings.sidebar = sidebar;
+    if let Err(e) = settings.save(path) {
+        eprintln!("xorp: could not save {}: {e}", path.display());
+    }
+}
+
+/// Writes whether the tasks panel is expanded, keeping the rest of the
+/// file.
+fn save_tasks_expanded(path: &std::path::Path, expanded: bool) {
+    let mut settings = match settings::Settings::load(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("xorp: not saving the tasks panel: {e}");
+            return;
+        }
+    };
+    settings.tasks_expanded = expanded;
     if let Err(e) = settings.save(path) {
         eprintln!("xorp: could not save {}: {e}", path.display());
     }

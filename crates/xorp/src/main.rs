@@ -16,6 +16,8 @@ pub mod session;
 pub mod settings;
 pub mod sidebar;
 pub mod tab_bar;
+pub mod tasks;
+pub mod tasks_panel;
 pub mod terminal;
 pub mod text_input;
 pub mod theme;

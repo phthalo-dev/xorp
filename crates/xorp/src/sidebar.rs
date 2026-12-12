@@ -103,7 +103,7 @@ pub fn tree_server(state: &ServerState) -> TreeServer<'_> {
 
 /// `hh:mm` in local time.
 #[cfg(unix)]
-fn local_hh_mm(at: SystemTime) -> String {
+pub(crate) fn local_hh_mm(at: SystemTime) -> String {
     let secs = at
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -122,7 +122,7 @@ fn local_hh_mm(at: SystemTime) -> String {
 
 /// `hh:mm` in UTC, where there is no `localtime_r`.
 #[cfg(not(unix))]
-fn local_hh_mm(at: SystemTime) -> String {
+pub(crate) fn local_hh_mm(at: SystemTime) -> String {
     let secs = at
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|d| d.as_secs())

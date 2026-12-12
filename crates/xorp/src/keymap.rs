@@ -26,6 +26,8 @@ pub const CONTAINER_PICKER_CONTEXT: &str = "ContainerPicker";
 pub const SIDEBAR_CONTEXT: &str = "Sidebar";
 /// Key context of the open action menu (and its confirm).
 pub const ACTION_MENU_CONTEXT: &str = "ActionMenu";
+/// Key context of the focused tasks panel.
+pub const TASKS_CONTEXT: &str = "TasksPanel";
 
 actions!(xorp, [Quit]);
 
@@ -71,8 +73,11 @@ actions!(
         ContainerShell,
         ToggleSidebar,
         FocusSidebar,
+        ToggleTasks,
     ]
 );
+
+actions!(tasks_panel, [TasksUp, TasksDown, TasksEnter, TasksEscape]);
 
 actions!(
     sidebar,
@@ -142,6 +147,7 @@ pub fn bind_keys(cx: &mut App) {
     let add_server = Some(ADD_SERVER_CONTEXT);
     let sidebar = Some(SIDEBAR_CONTEXT);
     let menu = Some(ACTION_MENU_CONTEXT);
+    let tasks = Some(TASKS_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
@@ -181,6 +187,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-e", ContainerShell, workspace),
         KeyBinding::new("cmd-b", ToggleSidebar, workspace),
         KeyBinding::new("cmd-0", FocusSidebar, workspace),
+        KeyBinding::new("cmd-j", ToggleTasks, workspace),
         // Tree keys act only while the sidebar has focus; other typing
         // there goes to its filter.
         KeyBinding::new("up", SidebarUp, sidebar),
@@ -191,6 +198,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", SidebarEscape, sidebar),
         KeyBinding::new("backspace", SidebarBackspace, sidebar),
         KeyBinding::new("cmd-enter", OpenActionMenu, sidebar),
+        KeyBinding::new("up", TasksUp, tasks),
+        KeyBinding::new("down", TasksDown, tasks),
+        KeyBinding::new("enter", TasksEnter, tasks),
+        KeyBinding::new("escape", TasksEscape, tasks),
         // The action menu: accelerators fire only enabled items; in its
         // confirm, Enter presses the focused button (Cancel at first).
         KeyBinding::new("s", MenuStart, menu),

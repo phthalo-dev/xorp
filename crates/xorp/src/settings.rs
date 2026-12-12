@@ -118,6 +118,13 @@ impl Default for SidebarSettings {
     }
 }
 
+/// The expanded tasks panel's default height: its strip and about ten
+/// rows.
+pub const TASKS_HEIGHT: u32 = 260;
+/// The heights a saved (hand-edited) value is clamped to.
+pub const TASKS_MIN_HEIGHT: u32 = 120;
+pub const TASKS_MAX_HEIGHT: u32 = 600;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -131,6 +138,13 @@ pub struct Settings {
     pub servers: Vec<ServerConfig>,
     /// Files from before M3 load with the default: shown.
     pub sidebar: SidebarSettings,
+    /// The tasks panel shows its list, not just its strip (⌘J). Files from
+    /// before it existed load collapsed.
+    pub tasks_expanded: bool,
+    /// The expanded tasks panel's height in logical pixels; only ever
+    /// hand-edited. `None`: [`TASKS_HEIGHT`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tasks_height: Option<u32>,
     /// Set by [`Settings::load_or_default`] when the file existed but could
     /// not be read or parsed: these are then stand-in defaults, and
     /// [`Settings::save`] refuses so they never overwrite the user's file.
@@ -207,6 +221,14 @@ impl Settings {
         let tmp = PathBuf::from(tmp);
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, path)
+    }
+
+    /// The expanded tasks panel's height, within
+    /// [`TASKS_MIN_HEIGHT`]..=[`TASKS_MAX_HEIGHT`].
+    pub fn tasks_panel_height(&self) -> u32 {
+        self.tasks_height
+            .unwrap_or(TASKS_HEIGHT)
+            .clamp(TASKS_MIN_HEIGHT, TASKS_MAX_HEIGHT)
     }
 
     /// Move `host` to the front, dropping any duplicate; keep `MAX_RECENT`.
@@ -390,6 +412,42 @@ mod tests {
                 width: SIDEBAR_WIDTH
             }
         );
+    }
+
+    #[test]
+    fn tasks_panel_settings_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        // Files from before Task 9: collapsed, default height.
+        std::fs::write(
+            &path,
+            br#"{"recent_hosts": ["pve1"], "sidebar": {"visible": false}}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert!(!s.tasks_expanded);
+        assert_eq!(s.tasks_height, None);
+        assert_eq!(s.tasks_panel_height(), TASKS_HEIGHT);
+
+        let s = Settings {
+            tasks_expanded: true,
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        let loaded = Settings::load(&path).unwrap();
+        assert!(loaded.tasks_expanded);
+        assert_eq!(loaded, s);
+        // A hand-edited height is clamped.
+        let height = |h| {
+            Settings {
+                tasks_height: Some(h),
+                ..Settings::default()
+            }
+            .tasks_panel_height()
+        };
+        assert_eq!(height(0), TASKS_MIN_HEIGHT);
+        assert_eq!(height(100_000), TASKS_MAX_HEIGHT);
+        assert_eq!(height(300), 300);
     }
 
     #[test]

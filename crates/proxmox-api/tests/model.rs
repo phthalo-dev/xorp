@@ -221,6 +221,29 @@ fn upid_node_and_response() {
 }
 
 #[test]
+fn upid_fields() {
+    let u = Upid("UPID:pve1:0003A1B2:01C2CFE4:67A2F000:qmstart:101:root@pam!xorp:".into());
+    assert_eq!(u.kind(), Some("qmstart"));
+    assert_eq!(u.id(), Some("101"));
+    assert_eq!(u.user(), Some("root@pam!xorp"));
+    assert_eq!(u.starttime(), Some(0x67A2_F000));
+    // No worker id: `None`, not an empty string.
+    let u = Upid("UPID:pve1:0003A000:01C2D000:67A2E000:vzdump::root@pam:".into());
+    assert_eq!(u.kind(), Some("vzdump"));
+    assert_eq!(u.id(), None);
+    assert_eq!(u.user(), Some("root@pam"));
+    let bad = Upid("UPID:pve1:x".into());
+    assert_eq!(
+        (bad.kind(), bad.id(), bad.user(), bad.starttime()),
+        (None, None, None, None)
+    );
+    assert_eq!(
+        Upid("UPID:pve1:1:2:zz:qmstart:1:u:".into()).starttime(),
+        None
+    );
+}
+
+#[test]
 fn resources_display_fields_are_lenient() {
     let j = r#"{"data":[
 {"type":"lxc","id":"lxc/300","node":"pve1","vmid":300,"status":"running","maxcpu":0.5,"mem":"garbage"},

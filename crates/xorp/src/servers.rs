@@ -31,6 +31,7 @@ use proxmox_api::{
 use crate::poll::{PollClock, PollKind};
 use crate::runtime;
 use crate::settings::{ServerConfig, Settings};
+use crate::tasks;
 
 /// How often each server's poll loop asks its clock what is due. Also how
 /// often a tracked task's status is asked for.
@@ -43,6 +44,11 @@ pub const FINISHED_KEPT: usize = 20;
 /// A tracked task is given up on (outcome unknown) after this many failed
 /// status requests in a row, or after [`PENDING_TIMEOUT`].
 pub const MAX_TASK_ERRORS: u32 = 5;
+/// How many of a failed task's last log lines are kept.
+pub const LOG_TAIL: usize = 10;
+/// How many log lines are asked for: the tail is cut from them. A power
+/// action's log is a handful of lines.
+const LOG_FETCH_LIMIT: u32 = 1000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServersEvent {
@@ -72,9 +78,9 @@ pub enum TaskOutcome {
     Ok,
     /// Any other exit status.
     Failed(String),
-    /// Xorp stopped following it before seeing an end: no end within
+    /// How it ended is not known: Xorp gave up following it (no end within
     /// [`PENDING_TIMEOUT`], or [`MAX_TASK_ERRORS`] failed status requests
-    /// in a row.
+    /// in a row), or it ended with no exit status.
     Unknown,
 }
 
@@ -103,12 +109,27 @@ pub struct TrackedTask {
     /// The last status seen.
     pub status: TaskStatus,
     pub outcome: TaskOutcome,
-    /// Filled by Task 9 on failure.
+    /// When it ended (or was given up on), by this Mac's clock.
+    pub finished: Option<SystemTime>,
+    /// The last [`LOG_TAIL`] log lines, fetched once it failed.
     pub log_tail: Vec<String>,
     /// Failed status requests in a row.
     errors: u32,
+    /// When it was tracked.
+    tracked_at: Instant,
     /// When it is given up on.
     follow_until: Instant,
+}
+
+/// A task's log, as fetched for the tasks panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskLog {
+    /// Asked for (or waiting for the server to be reachable).
+    Loading,
+    /// The last [`LOG_TAIL`] lines.
+    Lines(Vec<String>),
+    /// The request failed: the error's text.
+    Failed(String),
 }
 
 impl TrackedTask {
@@ -118,6 +139,36 @@ impl TrackedTask {
 
     pub fn ok(&self) -> bool {
         self.outcome == TaskOutcome::Ok
+    }
+
+    /// Tests: a task with this outcome, tracked now.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        server: &str,
+        node: &str,
+        upid: Upid,
+        vmid: Option<u32>,
+        started: SystemTime,
+        outcome: TaskOutcome,
+    ) -> TrackedTask {
+        let now = Instant::now();
+        TrackedTask {
+            server: server.to_owned(),
+            node: node.to_owned(),
+            upid,
+            vmid,
+            started,
+            status: TaskStatus {
+                running: outcome == TaskOutcome::Running,
+                exitstatus: None,
+            },
+            finished: (outcome != TaskOutcome::Running).then_some(started),
+            outcome,
+            log_tail: Vec::new(),
+            errors: 0,
+            tracked_at: now,
+            follow_until: now + PENDING_TIMEOUT,
+        }
     }
 }
 
@@ -253,6 +304,13 @@ pub struct ServerState {
     resources_started: Option<Instant>,
     /// Tasks Xorp started here, oldest first.
     pub tracked: Vec<TrackedTask>,
+    /// Fetched (or loading) logs, by UPID: failed tracked tasks', and those
+    /// the panel asked for. Only for tasks still listed or tracked.
+    pub logs: HashMap<String, TaskLog>,
+    /// Logs wanted but not yet asked for (no client yet), as node and UPID.
+    log_queue: Vec<(String, Upid)>,
+    /// Log requests in flight, by UPID, with their node.
+    log_requests: HashMap<String, (String, Task<()>)>,
     /// The client is being built (Keychain read) off the UI thread.
     pub connecting: bool,
     /// Why the client couldn't be built.
@@ -291,6 +349,9 @@ impl ServerState {
             endpoint_gen: 0,
             resources_started: None,
             tracked: Vec::new(),
+            logs: HashMap::new(),
+            log_queue: Vec::new(),
+            log_requests: HashMap::new(),
             connecting: false,
             setup_error: None,
             kind_errors: HashMap::new(),
@@ -336,6 +397,11 @@ impl ServerState {
         self.connecting = true;
         self.requests.clear();
         self.task_requests.clear();
+        self.resources_started = None;
+        // Dropping a log request aborts it: ask again once reconnected.
+        for (upid, (node, _)) in self.log_requests.drain() {
+            self.log_queue.push((node, Upid(upid)));
+        }
         self.connect_task = None;
         self.clock = PollClock::before_probe(now);
         self.client = None;
@@ -409,6 +475,9 @@ impl ServerState {
         self.pending_marks.clear();
         self.tracked.clear();
         self.task_requests.clear();
+        self.logs.clear();
+        self.log_queue.clear();
+        self.log_requests.clear();
     }
 
     /// `kind`'s request is being sent at `now`.
@@ -443,9 +512,64 @@ impl ServerState {
                 exitstatus: None,
             },
             outcome: TaskOutcome::Running,
+            finished: None,
             log_tail: Vec::new(),
             errors: 0,
+            tracked_at: now,
             follow_until: now + PENDING_TIMEOUT,
+        });
+    }
+
+    /// Wants task `upid`'s log tail: queued for the next tick, unless it is
+    /// loading or loaded already (a failed fetch is tried again). Whether
+    /// it was queued.
+    pub fn want_log(&mut self, node: &str, upid: &Upid) -> bool {
+        if matches!(
+            self.logs.get(&upid.0),
+            Some(TaskLog::Loading | TaskLog::Lines(_))
+        ) {
+            return false;
+        }
+        self.logs.insert(upid.0.clone(), TaskLog::Loading);
+        self.log_queue.push((node.to_owned(), upid.clone()));
+        true
+    }
+
+    /// The logs to ask for now; they are then in flight.
+    fn take_log_queue(&mut self) -> Vec<(String, Upid)> {
+        std::mem::take(&mut self.log_queue)
+    }
+
+    /// Takes a log request's answer: keeps the last [`LOG_TAIL`] lines (on
+    /// the tracked task too) or the error's text. Whether it was taken: an
+    /// answer for a log no longer wanted (the endpoint changed) is dropped.
+    pub fn apply_log(&mut self, upid: &Upid, result: Result<Vec<String>, ApiError>) -> bool {
+        self.log_requests.remove(&upid.0);
+        let Some(log) = self.logs.get_mut(&upid.0) else {
+            return false;
+        };
+        if *log != TaskLog::Loading {
+            return false;
+        }
+        *log = match result {
+            Ok(mut lines) => {
+                let tail = lines.split_off(lines.len().saturating_sub(LOG_TAIL));
+                if let Some(t) = self.tracked.iter_mut().find(|t| t.upid == *upid) {
+                    t.log_tail = tail.clone();
+                }
+                TaskLog::Lines(tail)
+            }
+            Err(e) => TaskLog::Failed(e.message()),
+        };
+        true
+    }
+
+    /// Forgets the logs of tasks neither listed nor tracked any more.
+    fn prune_logs(&mut self) {
+        let tasks = &self.tasks;
+        let tracked = &self.tracked;
+        self.logs.retain(|upid, _| {
+            tasks.iter().any(|t| t.upid.0 == *upid) || tracked.iter().any(|t| t.upid.0 == *upid)
         });
     }
 
@@ -518,14 +642,19 @@ impl ServerState {
     fn ended(&mut self, upid: &Upid, now: Instant) -> TaskEnd {
         let task = self
             .tracked
-            .iter()
+            .iter_mut()
             .find(|t| t.upid == *upid)
             .expect("an ended task is tracked");
+        task.finished = Some(task.started + now.saturating_duration_since(task.tracked_at));
         let end = TaskEnd {
             upid: upid.clone(),
             vmid: task.vmid,
             outcome: task.outcome.clone(),
         };
+        if matches!(end.outcome, TaskOutcome::Failed(_)) {
+            let node = task.node.clone();
+            self.want_log(&node, upid);
+        }
         if let Some(mark) = end
             .vmid
             .and_then(|vmid| self.pending_marks.get_mut(&vmid))
@@ -544,17 +673,19 @@ impl ServerState {
                 true
             }
         });
+        self.prune_logs();
         end
     }
 
     /// A resources answer requested at `started` is in: clears the marks
-    /// whose task ended before then. If some still settle, resources are
+    /// whose task ended by then. An end at the very instant counts, so a
+    /// coarse clock never costs an extra round trip. If some still settle, resources are
     /// due again at once. Whether any cleared.
     fn settle(&mut self, started: Instant, now: Instant) -> bool {
         let settled: Vec<u32> = self
             .pending_marks
             .iter()
-            .filter(|(_, m)| m.settling_since.is_some_and(|end| started > end))
+            .filter(|(_, m)| m.settling_since.is_some_and(|end| started >= end))
             .map(|(&vmid, _)| vmid)
             .collect();
         for vmid in &settled {
@@ -644,7 +775,11 @@ impl ServerState {
                 outcome.changed = match data {
                     PollData::Resources(v) => replace(&mut self.resources, v),
                     PollData::Status(v) => replace(&mut self.nodes, v),
-                    PollData::Tasks(v) => replace(&mut self.tasks, v),
+                    PollData::Tasks(v) => {
+                        let changed = replace(&mut self.tasks, v);
+                        self.prune_logs();
+                        changed
+                    }
                 };
                 self.kind_errors.remove(&kind);
                 self.last_ok = Some(wall);
@@ -977,6 +1112,50 @@ impl Servers {
         }
     }
 
+    /// Wants the log tail of task `upid` on `node` of server `id` (the
+    /// panel's failed rows): asked for now, or once the server is polling.
+    pub fn want_log(&mut self, id: &str, node: &str, upid: &Upid, cx: &mut Context<Self>) {
+        let Some(state) = self.state_mut(id) else {
+            return;
+        };
+        if state.want_log(node, upid) {
+            self.tick(id, cx);
+            cx.emit(ServersEvent::Changed(id.to_owned()));
+            cx.notify();
+        }
+    }
+
+    /// `{kind} {target}` for task `upid` of server `id`: `start 102 db`.
+    pub fn task_title(&self, id: &str, upid: &Upid) -> String {
+        let state = self.state(id);
+        let tracked = state.and_then(|s| s.tracked.iter().find(|t| t.upid == *upid));
+        let vmid = tracked.and_then(|t| t.vmid).map(|v| v.to_string());
+        let node = tracked
+            .map(|t| t.node.as_str())
+            .or_else(|| upid.node())
+            .unwrap_or_default();
+        let kind = tasks::kind_label(upid.kind().unwrap_or("task"));
+        let target = tasks::target(
+            id,
+            node,
+            vmid.as_deref().or_else(|| upid.id()),
+            &|server, vmid| self.guest_name(server, vmid),
+        );
+        format!("{kind} {target}")
+    }
+
+    /// Guest `vmid`'s name on server `id`, as last polled.
+    pub fn guest_name(&self, id: &str, vmid: u32) -> Option<String> {
+        self.state(id)?.resources.iter().find_map(|r| match r {
+            Resource::Guest {
+                vmid: v,
+                name: Some(name),
+                ..
+            } if *v == vmid => Some(name.clone()),
+            _ => None,
+        })
+    }
+
     fn state_mut(&mut self, id: &str) -> Option<&mut ServerState> {
         self.servers.iter_mut().find(|s| s.config.id == id)
     }
@@ -991,6 +1170,21 @@ impl Servers {
     ) {
         if let Some(state) = self.state_mut(id) {
             state.resources = resources;
+            cx.notify();
+        }
+    }
+
+    /// Tests: stores `tasks` as server `id`'s last `/cluster/tasks` answer.
+    #[cfg(test)]
+    pub(crate) fn set_tasks_for_test(
+        &mut self,
+        id: &str,
+        tasks: Vec<TaskSummary>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.state_mut(id) {
+            state.tasks = tasks;
+            cx.emit(ServersEvent::Changed(id.to_owned()));
             cx.notify();
         }
     }
@@ -1056,10 +1250,14 @@ impl Servers {
     /// Starts every due request of server `id`. `false` once the server is
     /// gone, which ends its loop.
     fn tick(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        self.tick_at(id, Instant::now(), cx)
+    }
+
+    /// [`Self::tick`] at `now`.
+    fn tick_at(&mut self, id: &str, now: Instant, cx: &mut Context<Self>) -> bool {
         let Some(state) = self.state_mut(id) else {
             return false;
         };
-        let now = Instant::now();
         let given_up = state.expire_tracked(now);
         if state.expire_pending(now) || !given_up.is_empty() {
             for end in given_up {
@@ -1109,7 +1307,43 @@ impl Servers {
             });
             state.task_requests.insert(key, task);
         }
+        for (node, upid) in state.take_log_queue() {
+            let client = client.clone();
+            let host = client.host().to_owned();
+            let key = upid.0.clone();
+            let (ask_node, ask) = (node.clone(), upid.clone());
+            let work =
+                on_tokio(async move { client.task_log(&ask_node, &ask, LOG_FETCH_LIMIT).await });
+            let id = id.to_owned();
+            let task = cx.spawn(async move |this, cx| {
+                let result = work.await.unwrap_or_else(|| Err(task_stopped(host)));
+                let _ = this.update(cx, |servers, cx| {
+                    servers.on_log(&id, connect_gen, &upid, result, cx)
+                });
+            });
+            state.log_requests.insert(key, (node, task));
+        }
         true
+    }
+
+    fn on_log(
+        &mut self,
+        id: &str,
+        connect_gen: u64,
+        upid: &Upid,
+        result: Result<Vec<String>, ApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.state_mut(id) else {
+            return;
+        };
+        if state.connect_gen != connect_gen {
+            return;
+        }
+        if state.apply_log(upid, result) {
+            cx.emit(ServersEvent::Changed(id.to_owned()));
+            cx.notify();
+        }
     }
 
     fn on_task_status(
@@ -1874,6 +2108,165 @@ mod tests {
         assert_eq!(finished, FINISHED_KEPT);
         assert!(s.tracked.iter().any(|t| t.upid == upid(100) && t.running()));
         assert!(!s.tracked.iter().any(|t| t.upid == upid(1)), "oldest gone");
+    }
+
+    /// A failed tracked task's log tail is fetched once: queued at its end,
+    /// in flight once taken, its answer kept (tail only, on the tracked
+    /// task too). An OK end fetches nothing; a failed fetch may be retried.
+    #[test]
+    fn failed_task_log_is_fetched_once() {
+        let t0 = Instant::now();
+        let mut s = ServerState::new(config("a"), t0);
+        act(&mut s, 102, upid(1), t0);
+        act(&mut s, 103, upid(2), t0);
+        s.apply_task_status(&upid(1), Ok(status(false, Some("OK"))), t0);
+        assert!(s.logs.is_empty(), "an OK end fetches no log");
+        assert!(s.take_log_queue().is_empty());
+
+        s.apply_task_status(&upid(2), Ok(status(false, Some("boom"))), t0);
+        assert_eq!(s.logs.get(&upid(2).0), Some(&TaskLog::Loading));
+        assert!(!s.want_log("pve1", &upid(2)), "already wanted");
+        assert_eq!(s.take_log_queue(), vec![("pve1".to_owned(), upid(2))]);
+        assert!(s.take_log_queue().is_empty(), "in flight: not asked twice");
+        assert!(!s.want_log("pve1", &upid(2)), "loading");
+
+        let lines: Vec<String> = (1..=15).map(|n| format!("line {n}")).collect();
+        assert!(s.apply_log(&upid(2), Ok(lines)));
+        let tail: Vec<String> = (6..=15).map(|n| format!("line {n}")).collect();
+        assert_eq!(s.logs.get(&upid(2).0), Some(&TaskLog::Lines(tail.clone())));
+        let tracked = s.tracked.iter().find(|t| t.upid == upid(2)).unwrap();
+        assert_eq!(tracked.log_tail, tail);
+        assert!(!s.want_log("pve1", &upid(2)), "loaded");
+        assert!(!s.apply_log(&upid(2), Ok(Vec::new())), "a stray answer");
+
+        // A cluster task the panel opens: its fetch can fail and be retried.
+        let other = Upid("UPID:pve1:1:2:3:vzdump::root@pam:".into());
+        s.tasks = vec![TaskSummary {
+            upid: other.clone(),
+            node: "pve1".into(),
+            kind: "vzdump".into(),
+            id: None,
+            user: "root@pam".into(),
+            starttime: 3,
+            endtime: Some(4),
+            status: Some("bad".into()),
+        }];
+        assert!(s.want_log("pve1", &other));
+        s.take_log_queue();
+        assert!(s.apply_log(&other, Err(timeout())));
+        assert!(matches!(s.logs.get(&other.0), Some(TaskLog::Failed(_))));
+        assert!(s.want_log("pve1", &other), "tried again");
+
+        // Logs of tasks gone from the list and tracking are forgotten.
+        let job = Job::Poll(Ok(PollData::Tasks(Vec::new())));
+        s.apply_job(PollKind::Tasks, job, SystemTime::now(), t0);
+        assert!(!s.logs.contains_key(&other.0));
+        assert!(s.logs.contains_key(&upid(2).0), "still tracked");
+    }
+
+    /// A reconnect drops log requests in flight (aborting them) and asks
+    /// again; an endpoint change forgets every log.
+    #[test]
+    fn reconnect_requeues_logs_and_endpoint_change_forgets_them() {
+        let t0 = Instant::now();
+        let mut s = ServerState::new(config("a"), t0);
+        act(&mut s, 103, upid(2), t0);
+        s.apply_task_status(&upid(2), Ok(status(false, Some("boom"))), t0);
+        for (node, upid) in s.take_log_queue() {
+            s.log_requests.insert(upid.0, (node, Task::ready(())));
+        }
+        s.begin_connect(t0);
+        assert!(s.log_requests.is_empty());
+        assert_eq!(s.take_log_queue(), vec![("pve1".to_owned(), upid(2))]);
+        assert_eq!(s.logs.get(&upid(2).0), Some(&TaskLog::Loading));
+
+        s.reset_for_endpoint();
+        assert!(s.logs.is_empty() && s.take_log_queue().is_empty());
+        assert!(!s.apply_log(&upid(2), Ok(vec!["x".into()])), "dropped");
+        assert!(s.logs.is_empty());
+    }
+
+    /// A tracked task records when it finished, by this Mac's clock.
+    #[test]
+    fn tracked_task_records_its_finish() {
+        let t0 = Instant::now();
+        let wall = SystemTime::UNIX_EPOCH + secs(1000);
+        let mut s = ServerState::new(config("a"), t0);
+        s.track("pve1", upid(1), None, wall, t0);
+        assert_eq!(s.tracked[0].finished, None);
+        s.apply_task_status(&upid(1), Ok(status(false, Some("OK"))), t0 + secs(7));
+        assert_eq!(s.tracked[0].finished, Some(wall + secs(7)));
+    }
+
+    /// A resources request sent at the very instant the task's end was
+    /// applied settles its guest: no extra round trip.
+    #[test]
+    fn settle_counts_an_end_at_the_same_instant() {
+        let t0 = Instant::now();
+        let mut s = ServerState::new(config("a"), t0);
+        s.clock.opened();
+        act(&mut s, 102, upid(1), t0);
+        let at = t0 + secs(2);
+        s.apply_task_status(&upid(1), Ok(status(false, Some("OK"))), at);
+        let out = resources(&mut s, at, at + secs(1));
+        assert!(out.changed);
+        assert!(s.pending.is_empty());
+    }
+
+    /// A reconnect forgets the resources request it dropped, so its
+    /// start can't settle a mark later.
+    #[test]
+    fn begin_connect_forgets_the_resources_start() {
+        let t0 = Instant::now();
+        let mut s = ServerState::new(config("a"), t0);
+        s.start_kind(PollKind::Resources, t0);
+        assert_eq!(s.resources_started, Some(t0));
+        s.begin_connect(t0 + secs(1));
+        assert_eq!(s.resources_started, None);
+    }
+
+    /// A halted server (here: no secret, so no client) still gives up on a
+    /// tracked task past its follow time and says so.
+    #[test]
+    fn halted_tick_still_gives_up_expired_tasks() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.upsert_server(config("a"));
+        settings.save(&path).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let servers = cx.new(|cx| Servers::new(Some(path), store, cx));
+        cx.run_until_parked();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(&servers, move |_, e: &ServersEvent, _| {
+                seen.borrow_mut().push(e.clone())
+            })
+            .detach()
+        });
+        servers.update(&mut cx, |s, cx| {
+            assert!(s.state("a").unwrap().halted());
+            s.track_task("a", "pve1", upid(1), Some(102), cx);
+        });
+        events.borrow_mut().clear();
+        servers.update(&mut cx, |s, cx| {
+            let later = Instant::now() + PENDING_TIMEOUT + secs(1);
+            assert!(s.tick_at("a", later, cx));
+            assert_eq!(
+                s.state("a").unwrap().tracked[0].outcome,
+                TaskOutcome::Unknown
+            );
+        });
+        assert!(events.borrow().contains(&ServersEvent::TaskFinished {
+            server: "a".into(),
+            upid: upid(1),
+            outcome: TaskOutcome::Unknown,
+        }));
     }
 
     /// M1: an ended task's guest stays pending until a resources answer
