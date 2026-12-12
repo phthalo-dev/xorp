@@ -154,15 +154,15 @@ pub fn menu_for(row: &RowKey, servers: &Servers) -> Option<(String, Vec<(MenuIte
 }
 
 /// Whether choosing `item` asks first: Stop, Reboot and Remove.
+/// Derived from [`confirm_text`], the one place that decides it.
 pub fn needs_confirm(item: &MenuItem) -> bool {
-    matches!(
-        item,
-        MenuItem::Power(PowerAction::Stop | PowerAction::Reboot) | MenuItem::RemoveServer
-    )
+    confirm_text(item, "").is_some()
 }
 
 /// The confirm's text for `item` on the row labelled `label` (a guest's
-/// `{vmid} {name}`, a server's label); `None` if it needs none.
+/// `{vmid} {name}`, a server's label); `None` if it needs none. The single
+/// source of which items ask first: [`needs_confirm`] and the menu's
+/// choice both go by it.
 pub fn confirm_text(item: &MenuItem, label: &str) -> Option<String> {
     match item {
         MenuItem::Power(PowerAction::Stop) => Some(format!("Stop {label}?")),
