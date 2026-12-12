@@ -122,18 +122,27 @@ pub fn list_windows() -> String {
     )
 }
 
-/// Fields, space-separated, in this order: `pane_id window_id cursor_x cursor_y
-/// alternate_on cursor_flag keypad_cursor_flag keypad_flag insert_flag
-/// wrap_flag mouse_standard_flag mouse_button_flag mouse_any_flag
-/// mouse_sgr_flag scroll_region_upper scroll_region_lower`. All are ids or
-/// numbers. Space, not TAB: tmux replaces control characters in `-F` output
-/// with `_`.
+/// Pane discovery: `pane_id window_id`, space-separated. Modes come from
+/// [`pane_modes`], sent in the same write as the pane's captures.
 pub fn list_panes() -> String {
     format!(
         "list-panes -s -t xorp -F {}",
+        format_fields(&["pane_id", "window_id"])
+    )
+}
+
+/// One pane's modes, space-separated, in this order: `cursor_x cursor_y
+/// alternate_on cursor_flag keypad_cursor_flag keypad_flag insert_flag
+/// wrap_flag mouse_standard_flag mouse_button_flag mouse_any_flag
+/// mouse_sgr_flag scroll_region_upper scroll_region_lower mouse_all_flag
+/// alternate_saved_x alternate_saved_y`. All are numbers. `mouse_any_flag`
+/// means "some mouse mode is on"; all-motion (`?1003`) is `mouse_all_flag`.
+/// The alternate-saved cursor is `4294967295` when the alternate screen is
+/// off.
+pub fn pane_modes(pane: PaneId) -> String {
+    format!(
+        "display-message -p -t {pane} {}",
         format_fields(&[
-            "pane_id",
-            "window_id",
             "cursor_x",
             "cursor_y",
             "alternate_on",
@@ -148,6 +157,9 @@ pub fn list_panes() -> String {
             "mouse_sgr_flag",
             "scroll_region_upper",
             "scroll_region_lower",
+            "mouse_all_flag",
+            "alternate_saved_x",
+            "alternate_saved_y",
         ])
     )
 }

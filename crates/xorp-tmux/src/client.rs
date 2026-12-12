@@ -5,10 +5,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
-use crate::command::{capture_pane, list_panes, list_windows, set_window_size_latest};
+use crate::command::{capture_pane, list_panes, list_windows, pane_modes, set_window_size_latest};
 use crate::layout::{LayoutNode, parse_layout};
 use crate::protocol::{Line, LineSplitter, Notification, PaneId, WindowId, parse_line_in};
-use crate::seed::{PaneModes, Screen, capture_plan, seed_bytes};
+use crate::seed::{PaneModes, SEED_CAPTURES, seed_bytes};
 
 /// One tmux window of the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,20 +52,34 @@ enum Expect {
     Reply(u64),
     ListWindows,
     ListPanes,
-    Capture { pane: PaneId, screen: Screen },
+    Modes { pane: PaneId },
+    Capture { pane: PaneId, alternate: bool },
+}
+
+impl Expect {
+    /// The pane whose seed batch this reply belongs to.
+    fn seed_pane(&self) -> Option<PaneId> {
+        match self {
+            Expect::Modes { pane } | Expect::Capture { pane, .. } => Some(*pane),
+            _ => None,
+        }
+    }
 }
 
 /// A pane whose seed is being collected.
 #[derive(Debug)]
 struct Seed {
-    modes: PaneModes,
-    /// Capture replies still to come.
+    /// From the batch's modes reply; `None` if it failed.
+    modes: Option<PaneModes>,
+    /// Replies of the seed batch still to come.
     outstanding: usize,
-    /// The first capture's `%begin` has arrived: output from here on is not
-    /// in the capture and is held for after the seed.
+    /// A `%begin` of the batch has arrived: output from here on is not in
+    /// what has been captured so far, and is held for after the seed.
     started: bool,
-    normal: Vec<Vec<u8>>,
-    alternate: Vec<Vec<u8>>,
+    /// The `-a` capture.
+    saved: Vec<Vec<u8>>,
+    /// The plain capture.
+    active: Vec<Vec<u8>>,
     held: Vec<u8>,
 }
 
@@ -129,6 +143,10 @@ impl ControlClient {
     }
 
     /// One command line (without newline); its reply is discarded.
+    ///
+    /// `command` must be a single tmux command: no newline and no unquoted
+    /// `;`. Each `;`-separated command gets its own reply block, which would
+    /// put reply matching out of step.
     pub fn send(&mut self, command: &str) -> Vec<u8> {
         let mut out = Vec::new();
         self.command(command, Expect::Ignore, &mut out);
@@ -136,7 +154,8 @@ impl ControlClient {
     }
 
     /// One command line (without newline); its reply comes back as
-    /// `ClientEvent::Reply` with the returned token.
+    /// `ClientEvent::Reply` with the returned token. Same single-command rule
+    /// as [`ControlClient::send`].
     pub fn send_with_reply(&mut self, command: &str) -> (u64, Vec<u8>) {
         self.next_token += 1;
         let token = self.next_token;
@@ -158,6 +177,7 @@ impl ControlClient {
     }
 
     fn command(&mut self, command: &str, expect: Expect, out: &mut Vec<u8>) {
+        debug_assert!(!command.contains('\n'), "one command per line");
         self.expect.push_back(expect);
         out.extend_from_slice(command.as_bytes());
         out.push(b'\n');
@@ -174,11 +194,13 @@ impl ControlClient {
             Line::Begin { number, flags, .. } => {
                 let ours = flags & 1 != 0 && !self.expect.is_empty();
                 if ours
-                    && let Some(Expect::Capture { pane, .. }) = self.expect.front()
-                    && let Some(seed) = self.seeds.get_mut(pane)
+                    && let Some(pane) = self.expect.front().and_then(Expect::seed_pane)
+                    && let Some(seed) = self.seeds.get_mut(&pane)
                 {
-                    // Everything before this point is in the capture.
+                    // Everything before this point is in this reply or in
+                    // the batch's later captures.
                     seed.started = true;
+                    seed.held.clear();
                 }
                 self.block = Some(Block {
                     number,
@@ -233,12 +255,23 @@ impl ControlClient {
                 }
                 self.panes_listed = true;
             }
-            Expect::Capture { pane, screen } => {
+            Expect::Modes { pane } => {
                 if let Some(seed) = self.seeds.get_mut(&pane) {
                     if ok {
-                        match screen {
-                            Screen::Normal => seed.normal = lines,
-                            Screen::Alternate => seed.alternate = lines,
+                        seed.modes = lines
+                            .first()
+                            .and_then(|l| PaneModes::parse(&String::from_utf8_lossy(l)));
+                    }
+                    seed.outstanding = seed.outstanding.saturating_sub(1);
+                }
+            }
+            Expect::Capture { pane, alternate } => {
+                if let Some(seed) = self.seeds.get_mut(&pane) {
+                    if ok {
+                        if alternate {
+                            seed.saved = lines;
+                        } else {
+                            seed.active = lines;
                         }
                     }
                     seed.outstanding = seed.outstanding.saturating_sub(1);
@@ -373,19 +406,23 @@ impl ControlClient {
             else {
                 continue;
             };
-            let (Some(id), Ok(index), Ok(layout)) = (
+            let (Some(id), Ok(index)) = (
                 id.strip_prefix('@').and_then(|n| n.parse().ok()),
                 index.parse(),
-                parse_layout(layout),
             ) else {
                 continue;
             };
-            windows.push(Window {
-                id: WindowId(id),
-                index,
-                name: it.next().unwrap_or("").to_string(),
-                layout,
-            });
+            let id = WindowId(id);
+            match parse_layout(layout) {
+                Ok(layout) => windows.push(Window {
+                    id,
+                    index,
+                    name: it.next().unwrap_or("").to_string(),
+                    layout,
+                }),
+                // Keep what we had rather than treat the window as closed.
+                Err(_) => windows.extend(self.windows.iter().find(|w| w.id == id).cloned()),
+            }
         }
         windows.sort_by_key(|w| w.index);
         if self.attached {
@@ -419,18 +456,17 @@ impl ControlClient {
         }
     }
 
-    /// Applies a `list_panes` reply and starts seeding panes not yet known.
+    /// Applies a `list_panes` reply (`pane_id window_id`) and starts seeding
+    /// panes not yet known.
     fn apply_panes(&mut self, lines: &[Vec<u8>], out: &mut Out) {
         for line in lines {
             let line = String::from_utf8_lossy(line);
-            let fields: Vec<&str> = line.split(' ').collect();
-            if fields.len() != 16 {
+            let Some((pane, window)) = line.split_once(' ') else {
                 continue;
-            }
-            let (Some(pane), Some(window), Some(mut modes)) = (
-                fields[0].strip_prefix('%').and_then(|n| n.parse().ok()),
-                fields[1].strip_prefix('@').and_then(|n| n.parse().ok()),
-                PaneModes::parse(&fields[2..]),
+            };
+            let (Some(pane), Some(window)) = (
+                pane.strip_prefix('%').and_then(|n| n.parse().ok()),
+                window.strip_prefix('@').and_then(|n| n.parse().ok()),
             ) else {
                 continue;
             };
@@ -445,23 +481,26 @@ impl ControlClient {
             {
                 continue;
             }
-            modes.rows = self.pane_rows(pane).unwrap_or(0);
-            let plan = capture_plan(modes.alternate_on);
-            for &(screen, flag) in &plan {
+            // The seed batch: modes, then the captures, in one write. This
+            // relies on tmux running one write's commands without reading
+            // pane output in between, so the modes match the captures
+            // (Task 5 checks this on real tmux).
+            self.command(&pane_modes(pane), Expect::Modes { pane }, &mut out.commands);
+            for alternate in SEED_CAPTURES {
                 self.command(
-                    &capture_pane(pane, flag),
-                    Expect::Capture { pane, screen },
+                    &capture_pane(pane, alternate),
+                    Expect::Capture { pane, alternate },
                     &mut out.commands,
                 );
             }
             self.seeds.insert(
                 pane,
                 Seed {
-                    modes,
-                    outstanding: plan.len(),
+                    modes: None,
+                    outstanding: 1 + SEED_CAPTURES.len(),
                     started: false,
-                    normal: Vec::new(),
-                    alternate: Vec::new(),
+                    saved: Vec::new(),
+                    active: Vec::new(),
                     held: Vec::new(),
                 },
             );
@@ -489,13 +528,16 @@ impl ControlClient {
             .collect();
         ready.sort();
         for pane in ready {
-            let Some(mut seed) = self.seeds.remove(&pane) else {
+            let Some(seed) = self.seeds.remove(&pane) else {
                 continue;
             };
-            if let Some(rows) = self.pane_rows(pane) {
-                seed.modes.rows = rows;
-            }
-            let data = seed_bytes(&seed.modes, &seed.normal, &seed.alternate, &seed.held);
+            let rows = self.pane_rows(pane).unwrap_or(0);
+            let modes = seed.modes.unwrap_or(PaneModes {
+                scroll_region: (0, rows.saturating_sub(1)),
+                ..PaneModes::default()
+            });
+            let modes = PaneModes { rows, ..modes };
+            let data = seed_bytes(&modes, &seed.saved, &seed.active, &seed.held);
             self.live.insert(pane);
             out.events.push(ClientEvent::PaneOutput { pane, data });
         }

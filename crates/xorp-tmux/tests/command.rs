@@ -107,9 +107,15 @@ fn list_formats_use_spaces() {
         list_windows(),
         "list-windows -t xorp -F '#{window_id} #{window_index} #{window_layout} #{window_active} #{window_name}'"
     );
-    let p = list_panes();
-    assert!(p.starts_with("list-panes -s -t xorp -F '#{pane_id} #{window_id} #{cursor_x}"));
-    assert!(p.ends_with("#{scroll_region_upper} #{scroll_region_lower}'"));
-    assert_eq!(p.matches("#{").count(), 16);
-    assert!(!p.contains('\t'));
+    assert_eq!(
+        list_panes(),
+        "list-panes -s -t xorp -F '#{pane_id} #{window_id}'"
+    );
+    let m = pane_modes(PaneId(4));
+    assert!(m.starts_with("display-message -p -t %4 '#{cursor_x} #{cursor_y} #{alternate_on}"));
+    assert!(m.ends_with(
+        "#{scroll_region_lower} #{mouse_all_flag} #{alternate_saved_x} #{alternate_saved_y}'"
+    ));
+    assert_eq!(m.matches("#{").count(), 17);
+    assert!(!m.contains('\t'));
 }

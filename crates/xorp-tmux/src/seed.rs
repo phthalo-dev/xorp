@@ -23,6 +23,9 @@ pub struct PaneModes {
     /// `(x, y)`, 0-based.
     pub cursor: (u16, u16),
     pub alternate_on: bool,
+    /// The normal screen's saved cursor `(x, y)` while the alternate screen
+    /// is on; restored when the pane leaves the alternate screen.
+    pub alternate_saved: Option<(u16, u16)>,
     pub cursor_visible: bool,
     pub app_cursor: bool,
     pub app_keypad: bool,
@@ -37,19 +40,38 @@ pub struct PaneModes {
     pub rows: u16,
 }
 
+impl Default for PaneModes {
+    /// A fresh terminal's modes, used when the pane's modes reply failed.
+    fn default() -> Self {
+        PaneModes {
+            cursor: (0, 0),
+            alternate_on: false,
+            alternate_saved: None,
+            cursor_visible: true,
+            app_cursor: false,
+            app_keypad: false,
+            insert: false,
+            wrap: true,
+            mouse: MouseReport::Off,
+            sgr_mouse: false,
+            scroll_region: (0, 0),
+            rows: 0,
+        }
+    }
+}
+
 impl PaneModes {
-    /// Parses the fields after `pane_id window_id` of a `list_panes` row:
-    /// `cursor_x cursor_y alternate_on cursor_flag keypad_cursor_flag
-    /// keypad_flag insert_flag wrap_flag mouse_standard_flag mouse_button_flag
-    /// mouse_any_flag mouse_sgr_flag scroll_region_upper scroll_region_lower`.
-    /// `rows` is left 0 for the caller to fill from the layout.
-    pub(crate) fn parse(fields: &[&str]) -> Option<Self> {
-        if fields.len() != 14 {
+    /// Parses a [`pane_modes`](crate::command::pane_modes) reply line. `rows`
+    /// is left 0 for the caller to fill from the layout.
+    pub(crate) fn parse(line: &str) -> Option<Self> {
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.len() != 17 {
             return None;
         }
         let n = |i: usize| fields[i].parse::<u16>().ok();
-        let b = |i: usize| n(i).map(|v| v != 0);
-        let mouse = if b(10)? {
+        let b = |i: usize| fields[i].parse::<u8>().ok().map(|v| v != 0);
+        // `mouse_any_flag` (10) only says some mouse mode is on.
+        let mouse = if b(14)? {
             MouseReport::Any
         } else if b(9)? {
             MouseReport::Button
@@ -58,9 +80,16 @@ impl PaneModes {
         } else {
             MouseReport::Off
         };
+        let alternate_on = b(2)?;
+        // UINT_MAX when there is no saved cursor; `n` rejects it.
+        let alternate_saved = match (n(15), n(16)) {
+            (Some(x), Some(y)) if alternate_on => Some((x, y)),
+            _ => None,
+        };
         Some(PaneModes {
             cursor: (n(0)?, n(1)?),
-            alternate_on: b(2)?,
+            alternate_on,
+            alternate_saved,
             cursor_visible: b(3)?,
             app_cursor: b(4)?,
             app_keypad: b(5)?,
@@ -105,28 +134,14 @@ pub fn mode_sequence(modes: &PaneModes) -> Vec<u8> {
     s.into_bytes()
 }
 
-/// Which screen a capture holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Screen {
-    /// The normal screen (with history when it is the active screen).
-    Normal,
-    /// The alternate screen.
-    Alternate,
-}
-
-/// The captures to request for a pane, in send order, as `(screen, -a flag)`.
-///
-/// When the alternate screen is on, tmux's plain capture returns the visible
-/// alternate screen and `-a` returns the saved normal screen. The order here
-/// is only the request order; [`seed_bytes`] assembles by screen, so flipping
-/// it is a one-line change.
-pub(crate) fn capture_plan(alternate_on: bool) -> Vec<(Screen, bool)> {
-    if alternate_on {
-        vec![(Screen::Normal, true), (Screen::Alternate, false)]
-    } else {
-        vec![(Screen::Normal, false)]
-    }
-}
+/// The captures in a pane's seed batch, in send order, as their `-a` flag.
+/// Both are always sent, because whether the alternate screen is on is only
+/// known from the modes reply in the same batch. When it is on, tmux's plain
+/// capture returns the visible alternate screen and `-a` the saved normal
+/// screen; when it is off, `-a` fails and the plain capture is the normal
+/// screen. [`seed_bytes`] assembles by screen, so flipping the order here is
+/// a one-line change.
+pub(crate) const SEED_CAPTURES: [bool; 2] = [true, false];
 
 /// Joins captured lines with `\r\n` and no trailing `\r\n`, which would
 /// scroll the seeded screen by a line.
@@ -141,17 +156,29 @@ fn join(lines: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// One pane's seed: the normal capture; if the alternate screen is on,
-/// `?1049h`, cursor home and the alternate capture; then [`mode_sequence`]
-/// and the output held since the first capture began.
+/// One pane's seed: the normal-screen capture; if the alternate screen is
+/// on, the normal screen's saved cursor, `?1049h`, cursor home and the
+/// alternate capture; then [`mode_sequence`] and the held output.
+///
+/// `saved` is the `-a` capture and `active` the plain one.
 pub(crate) fn seed_bytes(
     modes: &PaneModes,
-    normal: &[Vec<u8>],
-    alternate: &[Vec<u8>],
+    saved: &[Vec<u8>],
+    active: &[Vec<u8>],
     held: &[u8],
 ) -> Vec<u8> {
+    let (normal, alternate) = if modes.alternate_on {
+        (saved, active)
+    } else {
+        (active, &[][..])
+    };
     let mut out = join(normal);
     if modes.alternate_on {
+        if let Some((x, y)) = modes.alternate_saved {
+            // `?1049h` saves this cursor; leaving the alternate screen
+            // restores it.
+            out.extend(format!("\x1b[{};{}H", u32::from(y) + 1, u32::from(x) + 1).bytes());
+        }
         // Reset SGR so `?1049h`'s saved cursor carries no capture colours, and
         // home the cursor: `?1049h` leaves it where it was.
         out.extend_from_slice(b"\x1b[m\x1b[?1049h\x1b[H");
