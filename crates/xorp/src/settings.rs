@@ -98,6 +98,16 @@ pub struct SidebarSettings {
 }
 
 pub const SIDEBAR_WIDTH: u32 = 260;
+/// The widths a saved (perhaps hand-edited) value is clamped to.
+pub const SIDEBAR_MIN_WIDTH: u32 = 160;
+pub const SIDEBAR_MAX_WIDTH: u32 = 600;
+
+impl SidebarSettings {
+    /// The saved width, within [`SIDEBAR_MIN_WIDTH`]..=[`SIDEBAR_MAX_WIDTH`].
+    pub fn clamped_width(&self) -> u32 {
+        self.width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+    }
+}
 
 impl Default for SidebarSettings {
     fn default() -> Self {
@@ -361,6 +371,16 @@ mod tests {
         };
         s.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap().sidebar, s.sidebar);
+        let clamp = |width| {
+            SidebarSettings {
+                visible: true,
+                width,
+            }
+            .clamped_width()
+        };
+        assert_eq!(clamp(0), SIDEBAR_MIN_WIDTH);
+        assert_eq!(clamp(100_000), SIDEBAR_MAX_WIDTH);
+        assert_eq!(clamp(300), 300);
         // A partial entry fills in the rest.
         std::fs::write(&path, br#"{"sidebar": {"visible": false}}"#).unwrap();
         assert_eq!(

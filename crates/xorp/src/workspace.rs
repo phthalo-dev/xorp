@@ -10,9 +10,12 @@
 //!
 //! While a server is configured the sidebar's resource tree sits left of
 //! the tabs (⌘B hides it, ⌘0 focuses it, Esc there returns focus to the
-//! active tab); its visibility is saved. The sidebar follows the servers
-//! itself, so the workspace re-renders only when the first server is added
-//! or the last removed.
+//! active tab); its visibility is saved. The sidebar observes the servers
+//! itself; the workspace's own observer acts (and notifies) only when the
+//! first server is added or the last removed. A poll that changes the
+//! sidebar's rows still re-renders the workspace (GPUI marks a notified
+//! view's ancestors dirty), but the sidebar is embedded cached, so the
+//! workspace's other re-renders don't re-render it.
 //!
 //! Nodes stay in the order they were added; a tab's `node` is its index.
 //! Closing a node drops it, which detaches: the tmux session lives on.
@@ -47,8 +50,9 @@ use std::time::{Duration, Instant};
 use gpui::{
     App, AppContext, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable,
     FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, canvas, div, point, prelude::FluentBuilder, px,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
+    StyleRefinement, Styled, Subscription, Task, Window, canvas, div, point,
+    prelude::FluentBuilder, px,
 };
 use xorp_ssh::{HostSpec, SshConnection};
 use xorp_terminal::TermSize;
@@ -217,7 +221,9 @@ impl Workspace {
             .map(|path| settings::Settings::load_or_default(&path))
             .unwrap_or_default();
         let servers = cx.new(|cx| Servers::new(settings::settings_path(), secret_store(), cx));
-        let width = px(saved.sidebar.width as f32);
+        let mut sidebar_settings = saved.sidebar;
+        sidebar_settings.width = sidebar_settings.clamped_width();
+        let width = px(sidebar_settings.width as f32);
         let sidebar = cx.new(|cx| Sidebar::new(servers.clone(), width, cx));
         let sidebar_events = cx.subscribe_in(&sidebar, window, Self::on_sidebar_event);
         let has_servers = servers.read(cx).iter().next().is_some();
@@ -236,12 +242,13 @@ impl Workspace {
             has_servers,
             _servers_observe: None,
             sidebar,
-            sidebar_settings: saved.sidebar,
+            sidebar_settings,
             _sidebar_events: sidebar_events,
         };
+        ws.sync_sidebar(cx);
         // Only the first server added or the last removed changes what the
-        // workspace draws; polls re-render the sidebar alone. The last one
-        // removed with no node open: the full-window form.
+        // workspace draws. The last one removed with no node open: the
+        // full-window form.
         ws._servers_observe =
             Some(
                 cx.observe_in(&ws.servers, window, |ws, servers, window, cx| {
@@ -249,11 +256,14 @@ impl Workspace {
                     if has_servers == ws.has_servers {
                         return;
                     }
+                    // Asked before the sidebar goes from the frame.
+                    let sidebar_focused = ws.sidebar.focus_handle(cx).contains_focused(window, cx);
                     ws.has_servers = has_servers;
+                    ws.sync_sidebar(cx);
                     if ws.full_window() && ws.overlay.is_none() {
                         ws.overlay = Some(ws.add_server_view(window, cx));
                     }
-                    if !has_servers {
+                    if !has_servers && sidebar_focused {
                         ws.focus_active(true, window, cx);
                     }
                     cx.notify();
@@ -295,20 +305,29 @@ impl Workspace {
         self.has_servers && self.sidebar_settings.visible
     }
 
+    /// Tells the sidebar whether it is drawn, so a hidden one skips its
+    /// rebuilds.
+    fn sync_sidebar(&mut self, cx: &mut Context<Self>) {
+        let shown = self.sidebar_shown();
+        self.sidebar.update(cx, |s, cx| s.set_shown(shown, cx));
+    }
+
     fn set_sidebar_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.sidebar_settings.visible == visible {
             return;
         }
         self.sidebar_settings.visible = visible;
+        self.sync_sidebar(cx);
         if let Some(path) = settings::settings_path() {
             save_sidebar(&path, self.sidebar_settings);
         }
         cx.notify();
     }
 
-    /// ⌘B. Hiding it while it has focus gives focus to the active tab.
+    /// ⌘B. Hiding it while it has focus gives focus to the active tab. Not
+    /// over an overlay.
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.has_servers {
+        if !self.has_servers || self.overlay.is_some() || self.picker.is_some() {
             return;
         }
         let visible = !self.sidebar_settings.visible;
@@ -1548,7 +1567,11 @@ impl Workspace {
 
     /// The window's layout under any overlay: the sidebar (if shown) left
     /// of `main`, with the tasks strip's slot below both (Task 9).
+    /// The sidebar is cached: re-rendered only when it notifies.
     fn frame(&self, sidebar: Option<Entity<Sidebar>>, main: impl IntoElement) -> impl IntoElement {
+        let width = px(self.sidebar_settings.width as f32);
+        let sidebar =
+            sidebar.map(|s| s.cached(StyleRefinement::default().flex_none().w(width).h_full()));
         div().size_full().flex().flex_col().child(
             div()
                 .flex_1()

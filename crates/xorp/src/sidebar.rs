@@ -1,8 +1,16 @@
 //! The sidebar: the servers' resource tree ([`crate::tree`]) as a list.
 //!
-//! It observes [`Servers`] and rebuilds its rows on every change, so a poll
-//! re-renders only the sidebar. The selection is kept by [`RowKey`] through
-//! refreshes ([`keep_selection`]).
+//! It observes [`Servers`] and, while shown, rebuilds its rows on every
+//! change, notifying only when the rows or the selection changed; hidden, it
+//! skips that and rebuilds when shown again. (A notify still re-renders the
+//! workspace, as GPUI marks a view's ancestors dirty; the workspace embeds
+//! the sidebar cached, so its own re-renders, like terminal output, don't
+//! re-render the sidebar.)
+//!
+//! The selection is kept by [`RowKey`] through refreshes
+//! ([`keep_selection`]). The row the user chose is kept apart from the one
+//! shown: while a filter hides it a nearby row is shown selected, and
+//! clearing the filter brings the user's row back if it still exists.
 //!
 //! Keys act only while it has focus (the `Sidebar` context): ↑ ↓ move, ← →
 //! collapse and expand (or walk to the parent and first child), Enter opens
@@ -64,7 +72,13 @@ pub struct Sidebar {
     /// Keys whose default expansion was applied already.
     seen: HashSet<RowKey>,
     filter: String,
+    /// The row shown selected.
     selected: Option<RowKey>,
+    /// The row the user selected; `selected` differs while a filter hides
+    /// it.
+    chosen: Option<RowKey>,
+    /// Drawn: rows are rebuilt only while shown.
+    shown: bool,
     scroll: UniformListScrollHandle,
     theme: TerminalTheme,
     _observe: Subscription,
@@ -119,7 +133,11 @@ fn local_hh_mm(at: SystemTime) -> String {
 
 impl Sidebar {
     pub fn new(servers: Entity<Servers>, width: Pixels, cx: &mut Context<Self>) -> Self {
-        let observe = cx.observe(&servers, |sidebar, _, cx| sidebar.refresh(cx));
+        let observe = cx.observe(&servers, |sidebar, _, cx| {
+            if sidebar.shown {
+                sidebar.refresh(cx);
+            }
+        });
         let mut sidebar = Sidebar {
             servers,
             focus_handle: cx.focus_handle(),
@@ -129,6 +147,8 @@ impl Sidebar {
             seen: HashSet::new(),
             filter: String::new(),
             selected: None,
+            chosen: None,
+            shown: true,
             scroll: UniformListScrollHandle::new(),
             theme: TerminalTheme::default_dark(),
             _observe: observe,
@@ -153,6 +173,18 @@ impl Sidebar {
         window.focus(&self.focus_handle, cx);
     }
 
+    /// Whether the workspace draws it. Hidden, polls don't rebuild the
+    /// rows; showing it again does, at once.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if shown == self.shown {
+            return;
+        }
+        self.shown = shown;
+        if shown {
+            self.refresh(cx);
+        }
+    }
+
     /// Rebuilds the rows from the servers, keeping the selection by key.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         // Task 8 seam: read `ServerState.pending` here once it exists.
@@ -164,12 +196,24 @@ impl Sidebar {
             .collect();
         seed_expanded(&trees, &mut self.expanded, &mut self.seen);
         let rows = flatten(&trees, &self.expanded, &self.filter);
-        // With nothing shown (a filter matching nothing) the selection
-        // waits for the rows to come back.
-        if let Some(i) = keep_selection(self.selected.as_ref(), &rows) {
+        let old_selected = self.selected.clone();
+        let chosen = self
+            .chosen
+            .as_ref()
+            .and_then(|key| rows.iter().position(|r| r.key == *key));
+        if let Some(i) = chosen {
             self.selected = Some(rows[i].key.clone());
+        } else if let Some(i) = keep_selection(self.selected.as_ref(), self.selected_index(), &rows)
+        {
+            // With nothing shown (a filter matching nothing) the selection
+            // waits for the rows to come back.
+            self.selected = Some(rows[i].key.clone());
+            if self.filter.is_empty() {
+                // The user's row is gone, not just filtered out.
+                self.chosen = self.selected.clone();
+            }
         }
-        if rows != self.rows {
+        if rows != self.rows || self.selected != old_selected {
             self.rows = rows;
             cx.notify();
         }
@@ -183,6 +227,7 @@ impl Sidebar {
     fn select(&mut self, i: usize, cx: &mut Context<Self>) {
         if let Some(row) = self.rows.get(i) {
             self.selected = Some(row.key.clone());
+            self.chosen = self.selected.clone();
             self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
             cx.notify();
         }
@@ -693,5 +738,80 @@ mod view_tests {
             events.as_slice(),
             [SidebarEvent::Menu(RowKey::Server(id), _), SidebarEvent::Escape] if id == "s1"
         ));
+    }
+
+    fn lab_sidebar(cx: &mut TestAppContext) -> (Entity<Servers>, Entity<Sidebar>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = crate::settings::Settings::default();
+        settings.upsert_server(ServerConfig {
+            id: "s1".into(),
+            label: "Lab".into(),
+            host: "pve.invalid".into(),
+            port: 8006,
+            token_id: "root@pam!xorp".into(),
+            cert_sha256: None,
+            cert_system_trusted: false,
+            node_overrides: Default::default(),
+        });
+        settings.save(&path).unwrap();
+        // No secret stored: it never connects anywhere.
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let servers = cx.new(|cx| Servers::new(Some(path), store, cx));
+        cx.run_until_parked();
+        servers.update(cx, |s, cx| s.set_resources_for_test("s1", lab(), cx));
+        let sidebar = cx.new(|cx| Sidebar::new(servers.clone(), px(260.), cx));
+        (servers, sidebar)
+    }
+
+    fn lab() -> Vec<proxmox_api::Resource> {
+        use proxmox_api::{GuestKind, Resource};
+        let guest = |vmid, name: &str| Resource::Guest {
+            kind: GuestKind::Lxc,
+            vmid,
+            node: "pve1".into(),
+            name: Some(name.into()),
+            status: "running".into(),
+            template: false,
+        };
+        vec![guest(100, "web"), guest(102, "db"), guest(104, "mail")]
+    }
+
+    fn guest(vmid: u32) -> RowKey {
+        RowKey::Guest {
+            server: "s1".into(),
+            vmid,
+        }
+    }
+
+    #[test]
+    fn clearing_the_filter_restores_the_chosen_row() {
+        let mut cx = TestAppContext::single();
+        let (_servers, sidebar) = lab_sidebar(&mut cx);
+        sidebar.update(&mut cx, |s, cx| {
+            let i = s.rows().iter().position(|r| r.key == guest(102)).unwrap();
+            s.select(i, cx);
+            s.set_filter("web".into(), cx);
+            assert_eq!(s.selected(), Some(&guest(100)), "a nearby row stands in");
+            s.set_filter("we".into(), cx);
+            s.set_filter(String::new(), cx);
+            assert_eq!(s.selected(), Some(&guest(102)), "the user's row is back");
+        });
+    }
+
+    #[test]
+    fn hidden_sidebar_rebuilds_when_shown() {
+        let mut cx = TestAppContext::single();
+        let (servers, sidebar) = lab_sidebar(&mut cx);
+        let count = |cx: &mut TestAppContext| sidebar.read_with(cx, |s, _| s.rows().len());
+        assert_eq!(count(&mut cx), 5);
+        sidebar.update(&mut cx, |s, cx| s.set_shown(false, cx));
+        let mut fewer = lab();
+        fewer.pop();
+        servers.update(&mut cx, |s, cx| s.set_resources_for_test("s1", fewer, cx));
+        cx.run_until_parked();
+        assert_eq!(count(&mut cx), 5, "hidden: not rebuilt");
+        sidebar.update(&mut cx, |s, cx| s.set_shown(true, cx));
+        assert_eq!(count(&mut cx), 4);
     }
 }

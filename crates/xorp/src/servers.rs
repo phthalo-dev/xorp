@@ -478,6 +478,20 @@ impl Servers {
         self.servers.iter_mut().find(|s| s.config.id == id)
     }
 
+    /// Tests: stores `resources` as server `id`'s last poll answer.
+    #[cfg(test)]
+    pub(crate) fn set_resources_for_test(
+        &mut self,
+        id: &str,
+        resources: Vec<Resource>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.state_mut(id) {
+            state.resources = resources;
+            cx.notify();
+        }
+    }
+
     /// Adds a server's state and poll loop, and connects it.
     fn insert(&mut self, config: ServerConfig, secret: Option<Secret>, cx: &mut Context<Self>) {
         let id = config.id.clone();

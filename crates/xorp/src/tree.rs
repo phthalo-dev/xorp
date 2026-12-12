@@ -403,8 +403,13 @@ fn storage_item(server: &str, r: &Resource, dimmed: bool) -> Option<Item> {
 
 /// The index of `old` in `rows` after a refresh; if it is gone, the nearest
 /// row that survived: a neighbouring guest, else its node or storage
-/// branch, else its server, else the first row.
-pub fn keep_selection(old: Option<&RowKey>, rows: &[Row]) -> Option<usize> {
+/// branch, else its server, else (its server gone too) the row now where it
+/// was, `old_index`, clamped to the last row.
+pub fn keep_selection(
+    old: Option<&RowKey>,
+    old_index: Option<usize>,
+    rows: &[Row],
+) -> Option<usize> {
     let old = old?;
     if rows.is_empty() {
         return None;
@@ -442,7 +447,7 @@ pub fn keep_selection(old: Option<&RowKey>, rows: &[Row]) -> Option<usize> {
     };
     fallback
         .or_else(|| find(&RowKey::Server(server.to_owned())))
-        .or(Some(0))
+        .or(Some(old_index.map_or(0, |i| i.min(rows.len() - 1))))
 }
 
 /// Expands servers and nodes the first time they are seen; storage
@@ -839,18 +844,23 @@ mod tests {
         let expanded = all_expanded(&servers);
         let rows = flatten(&servers, &expanded, "");
         let at = |rows: &[Row], i: Option<usize>| rows[i.unwrap()].key.clone();
+        let index = |rows: &[Row], key: &RowKey| rows.iter().position(|r| r.key == *key);
 
-        assert_eq!(keep_selection(None, &rows), None);
-        assert_eq!(at(&rows, keep_selection(Some(&g(102)), &rows)), g(102));
+        assert_eq!(keep_selection(None, None, &rows), None);
+        let i102 = index(&rows, &g(102));
+        assert_eq!(
+            at(&rows, keep_selection(Some(&g(102)), i102, &rows)),
+            g(102)
+        );
 
         // A refresh that adds a guest before it: same key, new index.
         let mut more = res.clone();
         more.push(guest(GuestKind::Qemu, 99, "pve1", "new", "running"));
         let servers = [server(&more, &none)];
         let moved = flatten(&servers, &expanded, "");
-        let i = keep_selection(Some(&g(102)), &moved);
+        let i = keep_selection(Some(&g(102)), i102, &moved);
         assert_eq!(at(&moved, i), g(102));
-        assert_ne!(i, keep_selection(Some(&g(102)), &rows));
+        assert_ne!(i, i102);
 
         // Guest 101 removed: the nearest VMID on that server.
         let fewer: Vec<_> = res
@@ -860,7 +870,11 @@ mod tests {
             .collect();
         let servers = [server(&fewer, &none)];
         let gone = flatten(&servers, &expanded, "");
-        assert_eq!(at(&gone, keep_selection(Some(&g(101)), &gone)), g(100));
+        let i101 = index(&rows, &g(101));
+        assert_eq!(
+            at(&gone, keep_selection(Some(&g(101)), i101, &gone)),
+            g(100)
+        );
 
         // A storage entry gone: its branch.
         let st = RowKey::Storage {
@@ -868,7 +882,10 @@ mod tests {
             node: "pve1".into(),
             storage: "zfs".into(),
         };
-        assert_eq!(at(&rows, keep_selection(Some(&st), &rows)), sg("pve1"));
+        assert_eq!(
+            at(&rows, keep_selection(Some(&st), Some(8), &rows)),
+            sg("pve1")
+        );
 
         // A whole node gone: its server.
         let n = RowKey::Node {
@@ -876,14 +893,48 @@ mod tests {
             node: "pve7".into(),
         };
         assert_eq!(
-            at(&rows, keep_selection(Some(&n), &rows)),
+            at(&rows, keep_selection(Some(&n), Some(3), &rows)),
             RowKey::Server("s1".into())
         );
+        assert_eq!(keep_selection(Some(&n), Some(3), &[]), None);
+    }
 
-        // The server gone: the first row; no rows: nothing.
-        let other = RowKey::Server("zz".into());
-        assert_eq!(keep_selection(Some(&other), &rows), Some(0));
-        assert_eq!(keep_selection(Some(&other), &[]), None);
+    #[test]
+    fn removed_server_selects_the_nearest_row() {
+        let res = lab();
+        let none = HashSet::new();
+        let named = |id: &'static str, label: &'static str| TreeServer {
+            id,
+            label,
+            ..server(&res, &none)
+        };
+        let three = [named("a", "A"), named("b", "B"), named("c", "C")];
+        let expanded = all_expanded(&three);
+        let before = flatten(&three, &expanded, "");
+        let index = |rows: &[Row], key: &RowKey| rows.iter().position(|r| r.key == *key);
+
+        // The middle server removed while its row was selected: the row
+        // that took its place (C's), not the first row.
+        let b = RowKey::Server("b".into());
+        let b_guest = RowKey::Guest {
+            server: "b".into(),
+            vmid: 102,
+        };
+        let two = [named("a", "A"), named("c", "C")];
+        let after = flatten(&two, &expanded, "");
+        let i = keep_selection(Some(&b), index(&before, &b), &after);
+        assert_eq!(after[i.unwrap()].key, RowKey::Server("c".into()));
+        // One of its guests: the same place too, never row 0.
+        let i = keep_selection(Some(&b_guest), index(&before, &b_guest), &after);
+        assert_eq!(i, index(&before, &b_guest));
+        assert_ne!(i, Some(0));
+
+        // The last server removed: clamped to the last row left.
+        let c = RowKey::Server("c".into());
+        let i = keep_selection(Some(&c), index(&before, &c), &after[..3]);
+        assert_eq!(i, Some(2));
+        // No old index at all: the first row.
+        assert_eq!(keep_selection(Some(&b), None, &after), Some(0));
     }
 
     #[test]
