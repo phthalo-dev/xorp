@@ -21,6 +21,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use async_channel::Receiver;
 use gpui::{AppContext, Context, Entity, EventEmitter, Task, Window};
 use xorp_ssh::{HostSpec, PtyChannel, SshConnection};
 use xorp_terminal::TermSize;
@@ -51,6 +52,14 @@ pub enum NodeState {
     },
     /// tmux sent `%exit`: the session is gone. Reconnect starts a new one.
     Ended,
+}
+
+impl NodeState {
+    /// Only a dead tmux attach reconnects: not while one is in progress or
+    /// live, and a plain shell reconnects itself.
+    pub fn can_reconnect(&self) -> bool {
+        matches!(self, NodeState::Disconnected { .. } | NodeState::Ended)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +180,8 @@ struct Mirror {
     pending: HashMap<u64, Pending>,
     /// New windows/panes from replies, announced once they exist.
     announce: Vec<NodeEvent>,
+    /// The current attach saw `%exit`.
+    exited: bool,
 }
 
 impl Mirror {
@@ -182,6 +193,48 @@ impl Mirror {
     fn detach(&mut self) {
         self.pending.clear();
         self.announce.clear();
+    }
+
+    /// A fresh attach starts.
+    fn begin(&mut self) {
+        self.detach();
+        self.exited = false;
+    }
+
+    /// The control channel closed: `Disconnected`, unless `%exit` came first
+    /// (then the node is already `Ended` and the close means nothing more).
+    fn closed(&self, reason: String) -> Option<NodeState> {
+        (!self.exited).then_some(NodeState::Disconnected { reason })
+    }
+
+    /// Applies one `feed`'s events. `client_windows` is the client's state
+    /// after that feed; it is copied once per batch, not per event. Nothing
+    /// after `%exit` is applied.
+    fn apply_all(
+        &mut self,
+        events: Vec<ClientEvent>,
+        client_windows: &[xorp_tmux::Window],
+    ) -> Vec<Action> {
+        if events.is_empty() {
+            return Vec::new();
+        }
+        // Events come only after `Attached`, when the client's list is
+        // complete; before that the previous attach's windows stay.
+        self.windows.clear();
+        self.windows.extend_from_slice(client_windows);
+        let mut out = Vec::new();
+        for event in events {
+            if self.exited {
+                break;
+            }
+            self.apply_one(event, &mut out);
+        }
+        out
+    }
+
+    #[cfg(test)]
+    fn apply(&mut self, event: ClientEvent, client_windows: &[xorp_tmux::Window]) -> Vec<Action> {
+        self.apply_all(vec![event], client_windows)
     }
 
     fn size_of(&self, pane: PaneId) -> Option<TermSize> {
@@ -200,20 +253,14 @@ impl Mirror {
             .collect()
     }
 
-    /// `client_windows` is the client's state after the `feed` that produced
-    /// `event` (all of that feed's events see the same final state).
-    fn apply(&mut self, event: ClientEvent, client_windows: &[xorp_tmux::Window]) -> Vec<Action> {
-        // Events come only after `Attached`, when the client's list is
-        // complete; before that the previous attach's windows stay.
-        self.windows = client_windows.to_vec();
-        let mut out = Vec::new();
+    fn apply_one(&mut self, event: ClientEvent, out: &mut Vec<Action>) {
         match event {
             ClientEvent::Attached => {
                 let mut old: Vec<PaneId> = self.panes.iter().copied().collect();
                 old.sort();
                 let (kept, _, removed) = reconcile(&old, &self.layout_panes());
                 for pane in removed {
-                    self.remove(pane, &mut out);
+                    self.remove(pane, out);
                 }
                 for pane in kept {
                     let size = self.size_of(pane).unwrap_or(INITIAL_SIZE);
@@ -237,7 +284,7 @@ impl Mirror {
                     .collect();
                 gone.sort();
                 for pane in gone {
-                    self.remove(pane, &mut out);
+                    self.remove(pane, out);
                 }
                 out.push(Action::Emit(NodeEvent::WindowsChanged));
             }
@@ -267,7 +314,7 @@ impl Mirror {
             }
             ClientEvent::PaneClosed(pane) => {
                 if self.panes.contains(&pane) {
-                    self.remove(pane, &mut out);
+                    self.remove(pane, out);
                 }
             }
             ClientEvent::Reply { token, ok, lines } => {
@@ -280,10 +327,13 @@ impl Mirror {
                 };
                 self.announce.extend(announce);
             }
-            ClientEvent::Exit(_) => out.push(Action::Ended),
+            ClientEvent::Exit(_) => {
+                self.exited = true;
+                self.announce.clear();
+                out.push(Action::Ended);
+            }
         }
-        self.flush_announcements(&mut out);
-        out
+        self.flush_announcements(out);
     }
 
     fn remove(&mut self, pane: PaneId, out: &mut Vec<Action>) {
@@ -312,24 +362,63 @@ impl Mirror {
 }
 
 /// The live control channel of one attach.
+/// Bytes for `lines`, after every line the panes have queued so far: a
+/// direct command never overtakes keystrokes typed before it.
+fn encode(client: &mut ControlClient, queued: &Receiver<String>, lines: &[String]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    for line in std::iter::from_fn(|| queued.try_recv().ok()) {
+        bytes.extend(client.send(&line));
+    }
+    for line in lines {
+        bytes.extend(client.send(line));
+    }
+    bytes
+}
+
+/// [`encode`] for one command whose reply is wanted: its token and bytes.
+fn encode_with_reply(
+    client: &mut ControlClient,
+    queued: &Receiver<String>,
+    line: &str,
+) -> (u64, Vec<u8>) {
+    let mut bytes = encode(client, queued, &[]);
+    let (token, command) = client.send_with_reply(line);
+    bytes.extend(command);
+    (token, bytes)
+}
+
 struct Link {
     client: ControlClient,
     channel: PtyChannel,
     sink: TmuxSink,
+    /// The sink's queue, also drained by `_commands`; every write drains it
+    /// first so commands reach tmux in the order the user gave them.
+    queued: Receiver<String>,
     _pump: Task<()>,
     _commands: Task<()>,
 }
 
 impl Link {
-    /// Writes command lines through the client, so it expects their replies.
+    /// Writes queued pane lines, then `lines`, through the client, so it
+    /// expects their replies.
     fn send(&mut self, lines: &[String]) {
-        let mut bytes = Vec::new();
-        for line in lines {
-            bytes.extend(self.client.send(line));
-        }
+        let bytes = encode(&mut self.client, &self.queued, lines);
         if !bytes.is_empty() {
             self.channel.write(bytes);
         }
+    }
+
+    /// A line just taken off the queue, then the rest of the queue.
+    fn forward(&mut self, first: String) {
+        let mut bytes = self.client.send(&first);
+        bytes.extend(encode(&mut self.client, &self.queued, &[]));
+        self.channel.write(bytes);
+    }
+
+    fn send_with_reply(&mut self, line: &str) -> u64 {
+        let (token, bytes) = encode_with_reply(&mut self.client, &self.queued, line);
+        self.channel.write(bytes);
+        token
     }
 }
 
@@ -438,19 +527,15 @@ impl NodeSession {
     /// gone, then probes and attaches again with a fresh client. A plain
     /// shell reconnects itself (⌘R on its banner).
     pub fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(
-            self.state,
-            NodeState::Disconnected { .. } | NodeState::Ended
-        ) {
+        if self.state.can_reconnect() {
             self.open(window, cx);
         }
     }
 
     fn send_with_reply(&mut self, line: &str, what: Pending) {
         if let Some(link) = &mut self.link {
-            let (token, bytes) = link.client.send_with_reply(line);
+            let token = link.send_with_reply(line);
             self.mirror.expect(token, what);
-            link.channel.write(bytes);
         }
     }
 
@@ -508,7 +593,7 @@ impl NodeSession {
     /// Starts the control client on `channel`: the attach commands and the
     /// client size, the output pump and the pane command queue.
     fn attach(&mut self, channel: PtyChannel, window: &mut Window, cx: &mut Context<Self>) {
-        self.mirror.detach();
+        self.mirror.begin();
         let (tx, rx) = async_channel::unbounded::<String>();
         let mut client = ControlClient::new();
         let mut bytes = client.start();
@@ -534,13 +619,15 @@ impl NodeSession {
             )
             .await;
         });
+        let rx_commands = rx.clone();
         let commands = cx.spawn(async move |this, cx| {
+            let rx = rx_commands;
+            // `first` leaves the queue and is written in this same UI-thread
+            // turn, ahead of the rest, so no direct send can come between.
             while let Ok(first) = rx.recv().await {
-                let mut lines = vec![first];
-                lines.extend(std::iter::from_fn(|| rx.try_recv().ok()));
                 let sent = this.update(cx, |node, _| {
                     if let Some(link) = &mut node.link {
-                        link.send(&lines);
+                        link.forward(first);
                     }
                 });
                 if sent.is_err() {
@@ -552,6 +639,7 @@ impl NodeSession {
             client,
             channel,
             sink: TmuxSink::new(tx),
+            queued: rx,
             _pump: pump,
             _commands: commands,
         });
@@ -569,20 +657,19 @@ impl NodeSession {
                 link.channel.write(commands);
             }
             let sink = link.sink.clone();
-            let mut actions = Vec::new();
-            for event in events {
-                actions.extend(self.mirror.apply(event, link.client.windows()));
-            }
+            let actions = self.mirror.apply_all(events, link.client.windows());
             for action in actions {
+                // Nothing runs after `%exit`: the sink is dead.
+                let ended = action == Action::Ended;
                 self.run(action, &sink, window, cx);
+                if ended {
+                    break;
+                }
             }
         }
-        // After `%exit` the link is gone and the close means nothing more.
-        if let Some(reason) = batch.closed
-            && self.link.is_some()
-        {
+        if let Some(state) = batch.closed.and_then(|reason| self.mirror.closed(reason)) {
             self.detach_panes(cx);
-            self.set_state(NodeState::Disconnected { reason }, cx);
+            self.set_state(state, cx);
         }
     }
 
@@ -1039,6 +1126,92 @@ mod tests {
             ]
         );
         assert_eq!(m.windows.len(), 1);
+    }
+
+    #[test]
+    fn direct_commands_follow_queued_keystrokes() {
+        let (tx, queued) = async_channel::unbounded();
+        let sink = TmuxSink::new(tx);
+        let mut c = ControlClient::new();
+        // Typed, then ⌘D before the drain task ran.
+        sink.send_keys(PaneId(0), b"ls\r");
+        let (token, written) = encode_with_reply(&mut c, &queued, &split_window(PaneId(0), true));
+        let text = String::from_utf8(written).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "send-keys -H -t %0 6c 73 0d\n{}\n",
+                split_window(PaneId(0), true)
+            )
+        );
+        assert!(queued.is_empty());
+        // Replies match in that order: the send-keys block is ignored, the
+        // split's comes back with its token.
+        let mut lines = reply(1, &[]);
+        lines.extend(reply(2, &["%1"]));
+        let (events, _) = c.feed(&bytes(&lines));
+        assert_eq!(
+            events,
+            vec![ClientEvent::Reply {
+                token,
+                ok: true,
+                lines: vec!["%1".into()]
+            }]
+        );
+        // Plain sends drain the queue first too.
+        sink.send_keys(PaneId(0), b"x");
+        let text = String::from_utf8(encode(&mut c, &queued, &[kill_pane(PaneId(0))])).unwrap();
+        assert_eq!(text, "send-keys -H -t %0 78\nkill-pane -t %0\n");
+    }
+
+    #[test]
+    fn nothing_after_exit_is_applied() {
+        let mut m = Mirror::default();
+        let ws = [window(0, 0, "b25d,80x24,0,0,0")];
+        m.apply(ClientEvent::Attached, &ws);
+        let actions = m.apply_all(
+            vec![
+                ClientEvent::Exit(None),
+                ClientEvent::PaneOutput {
+                    pane: PaneId(0),
+                    data: b"late".to_vec(),
+                },
+                ClientEvent::Attached,
+            ],
+            &ws,
+        );
+        assert_eq!(actions, vec![Action::Ended]);
+        assert!(m.panes.is_empty());
+    }
+
+    #[test]
+    fn channel_close_disconnects_unless_exit_came_first() {
+        let mut m = Mirror::default();
+        let ws = [window(0, 0, "b25d,80x24,0,0,0")];
+        m.begin();
+        m.apply(ClientEvent::Attached, &ws);
+        assert_eq!(
+            m.closed("connection lost".into()),
+            Some(NodeState::Disconnected {
+                reason: "connection lost".into()
+            })
+        );
+        m.apply(ClientEvent::Exit(None), &ws);
+        assert_eq!(m.closed("session ended".into()), None);
+        // A new attach forgets the old %exit.
+        m.begin();
+        assert!(m.closed("x".into()).is_some());
+    }
+
+    #[test]
+    fn reconnect_only_from_disconnected_or_ended() {
+        let reason = String::from("r");
+        assert!(NodeState::Disconnected { reason }.can_reconnect());
+        assert!(NodeState::Ended.can_reconnect());
+        assert!(!NodeState::Connecting.can_reconnect());
+        assert!(!NodeState::Attached.can_reconnect());
+        let hint = String::from("h");
+        assert!(!NodeState::Plain { hint }.can_reconnect());
     }
 
     #[test]

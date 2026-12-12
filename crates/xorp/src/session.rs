@@ -144,6 +144,21 @@ async fn open_node(
     Ok((connection, open))
 }
 
+/// Bound on a whole node open (reconnect, probe, stream or PTY), so a
+/// half-dead transport cannot leave the node in `Connecting`.
+pub const OPEN_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `work`, or the connect timeout error (shown as "Timed out connecting to
+/// {host}") once `limit` has passed.
+async fn bounded<T>(
+    limit: std::time::Duration,
+    work: impl Future<Output = Result<T, SshError>>,
+) -> Result<T, SshError> {
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err(SshError::Protocol(TIMED_OUT.into())))
+}
+
 /// On the tokio runtime: reconnects to `spec` if `connection` has closed,
 /// probes `tmux -V`, then opens the control stream, or a login shell PTY of
 /// `size` when tmux is missing or too old. Returns the connection used.
@@ -152,7 +167,10 @@ pub fn spawn_open_node(
     spec: HostSpec,
     size: TermSize,
 ) -> impl Future<Output = Result<(SshConnection, NodeOpen), SshError>> {
-    on_tokio(open_node(connection, spec, size))
+    on_tokio(bounded(
+        OPEN_NODE_TIMEOUT,
+        open_node(connection, spec, size),
+    ))
 }
 
 /// Why opening a session failed, as the UI acts on it.
@@ -305,6 +323,23 @@ mod tests {
         );
         assert_eq!(parse_tmux_version(""), TmuxSupport::Missing);
         assert_eq!(parse_tmux_version("tmux \n"), TmuxSupport::Missing);
+    }
+
+    #[test]
+    fn a_hung_open_times_out_with_the_connect_wording() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let hung = std::future::pending::<Result<(), SshError>>();
+        let e = rt
+            .block_on(bounded(std::time::Duration::from_millis(10), hung))
+            .unwrap_err();
+        assert_eq!(error_message(&e, "pve1"), "Timed out connecting to pve1");
+        let done = rt.block_on(bounded(std::time::Duration::from_secs(5), async {
+            Ok::<_, SshError>(7)
+        }));
+        assert_eq!(done.unwrap(), 7);
     }
 
     #[test]
