@@ -14,6 +14,7 @@ use std::time::Duration;
 use reqwest::header::{AUTHORIZATION, HeaderValue};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use rustls::ClientConfig;
+use rustls::client::Resumption;
 use rustls::client::danger::ServerCertVerifier;
 
 use crate::error::ApiError;
@@ -116,6 +117,8 @@ impl PowerAction {
 #[derive(Clone)]
 pub struct ApiClient {
     http: reqwest::Client,
+    /// No connection pool: see [`probe`](Self::probe).
+    probe_http: reqwest::Client,
     host: String,
     base: Url,
     /// `PVEAPIToken=…`, marked sensitive.
@@ -186,8 +189,8 @@ impl ApiClient {
 
         let base = Url::parse(&endpoint.base_url())
             .ok()
-            .filter(|url| url.path_segments().is_some())
-            .ok_or_else(|| connect("the address isn't a valid host name"))?;
+            .filter(|url| url.path_segments().is_some() && names_endpoint(url, &endpoint))
+            .ok_or_else(|| connect("invalid host name"))?;
 
         let mut token = format!("PVEAPIToken={}={}", endpoint.token_id, secret.expose());
         let auth = HeaderValue::from_str(&token);
@@ -200,18 +203,32 @@ impl ApiClient {
         // reqwest sets no ALPN on a preconfigured config; offer only what
         // this build speaks (no HTTP/2).
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
-        let http = reqwest::Client::builder()
+        // Every new connection runs the full certificate check, so the
+        // observer always describes the handshake a connection made.
+        config.resumption = Resumption::disabled();
+        let builder = || {
+            reqwest::Client::builder()
+                .http1_only()
+                .connect_timeout(timeout)
+                .timeout(timeout)
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+        };
+        let http = builder()
+            .tls_backend_preconfigured(config.clone())
+            .build()
+            .map_err(|e| connect(&detail(&e)))?;
+        // Same config (same verifier and observer), but never reuses a
+        // connection: each probe makes a fresh handshake.
+        let probe_http = builder()
             .tls_backend_preconfigured(config)
-            .http1_only()
-            .connect_timeout(timeout)
-            .timeout(timeout)
-            .redirect(reqwest::redirect::Policy::none())
-            .no_proxy()
+            .pool_max_idle_per_host(0)
             .build()
             .map_err(|e| connect(&detail(&e)))?;
 
         let client = ApiClient {
             http,
+            probe_http,
             host,
             base,
             auth,
@@ -230,11 +247,17 @@ impl ApiClient {
         self.parse(parse_version(&body))
     }
 
-    /// [`version`](Self::version), then what the handshake's certificate
-    /// check saw. On `Ok` the connection succeeded, so `accepted_by_system`
-    /// is meaningful and the trust can be persisted.
+    /// `GET /version` over a fresh connection (no pooled connection, no
+    /// TLS resumption), then what that handshake's certificate check saw.
+    /// On `Ok` the connection succeeded, so `accepted_by_system` is
+    /// meaningful and the trust can be persisted. A handshake made
+    /// concurrently by another call on this client can replace the record
+    /// in between; callers probe before starting other calls.
     pub async fn probe(&self) -> Result<(Version, ObservedTrust), ApiError> {
-        let version = self.version().await?;
+        let body = self
+            .call_with(&self.probe_http, Method::GET, &["version"], None)
+            .await?;
+        let version = self.parse(parse_version(&body))?;
         Ok((version, self.observer.snapshot()))
     }
 
@@ -319,8 +342,17 @@ impl ApiClient {
         path: &[&str],
         query: Option<(&str, &str)>,
     ) -> Result<String, ApiError> {
-        let request = self
-            .http
+        self.call_with(&self.http, method, path, query).await
+    }
+
+    async fn call_with(
+        &self,
+        http: &reqwest::Client,
+        method: Method,
+        path: &[&str],
+        query: Option<(&str, &str)>,
+    ) -> Result<String, ApiError> {
+        let request = http
             .request(method, self.url(path, query))
             .header(AUTHORIZATION, self.auth.clone());
         self.send(request).await
@@ -367,14 +399,19 @@ impl ApiClient {
         }
     }
 
-    /// Maps a transport failure. A refused certificate is read from the
-    /// observer, the single source of [`crate::tls::CertProblem`].
+    /// Maps a transport failure. It is a certificate error only when this
+    /// request's own error chain shows rustls refusing the certificate; the
+    /// observer, the single source of [`crate::tls::CertProblem`], then
+    /// supplies the details. An older refusal still in the observer never
+    /// turns a later refused connection or reset into `Cert`.
     fn request_error(&self, err: reqwest::Error) -> ApiError {
         let host = self.host.clone();
         if err.is_timeout() {
             return ApiError::Timeout { host };
         }
-        if let Some(problem) = self.observer.snapshot().problem {
+        if certificate_refused(&err)
+            && let Some(problem) = self.observer.snapshot().problem
+        {
             return ApiError::Cert { host, problem };
         }
         ApiError::Connect {
@@ -382,6 +419,47 @@ impl ApiClient {
             detail: detail(&err),
         }
     }
+}
+
+/// True when `err`'s chain holds a `rustls::Error::InvalidCertificate`.
+/// `io::Error::source()` skips its custom payload, so each `io::Error` link's
+/// payload is searched too (tokio-rustls wraps the rustls error there).
+fn certificate_refused(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(err);
+    while let Some(link) = next {
+        if let Some(rustls::Error::InvalidCertificate(_)) = link.downcast_ref::<rustls::Error>() {
+            return true;
+        }
+        if let Some(payload) = link
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref())
+            && certificate_refused(payload)
+        {
+            return true;
+        }
+        next = link.source();
+    }
+    false
+}
+
+/// The URL parser accepted the base URL as naming exactly the endpoint's
+/// host and port (rejects e.g. `pve/x` or `user@pve`).
+fn names_endpoint(url: &Url, endpoint: &Endpoint) -> bool {
+    let unbracket = |h: &str| -> String {
+        h.strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(h)
+            .to_ascii_lowercase()
+    };
+    let (Some(parsed), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return false;
+    };
+    let (parsed, wanted) = (unbracket(parsed), unbracket(&endpoint.host));
+    let same_host = match (parsed.parse::<Ipv6Addr>(), wanted.parse::<Ipv6Addr>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => parsed == wanted,
+    };
+    same_host && port == endpoint.port && url.username().is_empty() && url.password().is_none()
 }
 
 /// The innermost cause's text (e.g. `Connection refused (os error 61)`),

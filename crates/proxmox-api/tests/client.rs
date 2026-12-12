@@ -423,3 +423,83 @@ async fn secret_never_in_debug_or_errors() {
         }
     }
 }
+
+#[tokio::test]
+async fn stale_cert_problem_does_not_mask_connect_failure() {
+    let ca = TestCa::new();
+    let s = self_signed(&["localhost", HOST]);
+    let server = serve_http(&s, |_| ok(&fx("version_handwritten.json"))).await;
+    let (api, observer) = ApiClient::with_base_verifier(
+        endpoint(server.addr.port()),
+        Secret::new(SECRET),
+        CertTrust::Unknown,
+        ca.base_verifier(),
+    )
+    .unwrap();
+    assert!(matches!(
+        api.version().await.unwrap_err(),
+        ApiError::Cert { .. }
+    ));
+
+    // The host goes away; the observer still holds the old refusal.
+    server.stop().await;
+    assert!(observer.snapshot().problem.is_some());
+    let err = api.version().await.unwrap_err();
+    assert!(matches!(err, ApiError::Connect { .. }), "{err:?}");
+    let err = api.probe().await.unwrap_err();
+    assert!(matches!(err, ApiError::Connect { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn probe_can_repeat() {
+    let (ca, server) = trusted_server(|_| ok(&fx("version_handwritten.json"))).await;
+    let api = client(&ca, &server);
+    api.probe().await.unwrap();
+    api.probe().await.unwrap();
+    // Smoke test only: this server closes every connection after one
+    // answer, so it cannot tell pooled from fresh connections.
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn rejects_hosts_that_are_not_just_a_host() {
+    let ca = TestCa::new();
+    for host in ["pve/x", "user@pve", "pve:9000", "pve?x", "pve#x", ""] {
+        let ep = Endpoint {
+            host: host.into(),
+            port: 8006,
+            token_id: TOKEN_ID.into(),
+        };
+        match ApiClient::with_base_verifier(
+            ep,
+            Secret::new(SECRET),
+            CertTrust::Unknown,
+            ca.base_verifier(),
+        ) {
+            Err(err @ ApiError::Connect { .. }) => {
+                assert_eq!(
+                    err.message(),
+                    format!("Couldn't reach {host}: invalid host name")
+                );
+            }
+            other => panic!("{host:?}: expected Connect, got {other:?}"),
+        }
+    }
+    for host in ["PVE.Example", "fd00:0::1", "[fd00::1]", "10.0.0.5", "pve"] {
+        let ep = Endpoint {
+            host: host.into(),
+            port: 8006,
+            token_id: TOKEN_ID.into(),
+        };
+        assert!(
+            ApiClient::with_base_verifier(
+                ep,
+                Secret::new(SECRET),
+                CertTrust::Unknown,
+                ca.base_verifier()
+            )
+            .is_ok(),
+            "{host:?} should be accepted"
+        );
+    }
+}

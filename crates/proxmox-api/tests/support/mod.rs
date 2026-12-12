@@ -237,9 +237,19 @@ pub struct HttpServer {
     pub addr: SocketAddr,
     /// Every request read so far, in arrival order.
     pub requests: Arc<std::sync::Mutex<Vec<HttpRequest>>>,
+    accept: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl HttpServer {
+    /// Closes the listener: later connections to `addr` are refused.
+    pub async fn stop(&self) {
+        let task = self.accept.lock().unwrap().take();
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     pub fn requests(&self) -> Vec<HttpRequest> {
         self.requests.lock().unwrap().clone()
     }
@@ -269,7 +279,7 @@ where
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let handler = Arc::new(handler);
     let log = requests.clone();
-    tokio::spawn(async move {
+    let accept = tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
@@ -298,7 +308,11 @@ where
             });
         }
     });
-    HttpServer { addr, requests }
+    HttpServer {
+        addr,
+        requests,
+        accept: std::sync::Mutex::new(Some(accept)),
+    }
 }
 
 async fn read_request<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option<HttpRequest> {
