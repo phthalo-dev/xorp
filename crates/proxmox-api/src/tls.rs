@@ -6,7 +6,9 @@
 //!   chain, names and validity dates are not consulted, so a self-signed
 //!   Proxmox certificate works once pinned.
 //! - `System { last }`: the base (platform) verifier decides in full,
-//!   hostname included. A rejection is reported as a mismatch against `last`.
+//!   hostname included. A rejection of a different leaf is reported as a
+//!   mismatch against `last`; a rejection of `last` itself (expired, or a
+//!   different host name) is reported as untrusted.
 //! - `Unknown`: the base verifier decides. A rejection is reported as
 //!   untrusted, carrying the presented fingerprint so the user can pin it.
 //!
@@ -111,36 +113,55 @@ pub enum CertProblem {
     },
 }
 
-#[derive(Debug, Default)]
-struct Observed {
-    presented: Option<Fingerprint>,
-    problem: Option<CertProblem>,
-    accepted_by_system: bool,
+/// One certificate check's record, read consistently by
+/// [`TrustObserver::snapshot`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObservedTrust {
+    /// Fingerprint of the presented leaf.
+    pub presented: Option<Fingerprint>,
+    /// Why the certificate was refused, if it was.
+    pub problem: Option<CertProblem>,
+    /// The base (system) verifier accepted the certificate. Only meaningful
+    /// when the connection succeeded.
+    pub accepted_by_system: bool,
 }
 
 /// What the most recent certificate check saw.
 ///
+/// This is the single source of [`CertProblem`] on every path (pinned,
+/// system and unknown). The `rustls::Error` a failed handshake returns is
+/// for logs only: on the system and unknown paths it is the base verifier's
+/// own error, passed through unchanged so platform detail (expiry, name,
+/// chain) is kept; on the pinned path it wraps the `CertProblem`.
+///
 /// The slot is shared by every handshake made with the `ClientConfig` it
 /// came from, so with concurrent handshakes it reflects whichever certificate
-/// check ran last. Each check replaces the whole record at once, so the
-/// three accessors never mix two handshakes within one check's record, but
-/// successive calls may straddle a newer check. A resumed TLS session skips
-/// the certificate check and leaves the record unchanged.
+/// check ran last. Each check replaces the whole record under one lock.
+/// Callers should read it with [`snapshot`](Self::snapshot), which returns
+/// one check's record; separate calls to the single-field accessors may
+/// straddle a newer check. A resumed TLS session skips the certificate check
+/// and leaves the record unchanged.
 ///
 /// The record is written at the certificate check, which precedes the
 /// handshake signature check: an accepted certificate here does not by
 /// itself mean the handshake completed. Rely on the connection result for
 /// that, and on this record for what was presented and why it was refused.
 #[derive(Debug, Clone, Default)]
-pub struct TrustObserver(Arc<Mutex<Observed>>);
+pub struct TrustObserver(Arc<Mutex<ObservedTrust>>);
 
 impl TrustObserver {
-    fn lock(&self) -> MutexGuard<'_, Observed> {
+    fn lock(&self) -> MutexGuard<'_, ObservedTrust> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn record(&self, observed: Observed) {
+    fn record(&self, observed: ObservedTrust) {
         *self.lock() = observed;
+    }
+
+    /// The most recent check's whole record, read under one lock. Prefer
+    /// this to the single-field accessors.
+    pub fn snapshot(&self) -> ObservedTrust {
+        self.lock().clone()
     }
 
     /// Fingerprint of the leaf presented in the most recent check.
@@ -155,6 +176,11 @@ impl TrustObserver {
 
     /// True when the most recent check accepted the certificate through the
     /// base (system) verifier, as opposed to a pin.
+    ///
+    /// Only meaningful when the connection succeeded: the certificate check
+    /// runs before the handshake signature check, so this can be true for a
+    /// handshake that then failed (for example, a server that presents a
+    /// trusted certificate without holding its key).
     pub fn accepted_by_system(&self) -> bool {
         self.lock().accepted_by_system
     }
@@ -197,7 +223,7 @@ impl TrustVerifier {
     }
 
     fn refuse(&self, presented: Fingerprint, problem: CertProblem) {
-        self.observer.record(Observed {
+        self.observer.record(ObservedTrust {
             presented: Some(presented),
             problem: Some(problem),
             accepted_by_system: false,
@@ -205,7 +231,7 @@ impl TrustVerifier {
     }
 
     fn accept(&self, presented: Fingerprint, by_system: bool) {
-        self.observer.record(Observed {
+        self.observer.record(ObservedTrust {
             presented: Some(presented),
             problem: None,
             accepted_by_system: by_system,
@@ -256,10 +282,15 @@ impl ServerCertVerifier for TrustVerifier {
                     }
                     Err(err) => {
                         let problem = match &self.trust {
-                            CertTrust::System { last } => CertProblem::Mismatch {
-                                expected: *last,
-                                presented,
-                            },
+                            // The platform rejected the very certificate it
+                            // accepted before (expired, or a different host
+                            // name): it hasn't changed, it is untrusted.
+                            CertTrust::System { last } if *last != presented => {
+                                CertProblem::Mismatch {
+                                    expected: *last,
+                                    presented,
+                                }
+                            }
                             _ => CertProblem::Untrusted { presented },
                         };
                         self.refuse(presented, problem);
@@ -304,7 +335,7 @@ impl ServerCertVerifier for TrustVerifier {
 /// process-wide) and the platform verifier as the system base.
 pub fn client_config(trust: CertTrust) -> (ClientConfig, TrustObserver) {
     let base = rustls_platform_verifier::Verifier::new(Arc::new(provider()))
-        .expect("the platform verifier is constructible on macOS");
+        .expect("failed to construct the platform certificate verifier");
     client_config_with_base(trust, Arc::new(base))
 }
 

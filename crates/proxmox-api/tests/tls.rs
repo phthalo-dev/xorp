@@ -5,7 +5,7 @@
 mod support;
 
 use proxmox_api::tls::{
-    CertProblem, CertTrust, Fingerprint, client_config, client_config_with_base,
+    CertProblem, CertTrust, Fingerprint, ObservedTrust, client_config, client_config_with_base,
 };
 use support::*;
 
@@ -241,4 +241,86 @@ fn fingerprint_parse_rejects_malformed() {
     ] {
         assert!(bad.parse::<Fingerprint>().is_err(), "accepted {bad:?}");
     }
+}
+
+#[tokio::test]
+async fn system_last_rejected_by_platform_is_untrusted_not_mismatch() {
+    // The certificate hasn't changed, so "expected X, got X" would be wrong.
+    let ca = TestCa::new();
+
+    // Same C, now expired.
+    let expired = ca.expired_leaf(&["localhost", "127.0.0.1"]);
+    let server = serve(&expired).await;
+    let trust = CertTrust::System { last: fp(&expired) };
+    let (config, observer) = client_config_with_base(trust, ca.base_verifier());
+    assert!(handshake(config, &server, "localhost").await.is_err());
+    let seen = observer.snapshot();
+    assert_eq!(
+        seen.problem,
+        Some(CertProblem::Untrusted {
+            presented: fp(&expired)
+        })
+    );
+    assert_eq!(seen.presented, Some(fp(&expired)));
+    assert!(!seen.accepted_by_system);
+
+    // Same valid C, reached under a host name it doesn't cover.
+    let c = ca.leaf(&["localhost", "127.0.0.1"]);
+    let server = serve(&c).await;
+    let (config, observer) =
+        client_config_with_base(CertTrust::System { last: fp(&c) }, ca.base_verifier());
+    assert!(handshake(config, &server, "pve.invalid").await.is_err());
+    assert_eq!(
+        observer.snapshot().problem,
+        Some(CertProblem::Untrusted { presented: fp(&c) })
+    );
+}
+
+#[tokio::test]
+async fn snapshot_reads_one_consistent_record() {
+    let ca = TestCa::new();
+    let c = ca.leaf(&["localhost", "127.0.0.1"]);
+    let server = serve(&c).await;
+    let (config, observer) = client_config_with_base(CertTrust::Unknown, ca.base_verifier());
+    assert_eq!(observer.snapshot(), ObservedTrust::default());
+    handshake(config, &server, "localhost").await.unwrap();
+    assert_eq!(
+        observer.snapshot(),
+        ObservedTrust {
+            presented: Some(fp(&c)),
+            problem: None,
+            accepted_by_system: true,
+        }
+    );
+}
+
+async fn system_path_impostor_is_rejected(trust: CertTrust, c: &Leaf, ca: &TestCa) {
+    for versions in [
+        &[&rustls::version::TLS13][..],
+        &[&rustls::version::TLS12][..],
+    ] {
+        let impostor = serve_with(c.cert.clone(), unrelated_key(), versions).await;
+        let (config, _observer) = client_config_with_base(trust.clone(), ca.base_verifier());
+        let err = handshake(config, &impostor, "localhost")
+            .await
+            .expect_err("a server that can't prove C's key must be refused");
+        assert!(
+            err.to_string().to_lowercase().contains("signature"),
+            "expected a signature failure, got: {err}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_trust_rejects_system_cert_without_key() {
+    let ca = TestCa::new();
+    let c = ca.leaf(&["localhost", "127.0.0.1"]);
+    system_path_impostor_is_rejected(CertTrust::Unknown, &c, &ca).await;
+}
+
+#[tokio::test]
+async fn system_trust_rejects_system_cert_without_key() {
+    let ca = TestCa::new();
+    let c = ca.leaf(&["localhost", "127.0.0.1"]);
+    system_path_impostor_is_rejected(CertTrust::System { last: fp(&c) }, &c, &ca).await;
 }

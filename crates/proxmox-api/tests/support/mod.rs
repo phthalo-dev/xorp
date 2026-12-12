@@ -53,7 +53,18 @@ impl TestCa {
 
     /// A leaf for `names` signed by this CA.
     pub fn leaf(&self, names: &[&str]) -> Leaf {
-        let params = leaf_params(names);
+        self.sign(leaf_params(names))
+    }
+
+    /// A leaf for `names` signed by this CA whose validity ended in 2001.
+    pub fn expired_leaf(&self, names: &[&str]) -> Leaf {
+        let mut params = leaf_params(names);
+        params.not_before = rcgen::date_time_ymd(2000, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2001, 1, 1);
+        self.sign(params)
+    }
+
+    fn sign(&self, params: CertificateParams) -> Leaf {
         let key = KeyPair::generate().unwrap();
         let cert = params.signed_by(&key, &self.issuer).unwrap().der().clone();
         Leaf {
