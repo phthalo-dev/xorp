@@ -54,6 +54,7 @@ use crate::keymap::{
 };
 use crate::node::{NodeEvent, NodeSession, NodeState};
 use crate::plain_shell::{PlainShell, TerminalEvent};
+use crate::servers::Servers;
 use crate::settings;
 use crate::tab_bar::{
     NodeTabs, TabKey, TabView, render_tab_bar, retarget, select_tab, step_tab, tab_order,
@@ -123,6 +124,8 @@ pub struct Workspace {
     /// at a time).
     picker: Option<PickerState>,
     theme: TerminalTheme,
+    /// The configured Proxmox servers, polled while the app runs.
+    servers: Entity<Servers>,
 }
 
 /// The open container picker and the node it lists.
@@ -169,6 +172,7 @@ impl Workspace {
             drag: None,
             picker: None,
             theme: TerminalTheme::default_dark(),
+            servers: cx.new(|cx| Servers::new(settings::settings_path(), secret_store(), cx)),
         };
         let restore = settings::settings_path()
             .map(|path| settings::Settings::load_or_default(&path).open_nodes)
@@ -289,6 +293,11 @@ impl Workspace {
             _observe: observe,
             _plain_events: None,
         });
+    }
+
+    /// The server registry, for the views that show or act on servers.
+    pub fn servers(&self) -> &Entity<Servers> {
+        &self.servers
     }
 
     /// Saves the open nodes' hosts, in tab order, for the next launch.
@@ -1453,6 +1462,18 @@ fn seed_focus(
             focused.insert(w.id, pane);
         }
     }
+}
+
+/// Where API token secrets live: the login Keychain.
+#[cfg(target_os = "macos")]
+fn secret_store() -> std::sync::Arc<dyn proxmox_api::SecretStore> {
+    std::sync::Arc::new(proxmox_api::KeychainSecrets::new())
+}
+
+/// Where API token secrets live: memory only, off macOS.
+#[cfg(not(target_os = "macos"))]
+fn secret_store() -> std::sync::Arc<dyn proxmox_api::SecretStore> {
+    std::sync::Arc::new(proxmox_api::MemorySecrets::new())
 }
 
 /// Writes `hosts` as the open nodes, keeping the rest of the file.
