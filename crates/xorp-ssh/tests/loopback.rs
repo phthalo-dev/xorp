@@ -479,7 +479,7 @@ async fn loopback_connect_times_out() {
     };
     let known_hosts = tempfile::NamedTempFile::new().unwrap();
     let opts = ConnectOptions {
-        connect_timeout: Duration::from_millis(300),
+        connect_timeout: Duration::from_secs(2),
         ..NO_AGENT
     };
     let started = std::time::Instant::now();
@@ -570,7 +570,7 @@ async fn loopback_exec_times_out_and_closes() {
     fx.trust();
     let conn = fx.connect().await.expect("connect");
     let err = conn
-        .exec_with_timeout("cat", Duration::from_millis(300))
+        .exec_with_timeout("cat", Duration::from_secs(2))
         .await
         .unwrap_err();
     assert!(

@@ -6793,6 +6793,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "xorp-ssh",
  "xorp-terminal",
 ]
 

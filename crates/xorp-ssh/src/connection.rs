@@ -172,10 +172,11 @@ impl SshConnection {
     /// stream is capped at 1 MiB (see [`ExecOutput`]). The channel is closed
     /// on every exit path, including timeout.
     pub async fn exec(&self, command: &str) -> Result<ExecOutput, SshError> {
-        self.exec_with_timeout(command, channel::EXEC_TIMEOUT).await
+        channel::exec(self.handle.clone(), command, channel::EXEC_TIMEOUT).await
     }
 
     /// [`exec`](Self::exec) with a custom timeout. Exposed for tests.
+    #[cfg(feature = "test-util")]
     #[doc(hidden)]
     pub async fn exec_with_timeout(
         &self,

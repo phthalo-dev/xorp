@@ -114,6 +114,9 @@ pub struct ExecOutput {
 }
 
 const EXEC_CAP: usize = 1024 * 1024;
+/// Bound on closing the channel after a timeout, so a stalled session cannot
+/// stretch `exec` past its deadline.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 fn append_capped(buf: &mut Vec<u8>, data: &[u8]) {
@@ -158,26 +161,9 @@ pub(crate) async fn exec(
     .await
     .unwrap_or_else(|_| Err(SshError::Protocol("command timed out".into())));
     if let Some(channel) = slot {
-        let _ = channel.close().await;
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, channel.close()).await;
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn append_capped_truncates_at_one_mib() {
-        let mut buf = Vec::new();
-        append_capped(&mut buf, &vec![1; EXEC_CAP - 10]);
-        append_capped(&mut buf, &[2; 100]);
-        assert_eq!(buf.len(), EXEC_CAP);
-        assert_eq!(buf[EXEC_CAP - 11], 1);
-        assert_eq!(buf[EXEC_CAP - 10], 2);
-        append_capped(&mut buf, &[3; 5]);
-        assert_eq!(buf.len(), EXEC_CAP);
-    }
 }
 
 /// Wait for the server's answer to a `want_reply` request, keeping any
@@ -319,4 +305,21 @@ async fn write_loop(
     // already closed) are irrelevant.
     let _ = write.eof().await;
     let _ = write.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_capped_truncates_at_one_mib() {
+        let mut buf = Vec::new();
+        append_capped(&mut buf, &vec![1; EXEC_CAP - 10]);
+        append_capped(&mut buf, &[2; 100]);
+        assert_eq!(buf.len(), EXEC_CAP);
+        assert_eq!(buf[EXEC_CAP - 11], 1);
+        assert_eq!(buf[EXEC_CAP - 10], 2);
+        append_capped(&mut buf, &[3; 5]);
+        assert_eq!(buf.len(), EXEC_CAP);
+    }
 }

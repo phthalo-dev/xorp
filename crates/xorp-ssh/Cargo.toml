@@ -15,7 +15,12 @@ async-channel.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "net", "macros"] }
 xorp-terminal = { path = "../xorp-terminal" }
 
+[features]
+# Test-only hooks (e.g. `exec_with_timeout`); enabled by this crate's own tests.
+test-util = []
+
 [dev-dependencies]
+xorp-ssh = { path = ".", features = ["test-util"] }
 tempfile.workspace = true
 rand.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time"] }
