@@ -86,9 +86,8 @@ pub struct Sidebar {
 
 impl EventEmitter<SidebarEvent> for Sidebar {}
 
-/// The tree's view of a server. `pending` is the VMIDs with a power action
-/// in flight.
-pub fn tree_server<'a>(state: &'a ServerState, pending: &'a HashSet<u32>) -> TreeServer<'a> {
+/// The tree's view of a server.
+pub fn tree_server(state: &ServerState) -> TreeServer<'_> {
     TreeServer {
         id: &state.config.id,
         label: &state.config.label,
@@ -98,7 +97,7 @@ pub fn tree_server<'a>(state: &'a ServerState, pending: &'a HashSet<u32>) -> Tre
         cert_problem: state.cert_problem.is_some(),
         error: state.error().map(|e| e.message()),
         last_update: state.last_ok.map(local_hh_mm),
-        pending,
+        pending: &state.pending,
     }
 }
 
@@ -187,13 +186,8 @@ impl Sidebar {
 
     /// Rebuilds the rows from the servers, keeping the selection by key.
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        // Task 8 seam: read `ServerState.pending` here once it exists.
-        let pending = HashSet::new();
         let servers = self.servers.read(cx);
-        let trees: Vec<TreeServer<'_>> = servers
-            .iter()
-            .map(|state| tree_server(state, &pending))
-            .collect();
+        let trees: Vec<TreeServer<'_>> = servers.iter().map(tree_server).collect();
         seed_expanded(&trees, &mut self.expanded, &mut self.seen);
         let rows = flatten(&trees, &self.expanded, &self.filter);
         let old_selected = self.selected.clone();

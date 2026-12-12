@@ -51,13 +51,14 @@ use gpui::{
     App, AppContext, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable,
     FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
-    StyleRefinement, Styled, Subscription, Task, Window, canvas, div, point,
+    StyleRefinement, Styled, Subscription, Task, Window, anchored, canvas, div, point,
     prelude::FluentBuilder, px,
 };
 use xorp_ssh::{HostSpec, SshConnection};
 use xorp_terminal::TermSize;
 use xorp_tmux::{Divider, PaneId, Rect, WindowId};
 
+use crate::action_menu::{ActionMenu, ActionMenuEvent, MenuItem, menu_for};
 use crate::add_server::{AddServer, AddServerEvent};
 use crate::connect_view::{AlreadyOpen, ConnectView, OnConnected, SwitchToAddServer};
 use crate::container_picker::{Container, ContainerPicker, PickerEvent};
@@ -69,7 +70,8 @@ use crate::keymap::{
 };
 use crate::node::{NodeEvent, NodeSession, NodeState};
 use crate::plain_shell::{PlainShell, TerminalEvent};
-use crate::servers::Servers;
+use crate::poll::PollKind;
+use crate::servers::{Servers, ServersEvent};
 use crate::settings;
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::tab_bar::{
@@ -78,6 +80,7 @@ use crate::tab_bar::{
 };
 use crate::terminal::{CellMetrics, TerminalPane, cell_metrics, size_for_bounds};
 use crate::theme::TerminalTheme;
+use crate::tree::RowKey;
 use crate::window_view::{
     Direction, ResizeThrottle, cell_bounds, closest_pane, divider_rect, drag_to_cells, neighbor,
     pane_bounds,
@@ -94,7 +97,7 @@ const PICKER_HEIGHT: f32 = 480.;
 const FOCUS_BORDER_ALPHA: f32 = 0.45;
 /// The veil over a split window's other panes, in the background color.
 const INACTIVE_VEIL_ALPHA: f32 = 0.25;
-/// How long a node's notice (a failed ⌘T or ⌘D) stays up.
+/// How long a notice (a failed ⌘T or ⌘D, a failed power action) stays up.
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
 
 /// Hosts compare as typed, trimmed and lowercased: `PVE1 ` is `pve1`.
@@ -170,6 +173,12 @@ pub struct Workspace {
     /// The container picker overlay. Never open with `overlay` (one overlay
     /// at a time).
     picker: Option<PickerState>,
+    /// The ⌘↩ action menu. Never open with `overlay` or `picker`.
+    menu: Option<MenuState>,
+    /// A window-wide notice (a failed power action), until `_notice_timer`
+    /// clears it. Shown instead of the active node's while up.
+    notice: Option<String>,
+    _notice_timer: Option<Task<()>>,
     theme: TerminalTheme,
     /// The configured Proxmox servers, polled while the app runs.
     servers: Entity<Servers>,
@@ -177,11 +186,21 @@ pub struct Workspace {
     /// the servers the workspace itself draws (the sidebar follows the rest).
     has_servers: bool,
     _servers_observe: Option<Subscription>,
+    _servers_events: Subscription,
     /// The resource tree, left of the tabs while a server is configured and
     /// it isn't hidden (⌘B).
     sidebar: Entity<Sidebar>,
     sidebar_settings: settings::SidebarSettings,
     _sidebar_events: Subscription,
+}
+
+/// The open action menu, for the row `key`, anchored at `anchor` (window
+/// coordinates).
+struct MenuState {
+    view: Entity<ActionMenu>,
+    key: RowKey,
+    anchor: Point<Pixels>,
+    _events: Subscription,
 }
 
 /// The open container picker and the node it lists.
@@ -227,6 +246,7 @@ impl Workspace {
         let sidebar = cx.new(|cx| Sidebar::new(servers.clone(), width, cx));
         let sidebar_events = cx.subscribe_in(&sidebar, window, Self::on_sidebar_event);
         let has_servers = servers.read(cx).iter().next().is_some();
+        let servers_events = cx.subscribe(&servers, Self::on_servers_event);
         let mut ws = Self {
             nodes: Vec::new(),
             order: Vec::new(),
@@ -237,10 +257,14 @@ impl Workspace {
             content_size: None,
             drag: None,
             picker: None,
+            menu: None,
+            notice: None,
+            _notice_timer: None,
             theme: TerminalTheme::default_dark(),
             servers,
             has_servers,
             _servers_observe: None,
+            _servers_events: servers_events,
             sidebar,
             sidebar_settings,
             _sidebar_events: sidebar_events,
@@ -327,7 +351,7 @@ impl Workspace {
     /// ⌘B. Hiding it while it has focus gives focus to the active tab. Not
     /// over an overlay.
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.has_servers || self.overlay.is_some() || self.picker.is_some() {
+        if !self.has_servers || self.modal_open() {
             return;
         }
         let visible = !self.sidebar_settings.visible;
@@ -339,7 +363,7 @@ impl Workspace {
 
     /// ⌘0: shows the sidebar if hidden and focuses it. Not over an overlay.
     fn focus_sidebar(&mut self, _: &FocusSidebar, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.has_servers || self.overlay.is_some() || self.picker.is_some() {
+        if !self.has_servers || self.modal_open() {
             return;
         }
         self.set_sidebar_visible(true, cx);
@@ -356,10 +380,121 @@ impl Workspace {
     ) {
         match event {
             SidebarEvent::Escape => self.focus_active(true, window, cx),
-            // Task 10 wires the primary action per row type (shells), Task 8
-            // the action menu.
-            SidebarEvent::Primary(_) | SidebarEvent::Menu(..) => {}
+            SidebarEvent::Menu(key, anchor) => self.open_menu(key.clone(), *anchor, window, cx),
+            // Task 10 wires the primary action per row type (shells).
+            SidebarEvent::Primary(_) => {}
         }
+    }
+
+    /// An overlay, the container picker or the action menu is open.
+    fn modal_open(&self) -> bool {
+        self.overlay.is_some() || self.picker.is_some() || self.menu.is_some()
+    }
+
+    // ---- action menu ----
+
+    /// The row's action menu at `anchor`, focused. Not over an overlay, and
+    /// not for a row that offers nothing.
+    fn open_menu(
+        &mut self,
+        key: RowKey,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() || self.picker.is_some() {
+            return;
+        }
+        let Some((title, items)) = menu_for(&key, self.servers.read(cx)) else {
+            return;
+        };
+        let view = cx.new(|cx| ActionMenu::new(title, items, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_menu_event);
+        window.focus(&view.focus_handle(cx), cx);
+        self.menu = Some(MenuState {
+            view,
+            key,
+            anchor,
+            _events: events,
+        });
+        self.last_target = None;
+        cx.notify();
+    }
+
+    fn on_menu_event(
+        &mut self,
+        _: &Entity<ActionMenu>,
+        event: &ActionMenuEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.menu.as_ref().map(|m| m.key.clone()) else {
+            return;
+        };
+        self.close_menu(window, cx);
+        if let ActionMenuEvent::Run(item) = event {
+            self.run_menu_item(&key, *item, cx);
+        }
+    }
+
+    /// Closes the menu and gives focus back to the sidebar (or, if it is
+    /// gone, the active tab).
+    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.menu.take().is_none() {
+            return;
+        }
+        if self.sidebar_shown() {
+            let handle = self.sidebar.focus_handle(cx);
+            window.focus(&handle, cx);
+        } else {
+            self.focus_active(true, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn run_menu_item(&mut self, key: &RowKey, item: MenuItem, cx: &mut Context<Self>) {
+        // Task 10 wires shells and SSH addresses, Task 11 the server items.
+        if let (MenuItem::Power(action), RowKey::Guest { server, vmid }) = (item, key) {
+            let sent = self
+                .servers
+                .update(cx, |s, cx| s.power(server, *vmid, action, cx));
+            if let Err(message) = sent {
+                self.show_window_notice(message, cx);
+            }
+        }
+    }
+
+    fn on_servers_event(
+        &mut self,
+        servers: Entity<Servers>,
+        event: &ServersEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ServersEvent::ActionFailed { message, .. } => {
+                self.show_window_notice(message.clone(), cx)
+            }
+            // Its guest is no longer pending: show its new state promptly.
+            ServersEvent::TaskFinished { server, .. } => {
+                servers.update(cx, |s, cx| s.poll_now(server, PollKind::Resources, cx))
+            }
+            ServersEvent::Changed(_) | ServersEvent::CertProblem(..) => {}
+        }
+    }
+
+    /// Shows `message` for [`NOTICE_DURATION`], over any node's notice; a
+    /// newer one replaces it and restarts the clock.
+    fn show_window_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        self.notice = Some(message);
+        self._notice_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_DURATION).await;
+            let _ = this.update(cx, |ws, cx| {
+                ws.notice = None;
+                ws._notice_timer = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn add_server_view(&self, window: &mut Window, cx: &mut Context<Self>) -> Overlay {
@@ -837,7 +972,7 @@ impl Workspace {
     /// Where keyboard focus belongs; `None` while an overlay is open (it
     /// keeps its own). With no tab, the empty content area.
     fn focus_target(&self, cx: &App) -> Option<FocusHandle> {
-        if self.overlay.is_some() || self.picker.is_some() {
+        if self.modal_open() {
             return None;
         }
         let Some(key) = self.active_key() else {
@@ -888,6 +1023,7 @@ impl Workspace {
     /// The SSH connect view, with `host` in its input if given.
     fn open_connect(&mut self, host: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
+        self.menu = None;
         match (&self.overlay, host) {
             // Never pull focus off an open host key prompt.
             (Some(Overlay::Connect { view, .. }), None) => view.update(cx, |view, cx| {
@@ -907,6 +1043,7 @@ impl Workspace {
     /// The add-server form. An open host key prompt keeps the connect view.
     fn open_add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
+        self.menu = None;
         match &self.overlay {
             Some(Overlay::AddServer { view, .. }) => {
                 view.update(cx, |view, cx| view.focus_form(window, cx));
@@ -931,7 +1068,7 @@ impl Workspace {
 
     /// Tab and pane actions are inert while an overlay is open.
     fn tabs_live(&self) -> bool {
-        self.overlay.is_none() && self.picker.is_none() && !self.nodes.is_empty()
+        !self.modal_open() && !self.nodes.is_empty()
     }
 
     /// ⌘⇧N. Not over the container picker (one overlay at a time).
@@ -1449,10 +1586,13 @@ impl Workspace {
         )
     }
 
-    /// The active node's notice, small, in the content's top-right corner.
+    /// The window's notice, else the active node's, small, in the
+    /// content's top-right corner.
     fn notice(&self) -> Option<gpui::AnyElement> {
-        let node = self.active_key()?.node();
-        let message = self.nodes.get(node)?.notice.clone()?;
+        let message = self.notice.clone().or_else(|| {
+            let node = self.active_key()?.node();
+            self.nodes.get(node)?.notice.clone()
+        })?;
         Some(
             div()
                 .absolute()
@@ -1582,6 +1722,36 @@ impl Workspace {
         )
     }
 
+    /// The open action menu at its anchor, kept inside the window, over a
+    /// transparent backdrop whose press closes it.
+    fn menu_layer(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.menu.as_ref()?;
+        Some(
+            div()
+                .id("action-menu-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, window, cx| ws.close_menu(window, cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|ws, _, window, cx| ws.close_menu(window, cx)),
+                )
+                .child(
+                    anchored()
+                        .position(menu.anchor)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu.view.clone()),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn overlay(&self, id: &'static str, height: f32, child: impl IntoElement) -> impl IntoElement {
         div()
             .id(id)
@@ -1657,12 +1827,16 @@ impl Render for Workspace {
                 .items_center()
                 .justify_center()
                 .text_color(self.theme.ansi[8])
-                .child(EMPTY_TEXT);
-            return root.child(self.frame(sidebar, empty)).children(
-                self.overlay
-                    .as_ref()
-                    .map(|o| self.overlay("form-overlay", o.height(), o.view())),
-            );
+                .child(EMPTY_TEXT)
+                .children(self.notice());
+            return root
+                .child(self.frame(sidebar, empty.relative()))
+                .children(
+                    self.overlay
+                        .as_ref()
+                        .map(|o| self.overlay("form-overlay", o.height(), o.view())),
+                )
+                .children(self.menu_layer(cx));
         }
 
         let tabs = self
@@ -1715,6 +1889,7 @@ impl Render for Workspace {
                     self.overlay("container-picker-overlay", PICKER_HEIGHT, p.view.clone())
                 }),
             )
+            .children(self.menu_layer(cx))
     }
 }
 

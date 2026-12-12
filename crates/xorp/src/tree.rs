@@ -85,8 +85,7 @@ pub struct TreeServer<'a> {
     pub error: Option<String>,
     /// The last successful poll, as local `hh:mm`.
     pub last_update: Option<String>,
-    /// VMIDs with a power action in flight. Empty until Task 8 adds
-    /// `ServerState.pending`.
+    /// VMIDs with a power action in flight (`ServerState.pending`).
     pub pending: &'a HashSet<u32>,
 }
 
@@ -319,6 +318,14 @@ fn node_detail(cpu: Option<f64>, mem: Option<u64>, maxmem: Option<u64>) -> Strin
     }
 }
 
+/// A guest's row label: `{vmid} {name}`, or the VMID alone.
+pub fn guest_label(vmid: u32, name: Option<&str>) -> String {
+    match name {
+        Some(name) if !name.is_empty() => format!("{vmid} {name}"),
+        _ => vmid.to_string(),
+    }
+}
+
 fn guest_item(server: &str, r: &Resource, pending: &HashSet<u32>, dimmed: bool) -> Option<Item> {
     let Resource::Guest {
         kind,
@@ -331,10 +338,7 @@ fn guest_item(server: &str, r: &Resource, pending: &HashSet<u32>, dimmed: bool) 
     else {
         return None;
     };
-    let label = match name {
-        Some(name) if !name.is_empty() => format!("{vmid} {name}"),
-        _ => vmid.to_string(),
-    };
+    let label = guest_label(*vmid, name.as_deref());
     let status = if pending.contains(vmid) {
         RowStatus::Pending
     } else {

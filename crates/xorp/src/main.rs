@@ -1,6 +1,7 @@
 use gpui::*;
 use gpui_platform::application;
 
+pub mod action_menu;
 pub mod add_server;
 pub mod connect_view;
 pub mod container_picker;

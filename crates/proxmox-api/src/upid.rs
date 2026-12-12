@@ -1,7 +1,7 @@
 use serde::Deserialize;
 
 /// A Proxmox task id: `UPID:{node}:{pid}:{pstart}:{starttime}:{type}:{id}:{user}:`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(transparent)]
 pub struct Upid(pub String);
 

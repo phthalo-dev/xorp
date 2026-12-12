@@ -171,7 +171,8 @@ fn two_lines(fingerprint: &str) -> String {
     }
 }
 
-fn button(
+/// A dialog button: `fill`, outlined in the cursor color while focused.
+pub(crate) fn button(
     id: &'static str,
     label: SharedString,
     focus: &FocusHandle,

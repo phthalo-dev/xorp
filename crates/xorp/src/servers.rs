@@ -13,7 +13,7 @@
 //! minute, catching certificate renewals), and the other kinds don't run
 //! until a probe has succeeded.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -24,16 +24,22 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui::{AppContext, Context, EventEmitter, Task};
 use proxmox_api::tls::{CertProblem, CertTrust, Fingerprint, ObservedTrust};
 use proxmox_api::{
-    ApiClient, ApiError, ClusterNode, Endpoint, Resource, Secret, SecretError, SecretStore,
-    TaskSummary, Version,
+    ApiClient, ApiError, ClusterNode, Endpoint, PowerAction, Resource, Secret, SecretError,
+    SecretStore, TaskStatus, TaskSummary, Upid, Version,
 };
 
 use crate::poll::{PollClock, PollKind};
 use crate::runtime;
 use crate::settings::{ServerConfig, Settings};
 
-/// How often each server's poll loop asks its clock what is due.
+/// How often each server's poll loop asks its clock what is due. Also how
+/// often a tracked task's status is asked for.
 const TICK: Duration = Duration::from_secs(1);
+/// How long a guest stays pending if its task never reports an end (lost
+/// task, unreachable server), so it is never locked for good.
+pub const PENDING_TIMEOUT: Duration = Duration::from_secs(120);
+/// How many finished tracked tasks a server keeps for the tasks panel.
+pub const FINISHED_KEPT: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServersEvent {
@@ -43,6 +49,51 @@ pub enum ServersEvent {
     /// The server's certificate was refused; it stops polling until it is
     /// trusted ([`Servers::trust_presented`]) or edited.
     CertProblem(String, CertProblem),
+    /// A power action on server `server` failed before it became a task;
+    /// `message` is the error's UI text.
+    ActionFailed { server: String, message: String },
+    /// A tracked task ended (its guest is no longer pending).
+    TaskFinished {
+        server: String,
+        upid: Upid,
+        ok: bool,
+        exitstatus: Option<String>,
+    },
+}
+
+/// A task Xorp started and follows (`/nodes/{node}/tasks/{upid}/status`,
+/// every second until it ends). Not persisted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrackedTask {
+    pub server: String,
+    pub node: String,
+    pub upid: Upid,
+    /// The guest it was started for, pending until it ends.
+    pub vmid: Option<u32>,
+    pub started: SystemTime,
+    pub status: TaskStatus,
+    /// Filled by Task 9 on failure.
+    pub log_tail: Vec<String>,
+}
+
+impl TrackedTask {
+    pub fn running(&self) -> bool {
+        self.status.running
+    }
+
+    /// Ended with exit status `OK`.
+    pub fn ok(&self) -> bool {
+        !self.status.running && self.status.exitstatus.as_deref() == Some("OK")
+    }
+}
+
+/// A tracked task's end, from [`ServerState::apply_task_status`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskEnd {
+    pub upid: Upid,
+    pub vmid: Option<u32>,
+    pub ok: bool,
+    pub exitstatus: Option<String>,
 }
 
 /// Why a server is not up to date.
@@ -126,6 +177,13 @@ pub struct ServerState {
     /// Some poll kind is failing, so the data shown may be out of date.
     pub stale: bool,
     pub cert_problem: Option<CertProblem>,
+    /// VMIDs with a power action in flight: from the call until its task
+    /// ends, the call fails, or [`PENDING_TIMEOUT`].
+    pub pending: HashSet<u32>,
+    /// When each pending VMID stops being pending regardless.
+    pending_until: HashMap<u32, Instant>,
+    /// Tasks Xorp started here, running first then finished, oldest first.
+    pub tracked: Vec<TrackedTask>,
     /// The client is being built (Keychain read) off the UI thread.
     pub connecting: bool,
     /// Why the client couldn't be built.
@@ -137,6 +195,11 @@ pub struct ServerState {
     clock: PollClock,
     /// The request in flight (or last run) per kind. Dropping one aborts it.
     requests: HashMap<PollKind, Task<()>>,
+    /// Each tracked task's status request in flight, by UPID.
+    task_requests: HashMap<String, Task<()>>,
+    /// Power calls in flight, by VMID. Kept through a reconnect: dropping
+    /// one would abort a POST that may already have acted.
+    power_requests: HashMap<u32, Task<()>>,
     connect_task: Option<Task<()>>,
     _poll: Option<Task<()>>,
 }
@@ -152,12 +215,17 @@ impl ServerState {
             last_ok: None,
             stale: false,
             cert_problem: None,
+            pending: HashSet::new(),
+            pending_until: HashMap::new(),
+            tracked: Vec::new(),
             connecting: false,
             setup_error: None,
             kind_errors: HashMap::new(),
             connect_gen: 0,
             clock: PollClock::before_probe(now),
             requests: HashMap::new(),
+            task_requests: HashMap::new(),
+            power_requests: HashMap::new(),
             connect_task: None,
             _poll: None,
         }
@@ -194,6 +262,7 @@ impl ServerState {
         self.connect_gen += 1;
         self.connecting = true;
         self.requests.clear();
+        self.task_requests.clear();
         self.connect_task = None;
         self.clock = PollClock::before_probe(now);
         self.client = None;
@@ -217,6 +286,125 @@ impl ServerState {
             Err(e) => self.setup_error = Some(e),
         }
         true
+    }
+
+    /// Marks `vmid` pending until `now + PENDING_TIMEOUT` at the latest.
+    /// `false` (and nothing changes) if it already was.
+    pub fn mark_pending(&mut self, vmid: u32, now: Instant) -> bool {
+        if !self.pending.insert(vmid) {
+            return false;
+        }
+        self.pending_until.insert(vmid, now + PENDING_TIMEOUT);
+        true
+    }
+
+    /// Whether `vmid` was pending.
+    pub fn clear_pending(&mut self, vmid: u32) -> bool {
+        self.pending_until.remove(&vmid);
+        self.pending.remove(&vmid)
+    }
+
+    /// Clears every VMID pending past its timeout; whether any was.
+    pub fn expire_pending(&mut self, now: Instant) -> bool {
+        let expired: Vec<u32> = self
+            .pending_until
+            .iter()
+            .filter(|&(_, &until)| now >= until)
+            .map(|(&vmid, _)| vmid)
+            .collect();
+        for vmid in &expired {
+            self.clear_pending(*vmid);
+        }
+        !expired.is_empty()
+    }
+
+    /// Follows `upid` (once; a repeat is ignored) until it ends.
+    pub fn track(&mut self, node: &str, upid: Upid, vmid: Option<u32>, wall: SystemTime) {
+        if self.tracked.iter().any(|t| t.upid == upid) {
+            return;
+        }
+        self.tracked.push(TrackedTask {
+            server: self.config.id.clone(),
+            node: node.to_owned(),
+            upid,
+            vmid,
+            started: wall,
+            status: TaskStatus {
+                running: true,
+                exitstatus: None,
+            },
+            log_tail: Vec::new(),
+        });
+    }
+
+    /// The running tracked tasks with no status request in flight.
+    fn tasks_to_poll(&self) -> Vec<(String, Upid)> {
+        self.tracked
+            .iter()
+            .filter(|t| t.running() && !self.task_requests.contains_key(&t.upid.0))
+            .map(|t| (t.node.clone(), t.upid.clone()))
+            .collect()
+    }
+
+    /// Takes a tracked task's status answer. An error changes nothing (it
+    /// is asked again next second; the pending timeout bounds the wait).
+    /// When it ended: its guest stops pending, finished tasks beyond
+    /// [`FINISHED_KEPT`] are dropped, and the end is returned.
+    pub fn apply_task_status(
+        &mut self,
+        upid: &Upid,
+        result: Result<TaskStatus, ApiError>,
+    ) -> Option<TaskEnd> {
+        let status = result.ok()?;
+        let task = self
+            .tracked
+            .iter_mut()
+            .find(|t| t.upid == *upid && t.running())?;
+        task.status = status;
+        if task.running() {
+            return None;
+        }
+        let end = TaskEnd {
+            upid: upid.clone(),
+            vmid: task.vmid,
+            ok: task.ok(),
+            exitstatus: task.status.exitstatus.clone(),
+        };
+        if let Some(vmid) = end.vmid {
+            self.clear_pending(vmid);
+        }
+        let finished = self.tracked.iter().filter(|t| !t.running()).count();
+        let mut drop = finished.saturating_sub(FINISHED_KEPT);
+        self.tracked.retain(|t| {
+            if drop > 0 && !t.running() {
+                drop -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        Some(end)
+    }
+
+    /// Takes a power call's answer for `vmid` on `node`: a UPID is tracked;
+    /// an error clears the pending mark and gives the text to show.
+    pub fn apply_power(
+        &mut self,
+        node: &str,
+        vmid: u32,
+        result: Result<Upid, ApiError>,
+        wall: SystemTime,
+    ) -> Result<Upid, String> {
+        match result {
+            Ok(upid) => {
+                self.track(node, upid.clone(), Some(vmid), wall);
+                Ok(upid)
+            }
+            Err(e) => {
+                self.clear_pending(vmid);
+                Err(e.message())
+            }
+        }
     }
 
     /// Stores one finished job.
@@ -474,6 +662,104 @@ impl Servers {
         }
     }
 
+    /// Sends `action` for guest `vmid` of server `id`, on tokio: marks it
+    /// pending, and on the answer tracks the task (and polls resources at
+    /// once) or clears the mark and emits [`ServersEvent::ActionFailed`].
+    /// `Err` (nothing sent) when there is no client, the guest is unknown,
+    /// or an action for it is already pending.
+    pub fn power(
+        &mut self,
+        id: &str,
+        vmid: u32,
+        action: PowerAction,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(state) = self.state_mut(id) else {
+            return Err("That server was removed.".to_owned());
+        };
+        let label = state.config.label.clone();
+        let Some(client) = state
+            .client
+            .clone()
+            .filter(|_| state.cert_problem.is_none())
+        else {
+            return Err(format!("Not connected to {label}."));
+        };
+        let Some((node, kind)) = state.resources.iter().find_map(|r| match r {
+            Resource::Guest {
+                vmid: v,
+                node,
+                kind,
+                ..
+            } if *v == vmid => Some((node.clone(), *kind)),
+            _ => None,
+        }) else {
+            return Err(format!("{vmid} is no longer on {label}."));
+        };
+        if !state.mark_pending(vmid, Instant::now()) {
+            return Err(format!("An action on {vmid} is still running."));
+        }
+        let host = client.host().to_owned();
+        let call_node = node.clone();
+        let work = on_tokio(async move { client.power(&call_node, kind, vmid, action).await });
+        let id = id.to_owned();
+        let task_id = id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = work.await.unwrap_or_else(|| Err(task_stopped(host)));
+            let _ = this.update(cx, |servers, cx| {
+                servers.on_power(&task_id, &node, vmid, result, cx)
+            });
+        });
+        state.power_requests.insert(vmid, task);
+        cx.emit(ServersEvent::Changed(id.clone()));
+        cx.notify();
+        Ok(())
+    }
+
+    fn on_power(
+        &mut self,
+        id: &str,
+        node: &str,
+        vmid: u32,
+        result: Result<Upid, ApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.state_mut(id) else {
+            return;
+        };
+        state.power_requests.remove(&vmid);
+        match state.apply_power(node, vmid, result, SystemTime::now()) {
+            Ok(_) => {
+                // The task's status is asked for on the next ticks.
+                self.poll_now(id, PollKind::Resources, cx);
+            }
+            Err(message) => cx.emit(ServersEvent::ActionFailed {
+                server: id.to_owned(),
+                message,
+            }),
+        }
+        cx.emit(ServersEvent::Changed(id.to_owned()));
+        cx.notify();
+    }
+
+    /// Follows task `upid` on `node` of server `id` (status every second
+    /// until it ends); `origin_vmid` stays pending until then.
+    pub fn track_task(
+        &mut self,
+        id: &str,
+        node: &str,
+        upid: Upid,
+        origin_vmid: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.state_mut(id) {
+            state.track(node, upid, origin_vmid, SystemTime::now());
+            self.tick(id, cx);
+            cx.emit(ServersEvent::Changed(id.to_owned()));
+            cx.notify();
+        }
+    }
+
     fn state_mut(&mut self, id: &str) -> Option<&mut ServerState> {
         self.servers.iter_mut().find(|s| s.config.id == id)
     }
@@ -488,6 +774,15 @@ impl Servers {
     ) {
         if let Some(state) = self.state_mut(id) {
             state.resources = resources;
+            cx.notify();
+        }
+    }
+
+    /// Tests: marks `vmid` of server `id` pending.
+    #[cfg(test)]
+    pub(crate) fn mark_pending_for_test(&mut self, id: &str, vmid: u32, cx: &mut Context<Self>) {
+        if let Some(state) = self.state_mut(id) {
+            state.mark_pending(vmid, Instant::now());
             cx.notify();
         }
     }
@@ -547,13 +842,17 @@ impl Servers {
         let Some(state) = self.state_mut(id) else {
             return false;
         };
+        let now = Instant::now();
+        if state.expire_pending(now) {
+            cx.emit(ServersEvent::Changed(id.to_owned()));
+            cx.notify();
+        }
         if state.halted() {
             return true;
         }
         let Some(client) = state.client.clone() else {
             return true;
         };
-        let now = Instant::now();
         let connect_gen = state.connect_gen;
         for kind in PollKind::ALL {
             if !state.clock.due(kind, now) {
@@ -570,7 +869,49 @@ impl Servers {
             });
             state.requests.insert(kind, task);
         }
+        for (node, upid) in state.tasks_to_poll() {
+            let client = client.clone();
+            let host = client.host().to_owned();
+            let key = upid.0.clone();
+            let ask = upid.clone();
+            let work = on_tokio(async move { client.task_status(&node, &ask).await });
+            let id = id.to_owned();
+            let task = cx.spawn(async move |this, cx| {
+                let result = work.await.unwrap_or_else(|| Err(task_stopped(host)));
+                let _ = this.update(cx, |servers, cx| {
+                    servers.on_task_status(&id, connect_gen, &upid, result, cx)
+                });
+            });
+            state.task_requests.insert(key, task);
+        }
         true
+    }
+
+    fn on_task_status(
+        &mut self,
+        id: &str,
+        connect_gen: u64,
+        upid: &Upid,
+        result: Result<TaskStatus, ApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.state_mut(id) else {
+            return;
+        };
+        if state.connect_gen != connect_gen {
+            return;
+        }
+        state.task_requests.remove(&upid.0);
+        if let Some(end) = state.apply_task_status(upid, result) {
+            cx.emit(ServersEvent::TaskFinished {
+                server: id.to_owned(),
+                upid: end.upid,
+                ok: end.ok,
+                exitstatus: end.exitstatus,
+            });
+            cx.emit(ServersEvent::Changed(id.to_owned()));
+            cx.notify();
+        }
     }
 
     fn on_job(
@@ -1145,6 +1486,141 @@ mod tests {
         closed
             .recv_timeout(Duration::from_secs(3))
             .expect("the in-flight request was aborted");
+    }
+
+    fn upid(n: u32) -> Upid {
+        Upid(format!(
+            "UPID:pve1:0000{n:04X}:00000000:00000000:qmstop:102:root@pam!xorp:"
+        ))
+    }
+
+    fn status(running: bool, exit: Option<&str>) -> TaskStatus {
+        TaskStatus {
+            running,
+            exitstatus: exit.map(Into::into),
+        }
+    }
+
+    #[test]
+    fn pending_set_clear_and_timeout() {
+        let t0 = Instant::now();
+        let mut s = ServerState::new(config("a"), t0);
+        assert!(s.mark_pending(102, t0));
+        assert!(!s.mark_pending(102, t0), "already pending");
+        assert!(s.pending.contains(&102));
+        assert!(s.clear_pending(102));
+        assert!(!s.clear_pending(102));
+        assert!(s.pending.is_empty());
+
+        assert!(s.mark_pending(102, t0));
+        assert!(s.mark_pending(103, t0 + Duration::from_secs(60)));
+        assert!(!s.expire_pending(t0 + PENDING_TIMEOUT - Duration::from_millis(1)));
+        assert_eq!(s.pending, HashSet::from([102, 103]));
+        assert!(s.expire_pending(t0 + PENDING_TIMEOUT), "102 timed out");
+        assert_eq!(s.pending, HashSet::from([103]));
+        assert!(!s.expire_pending(t0 + PENDING_TIMEOUT));
+        assert!(s.expire_pending(t0 + PENDING_TIMEOUT + Duration::from_secs(60)));
+        assert!(s.pending.is_empty());
+
+        // Cleared then marked again: a fresh timeout.
+        assert!(s.mark_pending(102, t0));
+        s.clear_pending(102);
+        let t1 = t0 + Duration::from_secs(100);
+        assert!(s.mark_pending(102, t1));
+        assert!(!s.expire_pending(t0 + PENDING_TIMEOUT));
+        assert!(s.pending.contains(&102));
+    }
+
+    #[test]
+    fn power_error_clears_pending_with_its_message() {
+        let t0 = Instant::now();
+        let mut s = ServerState::new(config("a"), t0);
+        s.mark_pending(102, t0);
+        let forbidden = ApiError::Forbidden {
+            host: "pve.lan".into(),
+            reason: "Permission check failed (/vms/102, VM.PowerMgmt)".into(),
+        };
+        let out = s.apply_power("pve1", 102, Err(forbidden), SystemTime::now());
+        assert_eq!(
+            out,
+            Err("The API token can't do that on pve.lan: \
+                 Permission check failed (/vms/102, VM.PowerMgmt)"
+                .into())
+        );
+        assert!(s.pending.is_empty());
+        assert!(s.tracked.is_empty());
+    }
+
+    #[test]
+    fn tracked_task_lifecycle() {
+        let t0 = Instant::now();
+        let mut s = ServerState::new(config("a"), t0);
+        s.mark_pending(102, t0);
+        let out = s.apply_power("pve1", 102, Ok(upid(1)), SystemTime::now());
+        assert_eq!(out, Ok(upid(1)));
+        assert!(s.pending.contains(&102), "pending until the task ends");
+        assert_eq!(s.tracked.len(), 1);
+        let t = &s.tracked[0];
+        assert_eq!(
+            (t.server.as_str(), t.node.as_str(), t.vmid),
+            ("a", "pve1", Some(102))
+        );
+        assert!(t.running() && !t.ok());
+        assert_eq!(s.tasks_to_poll(), vec![("pve1".to_owned(), upid(1))]);
+
+        // The same UPID again is not tracked twice.
+        s.track("pve1", upid(1), Some(102), SystemTime::now());
+        assert_eq!(s.tracked.len(), 1);
+
+        // Still running, or a failed status request: nothing ends.
+        assert_eq!(s.apply_task_status(&upid(1), Ok(status(true, None))), None);
+        assert_eq!(s.apply_task_status(&upid(1), Err(timeout())), None);
+        assert!(s.pending.contains(&102) && s.tracked[0].running());
+        // An unknown UPID is ignored.
+        assert_eq!(
+            s.apply_task_status(&upid(9), Ok(status(false, Some("OK")))),
+            None
+        );
+
+        let end = s.apply_task_status(&upid(1), Ok(status(false, Some("OK"))));
+        assert_eq!(
+            end,
+            Some(TaskEnd {
+                upid: upid(1),
+                vmid: Some(102),
+                ok: true,
+                exitstatus: Some("OK".into()),
+            })
+        );
+        assert!(s.pending.is_empty(), "the end clears pending");
+        assert!(s.tracked[0].ok());
+        assert!(s.tasks_to_poll().is_empty(), "no polling once ended");
+        // A late answer after the end: nothing new.
+        assert_eq!(
+            s.apply_task_status(&upid(1), Ok(status(false, Some("OK")))),
+            None
+        );
+
+        // A failure carries its exit status.
+        s.mark_pending(103, t0);
+        s.track("pve1", upid(2), Some(103), SystemTime::now());
+        let end = s
+            .apply_task_status(&upid(2), Ok(status(false, Some("unable to stop"))))
+            .unwrap();
+        assert!(!end.ok);
+        assert_eq!(end.exitstatus.as_deref(), Some("unable to stop"));
+        assert!(s.pending.is_empty());
+
+        // Old finished tasks are dropped past the limit; running ones stay.
+        s.track("pve1", upid(100), None, SystemTime::now());
+        for n in 3..(3 + FINISHED_KEPT as u32 + 5) {
+            s.track("pve1", upid(n), None, SystemTime::now());
+            s.apply_task_status(&upid(n), Ok(status(false, Some("OK"))));
+        }
+        let finished = s.tracked.iter().filter(|t| !t.running()).count();
+        assert_eq!(finished, FINISHED_KEPT);
+        assert!(s.tracked.iter().any(|t| t.upid == upid(100) && t.running()));
+        assert!(!s.tracked.iter().any(|t| t.upid == upid(1)), "oldest gone");
     }
 
     #[test]

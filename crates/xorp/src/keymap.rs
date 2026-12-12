@@ -24,6 +24,8 @@ pub const ADD_SERVER_CONTEXT: &str = "AddServer";
 pub const CONTAINER_PICKER_CONTEXT: &str = "ContainerPicker";
 /// Key context of the focused sidebar tree.
 pub const SIDEBAR_CONTEXT: &str = "Sidebar";
+/// Key context of the open action menu (and its confirm).
+pub const ACTION_MENU_CONTEXT: &str = "ActionMenu";
 
 actions!(xorp, [Quit]);
 
@@ -87,6 +89,20 @@ actions!(
 );
 
 actions!(
+    action_menu,
+    [
+        MenuStart,
+        MenuShutdown,
+        MenuStop,
+        MenuReboot,
+        MenuUp,
+        MenuDown,
+        MenuEnter,
+        MenuClose,
+    ]
+);
+
+actions!(
     text_input,
     [
         Backspace,
@@ -125,6 +141,7 @@ pub fn bind_keys(cx: &mut App) {
     let picker = Some(CONTAINER_PICKER_CONTEXT);
     let add_server = Some(ADD_SERVER_CONTEXT);
     let sidebar = Some(SIDEBAR_CONTEXT);
+    let menu = Some(ACTION_MENU_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
@@ -174,6 +191,18 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", SidebarEscape, sidebar),
         KeyBinding::new("backspace", SidebarBackspace, sidebar),
         KeyBinding::new("cmd-enter", OpenActionMenu, sidebar),
+        // The action menu: accelerators fire only enabled items; in its
+        // confirm, Enter presses the focused button (Cancel at first).
+        KeyBinding::new("s", MenuStart, menu),
+        KeyBinding::new("d", MenuShutdown, menu),
+        KeyBinding::new("t", MenuStop, menu),
+        KeyBinding::new("r", MenuReboot, menu),
+        KeyBinding::new("up", MenuUp, menu),
+        KeyBinding::new("down", MenuDown, menu),
+        KeyBinding::new("enter", MenuEnter, menu),
+        KeyBinding::new("escape", MenuClose, menu),
+        KeyBinding::new("tab", FocusNext, menu),
+        KeyBinding::new("shift-tab", FocusPrev, menu),
         KeyBinding::new("enter", FindNext, find_bar),
         KeyBinding::new("shift-enter", FindPrev, find_bar),
         KeyBinding::new("escape", CloseFind, find_bar),

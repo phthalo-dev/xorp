@@ -19,15 +19,14 @@
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, prelude::FluentBuilder,
-    px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, prelude::FluentBuilder, px,
 };
 use proxmox_api::tls::{CertProblem, CertTrust, Fingerprint, ObservedTrust};
 use proxmox_api::{ApiError, Secret};
 
-use crate::host_key_prompt::{HostKeyPrompt, PromptEvent};
+use crate::host_key_prompt::{HostKeyPrompt, PromptEvent, button};
 use crate::keymap::{ADD_SERVER_CONTEXT, CancelServer, FocusNext, FocusPrev, SubmitServer};
 use crate::servers::{self, Servers};
 use crate::settings::{ServerConfig, new_server_id};
@@ -663,28 +662,6 @@ impl AddServer {
                     .child(self.inputs[i].clone()),
             )
     }
-}
-
-fn button(
-    id: &'static str,
-    label: SharedString,
-    focus: &FocusHandle,
-    focused: bool,
-    fill: Hsla,
-    theme: &TerminalTheme,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .track_focus(focus)
-        .px(px(14.))
-        .py(px(6.))
-        .rounded(px(5.))
-        .border_2()
-        .border_color(if focused { theme.cursor } else { fill })
-        .bg(fill)
-        .text_color(theme.ansi[15])
-        .cursor_pointer()
-        .child(label)
 }
 
 impl Focusable for AddServer {
