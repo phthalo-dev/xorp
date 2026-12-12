@@ -77,7 +77,9 @@ use crate::action_menu::{
     ActionMenu, ActionMenuEvent, MenuItem, ServerAction, menu_for, server_action,
 };
 use crate::add_server::{AddServer, AddServerEvent};
-use crate::connect_view::{AlreadyOpen, ConnectView, OnConnected, SwitchToAddServer};
+use crate::connect_view::{
+    AlreadyOpen, ConnectView, OnConnected, SwitchToAddServer, TrustCancelled,
+};
 use crate::container_picker::{Container, ContainerPicker, PickerEvent};
 use crate::host_key_prompt::{HostKeyPrompt, PromptEvent};
 use crate::keymap::{
@@ -90,7 +92,8 @@ use crate::node::{NodeEvent, NodeSession, NodeState};
 use crate::plain_shell::{PlainShell, TerminalEvent};
 use crate::poll::PollKind;
 use crate::servers::{
-    self, ServerError, Servers, ServersEvent, TaskOutcome, retrust_pin, ssh_address,
+    self, ServerError, Servers, ServersEvent, TaskOutcome, retrust_applies, retrust_pin,
+    ssh_address,
 };
 use crate::settings::{self, ServerConfig};
 use crate::sidebar::{Sidebar, SidebarEvent};
@@ -106,8 +109,8 @@ use crate::theme::TerminalTheme;
 use crate::tree::RowKey;
 use crate::tree_shell::{
     GuestInfo, NodeOrigin, Primary, QueueStep, Removal, StartWait, WaitStep, forget_waits,
-    no_address_text, open_nodes, primary_action, queued_step, removal_plan, restore_list,
-    start_begun, start_finished, tree_containers, wait_step, waiting_text,
+    no_address_text, open_nodes, primary_action, prompt_cancelled, queued_step, removal_plan,
+    restore_list, start_begun, start_finished, tree_containers, wait_step, waiting_text,
 };
 use crate::window_view::{
     Direction, ResizeThrottle, cell_bounds, closest_pane, divider_rect, drag_to_cells, neighbor,
@@ -161,6 +164,7 @@ enum Overlay {
     Connect {
         view: Entity<ConnectView>,
         _events: Subscription,
+        _cancelled: Subscription,
     },
     AddServer {
         view: Entity<AddServer>,
@@ -244,8 +248,8 @@ pub struct Workspace {
     start_waits: Vec<StartWait>,
     /// "Trust new certificate…"'s prompt. Never open with another modal.
     retrust: Option<RetrustPrompt>,
-    /// The pinned probe after Trust, until it answers.
-    _retrust_check: Option<Task<()>>,
+    /// The pinned probe after Trust, for this server, until it answers.
+    retrust_check: Option<(String, Task<()>)>,
 }
 
 /// The changed-certificate prompt for server `server`, showing `presented`:
@@ -341,7 +345,7 @@ impl Workspace {
             _tasks_events: tasks_events,
             start_waits: Vec::new(),
             retrust: None,
-            _retrust_check: None,
+            retrust_check: None,
         };
         ws.sync_sidebar(cx);
         // Only the first server added or the last removed changes what the
@@ -995,13 +999,26 @@ impl Workspace {
         }
     }
 
-    /// The add-server form editing `config`, prefilled.
+    /// The add-server form editing `config`, prefilled. Not while a
+    /// re-trust check for it is running: its answer would race the edit.
     fn open_edit_server(
         &mut self,
         config: ServerConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .retrust_check
+            .as_ref()
+            .is_some_and(|(id, _)| *id == config.id)
+        {
+            let label = &config.label;
+            self.show_window_notice(
+                format!("Still checking the new certificate of {label}. Edit it once that's done."),
+                cx,
+            );
+            return;
+        }
         self.picker = None;
         self.menu = None;
         let servers = self.servers.clone();
@@ -1089,7 +1106,8 @@ impl Workspace {
         let account = config.id.clone();
         let read = cx.background_spawn(async move { secrets.get(&account) });
         let endpoint = config.endpoint();
-        self._retrust_check = Some(cx.spawn(async move |this, cx| {
+        let check_id = server.clone();
+        let check = cx.spawn(async move |this, cx| {
             let probed = match read.await {
                 Ok(Some(secret)) => {
                     servers::probe(endpoint.clone(), secret, CertTrust::Pinned(presented))
@@ -1101,9 +1119,11 @@ impl Workspace {
                 Err(error) => Err(ServerError::Secret { label, error }.message()),
             };
             let _ = this.update(cx, |ws, cx| {
+                ws.retrust_check = None;
                 ws.finish_retrust(&server, &endpoint, presented, probed, cx)
             });
-        }));
+        });
+        self.retrust_check = Some((check_id, check));
     }
 
     fn finish_retrust(
@@ -1115,13 +1135,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let label = {
-            let servers = self.servers.read(cx);
-            // Removed, or edited to another endpoint, meanwhile: the answer
-            // is about a server that is no longer there.
-            match servers.state(server) {
-                Some(state) if state.config.endpoint() == *endpoint => state.config.label.clone(),
-                _ => return,
+            let current = self.servers.read(cx).state(server).map(|s| &s.config);
+            if !retrust_applies(current, endpoint) {
+                return;
             }
+            current.map(|c| c.label.clone()).unwrap_or_default()
         };
         match retrust_pin(presented, probed) {
             Ok(fp) => {
@@ -1154,7 +1172,7 @@ impl Workspace {
                 });
             }
         }
-        forget_waits(&mut self.start_waits, server);
+        // Its start waits go on `ServersEvent::Reset`.
         let closed: Vec<usize> = (0..plan.len())
             .filter(|&i| plan[i] == Removal::Close)
             .collect();
@@ -1241,9 +1259,30 @@ impl Workspace {
             cx.subscribe_in(&view, window, |ws, _, _: &SwitchToAddServer, window, cx| {
                 ws.open_add_server(window, cx);
             });
+        let cancelled = cx.subscribe(&view, |ws, _, e: &TrustCancelled, cx| {
+            ws.drop_queues_for(&e.host, cx)
+        });
         Overlay::Connect {
             view,
             _events: subscription,
+            _cancelled: cancelled,
+        }
+    }
+
+    /// The host key prompt for `host` was cancelled: the containers queued
+    /// on the node it was for won't open.
+    fn drop_queues_for(&mut self, host: &str, cx: &mut Context<Self>) {
+        let drop = prompt_cancelled(
+            host,
+            self.nodes.iter().map(|e| {
+                let n = e.node.read(cx);
+                (n.host.as_str(), n.needs_trust())
+            }),
+        );
+        for (entry, drop) in self.nodes.iter_mut().zip(drop) {
+            if drop {
+                entry.queued.clear();
+            }
         }
     }
 
@@ -1505,11 +1544,17 @@ impl Workspace {
     }
 
     fn on_state_changed(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // The host key prompt can't open over another modal.
+        let modal = self.modal_open();
         let node = self.nodes[index].node.read(cx);
         let state = node.state.clone();
         let plain = node.plain_shell();
         let trust_host = node.needs_trust().then(|| node.host.clone());
-        let queue_step = queued_step(&state, node.needs_trust());
+        let prompt_pending = matches!(state, NodeState::Disconnected { .. })
+            && trust_host.is_some()
+            && self.nodes[index].prompt_trust
+            && !modal;
+        let queue_step = queued_step(&state, prompt_pending);
         let entry = &mut self.nodes[index];
         let queued = match queue_step {
             QueueStep::Open | QueueStep::Blocked => std::mem::take(&mut entry.queued),
@@ -1520,10 +1565,7 @@ impl Workspace {
             }
             QueueStep::Keep => Vec::new(),
         };
-        let prompt = match (&state, trust_host) {
-            (NodeState::Disconnected { .. }, Some(host)) if entry.prompt_trust => Some(host),
-            _ => None,
-        };
+        let prompt = trust_host.filter(|_| prompt_pending);
         if prompt.is_some() || matches!(state, NodeState::Attached | NodeState::Plain { .. }) {
             entry.prompt_trust = false;
         }

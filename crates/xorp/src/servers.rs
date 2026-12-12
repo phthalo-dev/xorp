@@ -888,6 +888,11 @@ pub struct Servers {
     servers: Vec<ServerState>,
     settings_path: Option<PathBuf>,
     secrets: Arc<dyn SecretStore>,
+    /// The last Keychain job per account (the server id): each new one
+    /// waits for it, so a removal's delete never overtakes an earlier
+    /// write. Kept here, not in the server's state, so removing the server
+    /// never drops (cancels) them.
+    keychain: HashMap<String, Task<()>>,
 }
 
 impl EventEmitter<ServersEvent> for Servers {}
@@ -908,6 +913,7 @@ impl Servers {
             servers: Vec::new(),
             settings_path,
             secrets,
+            keychain: HashMap::new(),
         };
         for config in configs {
             servers.insert(config, None, cx);
@@ -999,6 +1005,7 @@ impl Servers {
         let Some(state) = self.state_mut(&id) else {
             return;
         };
+        let reconnect = needs_reconnect(&state.config, &config, secret.is_some());
         let moved = state.config.endpoint() != config.endpoint();
         if moved {
             // Another server, perhaps: don't show the old one's data.
@@ -1010,7 +1017,9 @@ impl Servers {
         }
         state.config = config.clone();
         self.save_settings(|s| s.upsert_server(config));
-        self.connect(&id, secret, cx);
+        if reconnect {
+            self.connect(&id, secret, cx);
+        }
         if moved {
             cx.emit(ServersEvent::Reset(id.clone()));
         }
@@ -1026,14 +1035,17 @@ impl Servers {
         };
         // Drops its poll loop, connect and in-flight requests.
         self.servers.remove(i);
-        let secrets = self.secrets.clone();
         let account = id.to_owned();
-        cx.background_spawn(async move {
-            if let Err(e) = secrets.delete(&account) {
-                eprintln!("xorp: could not delete the API token from Keychain: {e}");
-            }
-        })
-        .detach();
+        // After any write still running for it ([`Self::keychain_job`]).
+        drop(self.keychain_job(
+            id,
+            move |secrets| {
+                if let Err(e) = secrets.delete(&account) {
+                    eprintln!("xorp: could not delete the API token from Keychain: {e}");
+                }
+            },
+            cx,
+        ));
         self.save_settings(|s| {
             s.remove_server(id);
         });
@@ -1326,17 +1338,23 @@ impl Servers {
     /// if given, reads the secret, builds the client. Polling (from the
     /// probe) starts when it is done.
     fn connect(&mut self, id: &str, secret: Option<Secret>, cx: &mut Context<Self>) {
-        let secrets = self.secrets.clone();
         let Some(state) = self.state_mut(id) else {
             return;
         };
         let connect_gen = state.begin_connect(Instant::now());
         let config = state.config.clone();
-        let job =
-            cx.background_spawn(async move { build_client(&config, secrets.as_ref(), secret) });
+        let job = self.keychain_job(
+            id,
+            move |secrets| build_client(&config, secrets, secret),
+            cx,
+        );
+        let state_id = id.to_owned();
         let id = id.to_owned();
-        state.connect_task = Some(cx.spawn(async move |this, cx| {
-            let result = job.await;
+        let task = cx.spawn(async move |this, cx| {
+            // `None`: the registry is gone.
+            let Some(result) = job.await else {
+                return;
+            };
             let _ = this.update(cx, |servers, cx| {
                 let Some(state) = servers.state_mut(&id) else {
                     return;
@@ -1350,7 +1368,37 @@ impl Servers {
                     cx.notify();
                 }
             });
-        }));
+        });
+        if let Some(state) = self.state_mut(&state_id) {
+            state.connect_task = Some(task);
+        }
+    }
+
+    /// Runs `job` on the secret store off the UI thread, after every
+    /// earlier Keychain job for `account` has finished. The returned future
+    /// gives its result (`None` if the registry was dropped first); the job
+    /// runs whether or not it is awaited.
+    fn keychain_job<T, F>(
+        &mut self,
+        account: &str,
+        job: F,
+        cx: &mut Context<Self>,
+    ) -> impl Future<Output = Option<T>> + use<T, F>
+    where
+        T: Send + 'static,
+        F: FnOnce(&dyn SecretStore) -> T + Send + 'static,
+    {
+        let before = self.keychain.remove(account);
+        let secrets = self.secrets.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task = cx.background_spawn(async move {
+            if let Some(before) = before {
+                before.await;
+            }
+            let _ = tx.send(job(secrets.as_ref()));
+        });
+        self.keychain.insert(account.to_owned(), task);
+        async move { rx.await.ok() }
     }
 
     /// Starts every due request of server `id`. `false` once the server is
@@ -1578,6 +1626,15 @@ pub fn probe(
     async move { work.await.unwrap_or_else(|| Err(task_stopped(host))) }
 }
 
+/// Whether `update` from `old` to `new` must rebuild the client: a new
+/// secret, endpoint (host, port, token ID) or trust. A label edit doesn't.
+fn needs_reconnect(old: &ServerConfig, new: &ServerConfig, new_secret: bool) -> bool {
+    new_secret
+        || old.endpoint() != new.endpoint()
+        || old.token_id != new.token_id
+        || old.trust() != new.trust()
+}
+
 /// What "Trust new certificate…" offers for a server halted on
 /// `problem`: the expected and presented fingerprints of a changed
 /// certificate. Never an untrusted one: an added server's certificate is
@@ -1598,17 +1655,26 @@ pub fn retrust_offer(problem: Option<&CertProblem>) -> Option<(Fingerprint, Fing
 /// presented fingerprint the prompt showed, once a probe pinned to it
 /// succeeded (`probed`, else its error text). A probe that saw another
 /// certificate pins nothing.
+/// Failure texts start with `Nothing was trusted: `.
 pub fn retrust_pin(
     shown: Fingerprint,
     probed: Result<ObservedTrust, String>,
 ) -> Result<Fingerprint, String> {
-    let observed = probed?;
+    let refused = |why: String| format!("Nothing was trusted: {why}");
+    let observed = probed.map_err(refused)?;
     match observed.presented {
-        Some(fp) if fp != shown => Err(format!(
-            "The server presented {fp}, not the certificate shown ({shown}). Nothing was trusted."
-        )),
+        Some(fp) if fp != shown => Err(refused(format!(
+            "the server presented {fp}, not the certificate shown ({shown})."
+        ))),
         _ => Ok(shown),
     }
+}
+
+/// Whether a re-trust probe sent to `endpoint` still applies to the server
+/// as it is now (`current`, `None` if removed): not if it was removed or
+/// edited to another endpoint meanwhile.
+pub fn retrust_applies(current: Option<&ServerConfig>, endpoint: &Endpoint) -> bool {
+    current.is_some_and(|c| c.endpoint() == *endpoint)
 }
 
 fn task_stopped(host: String) -> ApiError {
@@ -2826,7 +2892,8 @@ mod tests {
         );
         assert_eq!(retrust_pin(fp(0x22), Ok(pinned(None))), Ok(fp(0x22)));
         // Never another certificate than the one shown.
-        assert!(retrust_pin(fp(0x22), Ok(pinned(Some(fp(0x33))))).is_err());
+        let other = retrust_pin(fp(0x22), Ok(pinned(Some(fp(0x33))))).unwrap_err();
+        assert!(other.starts_with("Nothing was trusted: "), "{other}");
         // A failed probe pins nothing and says why.
         let e = ApiError::Cert {
             host: "pve.lan".into(),
@@ -2835,7 +2902,128 @@ mod tests {
                 presented: fp(0x33),
             },
         };
-        assert_eq!(retrust_pin(fp(0x22), Err(e.message())), Err(e.message()));
+        assert_eq!(
+            retrust_pin(fp(0x22), Err(e.message())),
+            Err(format!("Nothing was trusted: {}", e.message()))
+        );
+    }
+
+    /// A re-trust answer is dropped once the server is gone or points
+    /// elsewhere; a label edit meanwhile doesn't matter.
+    #[test]
+    fn retrust_applies_only_to_the_same_endpoint() {
+        let sent = config("x").endpoint();
+        assert!(retrust_applies(Some(&config("x")), &sent));
+        let mut relabelled = config("x");
+        relabelled.label = "Other".into();
+        assert!(retrust_applies(Some(&relabelled), &sent));
+        for change in [
+            |c: &mut ServerConfig| c.host = "pve2.lan".into(),
+            |c: &mut ServerConfig| c.port = 8007,
+            |c: &mut ServerConfig| c.token_id = "root@pam!other".into(),
+        ] {
+            let mut moved = config("x");
+            change(&mut moved);
+            assert!(!retrust_applies(Some(&moved), &sent));
+        }
+        assert!(!retrust_applies(None, &sent), "removed");
+    }
+
+    /// A relabel saves without reconnecting; a new secret, endpoint or
+    /// trust reconnects.
+    #[test]
+    fn relabel_does_not_reconnect() {
+        let mut cx = gpui::TestAppContext::single();
+        let (_dir, path, servers) = offline(config("x"), &mut cx);
+        let connect_gen = |cx: &mut gpui::TestAppContext| {
+            servers.read_with(cx, |s, _| s.state("x").unwrap().connect_gen)
+        };
+        let before = connect_gen(&mut cx);
+        let mut relabelled = config("x");
+        relabelled.label = "Lab 2".into();
+        servers.update(&mut cx, |s, cx| s.update(relabelled.clone(), None, cx));
+        cx.run_until_parked();
+        assert_eq!(connect_gen(&mut cx), before, "no reconnect");
+        assert_eq!(Settings::load(&path).unwrap().servers[0].label, "Lab 2");
+        assert_eq!(
+            servers.read_with(&cx, |s, _| s.state("x").unwrap().config.label.clone()),
+            "Lab 2"
+        );
+
+        assert!(!needs_reconnect(&config("x"), &relabelled, false));
+        assert!(needs_reconnect(&config("x"), &relabelled, true), "a secret");
+        let mut pinned = relabelled.clone();
+        pinned.record_trust(fp(0x11), false);
+        assert!(needs_reconnect(&config("x"), &pinned, false), "trust");
+        let mut token = relabelled.clone();
+        token.token_id = "root@pam!other".into();
+        assert!(needs_reconnect(&config("x"), &token, false), "token");
+        let mut moved = relabelled;
+        moved.host = "pve2.lan".into();
+        assert!(needs_reconnect(&config("x"), &moved, false), "host");
+        servers.update(&mut cx, |s, cx| s.update(moved, None, cx));
+        cx.run_until_parked();
+        assert_eq!(connect_gen(&mut cx), before + 1);
+    }
+
+    /// A store that records the order of its calls; `set` is slow.
+    struct Recording {
+        inner: MemorySecrets,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl SecretStore for Recording {
+        fn get(&self, account: &str) -> Result<Option<Secret>, SecretError> {
+            self.calls.lock().unwrap().push(format!("get {account}"));
+            self.inner.get(account)
+        }
+        fn set(&self, account: &str, secret: &Secret) -> Result<(), SecretError> {
+            std::thread::sleep(Duration::from_millis(100));
+            self.calls.lock().unwrap().push(format!("set {account}"));
+            self.inner.set(account, secret)
+        }
+        fn delete(&self, account: &str) -> Result<(), SecretError> {
+            self.calls.lock().unwrap().push(format!("delete {account}"));
+            self.inner.delete(account)
+        }
+    }
+
+    /// Remove's delete runs after a write still in progress for the same
+    /// account, so no secret is left behind.
+    #[test]
+    fn remove_deletes_after_an_earlier_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.upsert_server(config("x"));
+        settings.save(&path).unwrap();
+        let store = Arc::new(Recording {
+            inner: MemorySecrets::new(),
+            calls: Default::default(),
+        });
+        let dyn_store: Arc<dyn SecretStore> = store.clone();
+        let mut cx = gpui::TestAppContext::single();
+        let servers = cx.new(|cx| Servers::new(Some(path), dyn_store, cx));
+        cx.run_until_parked();
+        // A bad host: the client is never built, so nothing connects.
+        let mut c = config("x");
+        c.host = "bad host/name".into();
+        servers.update(&mut cx, |s, cx| {
+            s.update(c, Some(Secret::new("s3cret")), cx);
+            s.remove("x", cx);
+        });
+        cx.run_until_parked();
+        let calls = store.calls.lock().unwrap().clone();
+        let set = calls.iter().position(|c| c == "set x").expect("set ran");
+        let delete = calls
+            .iter()
+            .position(|c| c == "delete x")
+            .expect("delete ran");
+        assert!(set < delete, "{calls:?}");
+        assert!(
+            store.inner.get("x").unwrap().is_none(),
+            "nothing left behind"
+        );
     }
 
     /// Removing a server, or pointing it elsewhere, tells the workspace

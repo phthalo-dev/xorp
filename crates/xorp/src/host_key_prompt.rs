@@ -60,6 +60,11 @@ impl PendingTrust {
         }
     }
 
+    /// The host as typed.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+
     pub fn prompt(&self) -> Entity<HostKeyPrompt> {
         self.prompt.clone()
     }

@@ -35,6 +35,12 @@ pub type AlreadyOpen = Box<dyn Fn(&str, &mut Window, &mut App) -> bool>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwitchToAddServer;
 
+/// The host key prompt for `host` (as typed) was cancelled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustCancelled {
+    pub host: String,
+}
+
 enum State {
     Idle,
     Connecting {
@@ -260,7 +266,12 @@ impl ConnectView {
         };
         self.focus_input(window, cx);
         match event {
-            PromptEvent::Cancel => cx.notify(),
+            PromptEvent::Cancel => {
+                cx.emit(TrustCancelled {
+                    host: pending.host().to_owned(),
+                });
+                cx.notify();
+            }
             PromptEvent::Trust => match pending.trust() {
                 Ok((host, spec)) => self.start(host, spec, window, cx),
                 Err((host, e)) => self.fail(&e, &host, window, cx),
@@ -270,6 +281,7 @@ impl ConnectView {
 }
 
 impl EventEmitter<SwitchToAddServer> for ConnectView {}
+impl EventEmitter<TrustCancelled> for ConnectView {}
 
 impl Focusable for ConnectView {
     fn focus_handle(&self, _: &App) -> FocusHandle {

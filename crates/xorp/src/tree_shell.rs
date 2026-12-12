@@ -275,19 +275,36 @@ pub enum QueueStep {
     /// The connect ended (disconnected, or tmux exited): drop them.
     Drop,
     /// Still on the way (waiting, connecting, or stopped at a host key
-    /// that the connect overlay is about to confirm): keep them.
+    /// whose prompt is about to show): keep them.
     Keep,
 }
 
-/// See [`QueueStep`]; `needs_trust`: [`crate::node::NodeSession::needs_trust`].
-pub fn queued_step(state: &NodeState, needs_trust: bool) -> QueueStep {
+/// See [`QueueStep`]. `prompt_pending`: the node stopped at its host key
+/// and the connect overlay's prompt for it is about to show. A node that
+/// stops there with no prompt coming (a restored one) drops them, and so
+/// does a cancelled prompt ([`prompt_cancelled`]).
+pub fn queued_step(state: &NodeState, prompt_pending: bool) -> QueueStep {
     match state {
         NodeState::Attached => QueueStep::Open,
         NodeState::Plain { .. } => QueueStep::Blocked,
-        NodeState::Disconnected { .. } if needs_trust => QueueStep::Keep,
+        NodeState::Disconnected { .. } if prompt_pending => QueueStep::Keep,
         NodeState::Disconnected { .. } | NodeState::Ended { .. } => QueueStep::Drop,
         NodeState::Waiting { .. } | NodeState::Connecting => QueueStep::Keep,
     }
+}
+
+/// The host key prompt for `host` was cancelled: which of the open nodes,
+/// given as their SSH host and whether they wait on their host key, drop
+/// their queued containers (those it was for).
+pub fn prompt_cancelled<'a>(
+    host: &str,
+    nodes: impl IntoIterator<Item = (&'a str, bool)>,
+) -> Vec<bool> {
+    let key = host_key(host);
+    nodes
+        .into_iter()
+        .map(|(node_host, needs_trust)| needs_trust && host_key(node_host) == key)
+        .collect()
 }
 
 /// What removing a server does to one open node session.
@@ -347,9 +364,10 @@ pub fn start_begun(waits: &mut [StartWait], server: &str, vmid: u32, upid: &Upid
 
 /// A task of `server` ended: `upid`, for guest `vmid` (or a power call for
 /// `vmid` failed before it became a task: no `upid`, `outcome`
-/// [`TaskOutcome::Failed`]). The wait it settles, the one following that
-/// task, else one for `vmid` still without a task, is dropped, and returned
-/// if the task ended OK (with or without warnings), to enter.
+/// [`TaskOutcome::Failed`]). The wait it settles (with a `upid`, the one
+/// following that task; without, one for `vmid` still without a task) is
+/// dropped, and returned if the task ended OK (with or without warnings),
+/// to enter.
 pub fn start_finished(
     waits: &mut Vec<StartWait>,
     server: &str,
@@ -358,18 +376,17 @@ pub fn start_finished(
     outcome: &TaskOutcome,
 ) -> Option<StartWait> {
     let ours = |w: &StartWait| w.server == server;
-    let i = upid
-        .and_then(|upid| {
-            waits
-                .iter()
-                .position(|w| ours(w) && w.upid.as_ref() == Some(upid))
-        })
-        .or_else(|| {
+    let i = match upid {
+        Some(upid) => waits
+            .iter()
+            .position(|w| ours(w) && w.upid.as_ref() == Some(upid)),
+        None => {
             let vmid = vmid?;
             waits
                 .iter()
                 .position(|w| ours(w) && w.upid.is_none() && w.container.vmid == vmid)
-        })?;
+        }
+    }?;
     let wait = waits.remove(i);
     matches!(outcome, TaskOutcome::Ok | TaskOutcome::Warnings(_)).then_some(wait)
 }
@@ -795,6 +812,20 @@ mod tests {
         assert_eq!(entered.container.vmid, 101);
         assert_eq!(entered.server, "s1");
         assert_eq!(waits, vec![wait("s2", 101)]);
+
+        // An end with a UPID never settles a wait by its vmid.
+        let mut waits = vec![wait("s1", 101)];
+        assert_eq!(
+            start_finished(
+                &mut waits,
+                "s1",
+                Some(&upid(101, 3)),
+                Some(101),
+                &TaskOutcome::Ok
+            ),
+            None
+        );
+        assert_eq!(waits.len(), 1);
     }
 
     /// Deferred minor (b): a removed server's waits, or one edited to
@@ -825,12 +856,42 @@ mod tests {
         assert_eq!(
             queued_step(&disconnected, true),
             QueueStep::Keep,
-            "stopped at a host key: the prompt continues the connect"
+            "stopped at a host key with its prompt showing: kept"
         );
         assert_eq!(queued_step(&NodeState::Connecting, false), QueueStep::Keep);
         assert_eq!(
             queued_step(&NodeState::Waiting { reason: "w".into() }, false),
             QueueStep::Keep
+        );
+    }
+
+    /// A restored node stops at its host key: no prompt comes (it shows
+    /// its status tab), so its queue goes.
+    #[test]
+    fn restored_node_at_a_host_key_drops_its_queue() {
+        let disconnected = NodeState::Disconnected {
+            reason: "unknown host key".into(),
+        };
+        assert_eq!(queued_step(&disconnected, false), QueueStep::Drop);
+    }
+
+    /// Cancelling the host key prompt drops the queue of the node it was
+    /// for, and only that one.
+    #[test]
+    fn cancelled_prompt_drops_that_nodes_queue() {
+        let nodes = [
+            ("10.0.0.2", true),
+            ("10.0.0.2", false),
+            ("10.0.0.3", true),
+            ("PVE2.lan ", true),
+        ];
+        assert_eq!(
+            prompt_cancelled("10.0.0.2", nodes),
+            vec![true, false, false, false]
+        );
+        assert_eq!(
+            prompt_cancelled("pve2.lan", nodes),
+            vec![false, false, false, true]
         );
     }
 
