@@ -17,6 +17,8 @@ pub struct Window {
     pub index: u32,
     pub name: String,
     pub layout: LayoutNode,
+    /// tmux's active pane, as of the last `list_panes` that named one.
+    pub active_pane: Option<PaneId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,6 +421,12 @@ impl ControlClient {
                     index,
                     name: it.next().unwrap_or("").to_string(),
                     layout,
+                    // Only `list_panes` says; keep what it last said.
+                    active_pane: self
+                        .windows
+                        .iter()
+                        .find(|w| w.id == id)
+                        .and_then(|w| w.active_pane),
                 }),
                 // Keep what we had rather than treat the window as closed.
                 Err(_) => windows.extend(self.windows.iter().find(|w| w.id == id).cloned()),
@@ -456,14 +464,16 @@ impl ControlClient {
         }
     }
 
-    /// Applies a `list_panes` reply (`pane_id window_id`) and starts seeding
-    /// panes not yet known.
+    /// Applies a `list_panes` reply (`pane_id window_id pane_active`): each
+    /// window's active pane, and seeding for panes not yet known.
     fn apply_panes(&mut self, lines: &[Vec<u8>], out: &mut Out) {
         for line in lines {
             let line = String::from_utf8_lossy(line);
-            let Some((pane, window)) = line.split_once(' ') else {
+            let mut fields = line.split(' ');
+            let (Some(pane), Some(window)) = (fields.next(), fields.next()) else {
                 continue;
             };
+            let active = fields.next() == Some("1");
             let (Some(pane), Some(window)) = (
                 pane.strip_prefix('%').and_then(|n| n.parse().ok()),
                 window.strip_prefix('@').and_then(|n| n.parse().ok()),
@@ -472,6 +482,9 @@ impl ControlClient {
             };
             let (pane, window) = (PaneId(pane), WindowId(window));
             self.awaiting.remove(&pane);
+            if active && let Some(w) = self.windows.iter_mut().find(|w| w.id == window) {
+                w.active_pane = Some(pane);
+            }
             // Only panes in their window's current layout: a pane of a window
             // we have not listed yet is seeded by the list_panes that follows
             // that window's list_windows.

@@ -243,6 +243,9 @@ struct Mirror {
     announce: Vec<NodeEvent>,
     /// The current attach saw `%exit`.
     exited: bool,
+    /// The current attach saw `Attached`: the client's window list is
+    /// complete from then on.
+    attached: bool,
 }
 
 impl Mirror {
@@ -260,6 +263,7 @@ impl Mirror {
     fn begin(&mut self) {
         self.detach();
         self.exited = false;
+        self.attached = false;
     }
 
     /// The control channel closed: `Disconnected`, unless `%exit` came first
@@ -279,10 +283,13 @@ impl Mirror {
         if events.is_empty() {
             return Vec::new();
         }
-        // Events come only after `Attached`, when the client's list is
-        // complete; before that the previous attach's windows stay.
-        self.windows.clear();
-        self.windows.extend_from_slice(client_windows);
+        // The client's list is complete only once `Attached` came (a reply
+        // can come before it); until then the previous attach's windows stay.
+        self.attached |= events.contains(&ClientEvent::Attached);
+        if self.attached {
+            self.windows.clear();
+            self.windows.extend_from_slice(client_windows);
+        }
         let mut out = Vec::new();
         for event in events {
             if self.exited {
@@ -424,7 +431,6 @@ impl Mirror {
     }
 }
 
-/// The live control channel of one attach.
 /// Bytes for `lines`, after every line the panes have queued so far: a
 /// direct command never overtakes keystrokes typed before it.
 fn encode(client: &mut ControlClient, queued: &Receiver<String>, lines: &[String]) -> Vec<u8> {
@@ -450,6 +456,7 @@ fn encode_with_reply(
     (token, bytes)
 }
 
+/// The live control channel of one attach.
 struct Link {
     client: ControlClient,
     channel: PtyChannel,
@@ -896,6 +903,7 @@ mod tests {
             index,
             name: format!("w{id}"),
             layout: parse_layout(layout).unwrap(),
+            active_pane: None,
         }
     }
 
@@ -1324,6 +1332,46 @@ mod tests {
             ]
         );
         assert_eq!(m.windows.len(), 1);
+    }
+
+    #[test]
+    fn windows_wait_for_attached() {
+        // A reconnect: the last attach's windows are on screen.
+        let mut m = Mirror::default();
+        let old = [window(0, 0, SPLIT), window(3, 1, "b25d,80x24,0,0,2")];
+        m.begin();
+        m.apply(ClientEvent::Attached, &old);
+        m.detach();
+        m.begin();
+        // A reply before `Attached`, with the client's list still partial.
+        let partial = [window(0, 0, SPLIT)];
+        m.apply(
+            ClientEvent::Reply {
+                token: 1,
+                ok: true,
+                lines: vec![],
+            },
+            &partial,
+        );
+        let ids = |m: &Mirror| m.windows.iter().map(|w| w.id).collect::<Vec<_>>();
+        assert_eq!(ids(&m), [WindowId(0), WindowId(3)], "kept until Attached");
+        // `Attached` in the same batch as the reply: the list is complete.
+        let full = [window(0, 0, SPLIT), window(5, 1, "b25d,80x24,0,0,4")];
+        m.apply_all(
+            vec![
+                ClientEvent::Reply {
+                    token: 2,
+                    ok: true,
+                    lines: vec![],
+                },
+                ClientEvent::Attached,
+            ],
+            &full,
+        );
+        assert_eq!(ids(&m), [WindowId(0), WindowId(5)]);
+        // From then on every batch copies it.
+        m.apply(ClientEvent::WindowClosed(WindowId(5)), &partial);
+        assert_eq!(ids(&m), [WindowId(0)]);
     }
 
     #[test]

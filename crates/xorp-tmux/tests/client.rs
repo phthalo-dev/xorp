@@ -190,6 +190,63 @@ fn attach_builds_windows_and_emits_attached() {
 }
 
 #[test]
+fn active_pane_comes_from_list_panes() {
+    let mut c = ControlClient::new();
+    attach(
+        &mut c,
+        &[
+            "@3 1 8205,80x24,0,0{40x24,0,0,1,39x24,41,0,2} 0 split",
+            "@0 0 b25d,80x24,0,0,0 1 bash",
+        ],
+        &["%0 @0 1".into(), "%1 @3 0".into(), "%2 @3 1".into()],
+    );
+    let active: Vec<_> = c.windows().iter().map(|w| w.active_pane).collect();
+    assert_eq!(active, [Some(PaneId(0)), Some(PaneId(2))]);
+    for n in [317, 320, 323] {
+        feed_owned(
+            &mut c,
+            &seed_replies(n, &modes_row(0, 0, false, 24), None, &[]),
+        );
+    }
+
+    // A later list_windows (here for a new window) keeps what is known; the
+    // list_panes after it updates it.
+    let (_, cmds) = feed(&mut c, &["%window-add @4"]);
+    assert_eq!(cmds, format!("{}\n{}\n", list_windows(), list_panes()));
+    feed(
+        &mut c,
+        &[
+            "%begin 1 400 1",
+            "@0 0 b25d,80x24,0,0,0 0 bash",
+            "@3 1 8205,80x24,0,0{40x24,0,0,1,39x24,41,0,2} 0 split",
+            "@4 2 b25d,80x24,0,0,5 1 new",
+            "%end 1 400 1",
+        ],
+    );
+    let active: Vec<_> = c.windows().iter().map(|w| w.active_pane).collect();
+    assert_eq!(active, [Some(PaneId(0)), Some(PaneId(2)), None]);
+    feed(
+        &mut c,
+        &[
+            "%begin 1 401 1",
+            "%0 @0 1",
+            "%1 @3 1",
+            "%2 @3 0",
+            "%5 @4 1",
+            "%end 1 401 1",
+        ],
+    );
+    let active: Vec<_> = c.windows().iter().map(|w| w.active_pane).collect();
+    assert_eq!(active, [Some(PaneId(0)), Some(PaneId(1)), Some(PaneId(5))]);
+
+    // Rows without the flag (older format) still list the pane.
+    let mut c = ControlClient::new();
+    attach(&mut c, &["@0 0 b25d,80x24,0,0,0 1 bash"], &[pane_row(0, 0)]);
+    assert_eq!(c.windows()[0].active_pane, None);
+    assert_eq!(c.window_of(PaneId(0)), Some(WindowId(0)));
+}
+
+#[test]
 fn attach_fixture_block_is_skipped() {
     // attach.txt: tmux answers the attach itself with a flags-0 block, then
     // our command's reply comes with flags 1.

@@ -109,7 +109,7 @@ fn list_formats_use_spaces() {
     );
     assert_eq!(
         list_panes(),
-        "list-panes -s -t xorp -F '#{pane_id} #{window_id}'"
+        "list-panes -s -t xorp -F '#{pane_id} #{window_id} #{pane_active}'"
     );
     let m = pane_modes(PaneId(4));
     assert!(m.starts_with("display-message -p -t %4 '#{cursor_x} #{cursor_y} #{alternate_on}"));

@@ -57,7 +57,11 @@ fn slice(line: &str, from: usize, to: usize) -> &str {
 /// than its column (`snapshot-delete`) pushes the name right, so the Name
 /// header's offset cannot be trusted.
 fn name_of(line: &str, status_end: usize) -> String {
-    let start = line.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    let start = line
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_whitespace())
+        .map_or(0, |(i, c)| i + c.len_utf8());
     if start < status_end {
         return String::new();
     }
@@ -492,6 +496,32 @@ mod tests {
         // A node whose output has no Lock column, left-aligned ids.
         let text = "VMID       Status     Name\n100        running    web\n";
         assert_eq!(parse_pct_list(text), vec![c(100, "running", "web")]);
+    }
+
+    #[test]
+    fn parse_pct_list_multibyte_whitespace_and_long_status() {
+        // Unicode whitespace in a name splits it like a space, without
+        // slicing into the multi-byte character.
+        for (name, want) in [("web\u{a0}srv", "srv"), ("db\u{3000}main", "main")] {
+            let text = format!(
+                "{}\n{}\n",
+                row("VMID", "Status", "Lock", "Name"),
+                row("500", "running", "", name)
+            );
+            assert_eq!(parse_pct_list(&text), vec![c(500, "running", want)]);
+        }
+        assert_eq!(name_of("a\u{3000}b", 0), "b");
+        assert_eq!(name_of("\u{a0}", 0), "");
+
+        // A status wider than its column still leaves the name whole.
+        let text = format!(
+            "{}\n{}\n",
+            row("VMID", "Status", "Lock", "Name"),
+            row("400", "suspended-for-a-while", "", "app")
+        );
+        let got = parse_pct_list(&text);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!((got[0].vmid, got[0].name.as_str()), (400, "app"));
     }
 
     #[test]

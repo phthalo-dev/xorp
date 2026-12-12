@@ -122,12 +122,12 @@ pub fn list_windows() -> String {
     )
 }
 
-/// Pane discovery: `pane_id window_id`, space-separated. Modes come from
-/// [`pane_modes`], sent in the same write as the pane's captures.
+/// Pane discovery: `pane_id window_id pane_active`, space-separated. Modes
+/// come from [`pane_modes`], sent in the same write as the pane's captures.
 pub fn list_panes() -> String {
     format!(
         "list-panes -s -t xorp -F {}",
-        format_fields(&["pane_id", "window_id"])
+        format_fields(&["pane_id", "window_id", "pane_active"])
     )
 }
 

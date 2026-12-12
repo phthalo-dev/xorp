@@ -218,7 +218,10 @@ impl OpenFailure {
 /// connect view refuses it again rather than accepting it.
 pub fn node_failure(e: &SshError, host: &str) -> (String, bool) {
     match e {
-        SshError::UnknownHostKey { .. } => (format!("Host key for {host} needs confirming"), true),
+        SshError::UnknownHostKey { .. } => (
+            format!("Host key for {host} needs confirming — press Reconnect to review it"),
+            true,
+        ),
         SshError::HostKeyChanged { .. } => (error_message(e, host), true),
         e => (error_message(e, host), false),
     }
@@ -339,7 +342,10 @@ mod tests {
             },
             "pve1",
         );
-        assert_eq!(text, "Host key for pve1 needs confirming");
+        assert_eq!(
+            text,
+            "Host key for pve1 needs confirming — press Reconnect to review it"
+        );
         assert!(trust);
 
         let changed = SshError::HostKeyChanged {

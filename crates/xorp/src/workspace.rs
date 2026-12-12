@@ -19,8 +19,8 @@
 //! changes: window resizes and the tab bar appearing. Never from node or
 //! layout events, so another tmux client's resize cannot start a ping-pong.
 //!
-//! Focus follows the active tab: its window's focused pane (first in layout
-//! order until another is chosen), the plain shell, or the status body. It
+//! Focus follows the active tab: its window's focused pane (tmux's active
+//! pane on attach and for a new window, then the user's choice), the plain shell, or the status body. It
 //! moves only when that target changes (tab switch, pane created or closed,
 //! overlay closed), so it never fights a find bar or a prompt inside a tab.
 //!
@@ -385,7 +385,12 @@ impl Workspace {
                 self.on_state_changed(index, window, cx);
                 self.rebuild(Some, window, cx);
             }
-            NodeEvent::WindowsChanged | NodeEvent::WindowLayout(_) => {
+            NodeEvent::WindowsChanged => {
+                let entry = &mut self.nodes[index];
+                seed_focus(&mut entry.focused, node.read(cx).windows(), false);
+                self.rebuild(Some, window, cx);
+            }
+            NodeEvent::WindowLayout(_) => {
                 self.rebuild(Some, window, cx);
             }
             NodeEvent::Notice(message) => self.show_notice(index, message.clone(), cx),
@@ -458,7 +463,10 @@ impl Workspace {
         let entry = &mut self.nodes[index];
         match state {
             NodeState::Ended { .. } => entry.show_windows = false,
-            NodeState::Attached => entry.show_windows = true,
+            NodeState::Attached => {
+                entry.show_windows = true;
+                seed_focus(&mut entry.focused, node.windows(), true);
+            }
             _ => {}
         }
         if entry._plain_events.is_none()
@@ -1425,6 +1433,23 @@ impl Render for Workspace {
     }
 }
 
+/// Starts windows on tmux's active pane: every window on attach
+/// (`attached`), else only windows with no focused pane yet, so a choice
+/// the user made in a live session stands.
+fn seed_focus(
+    focused: &mut HashMap<WindowId, PaneId>,
+    windows: &[xorp_tmux::Window],
+    attached: bool,
+) {
+    for w in windows {
+        if let Some(pane) = w.active_pane
+            && (attached || !focused.contains_key(&w.id))
+        {
+            focused.insert(w.id, pane);
+        }
+    }
+}
+
 /// Writes `hosts` as the open nodes, keeping the rest of the file.
 fn save_open_nodes(path: &std::path::Path, hosts: &[String]) {
     let mut settings = settings::Settings::load(path);
@@ -1437,6 +1462,34 @@ fn save_open_nodes(path: &std::path::Path, hosts: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn win(id: u32, active: Option<u32>) -> xorp_tmux::Window {
+        xorp_tmux::Window {
+            id: WindowId(id),
+            index: id,
+            name: String::new(),
+            layout: xorp_tmux::parse_layout("8205,80x24,0,0{40x24,0,0,1,39x24,41,0,2}").unwrap(),
+            active_pane: active.map(PaneId),
+        }
+    }
+
+    #[test]
+    fn focus_starts_on_tmux_active_pane() {
+        let mut focused = HashMap::new();
+        // Attach: every window starts on tmux's active pane.
+        seed_focus(&mut focused, &[win(0, Some(2)), win(1, None)], true);
+        assert_eq!(focused, HashMap::from([(WindowId(0), PaneId(2))]));
+        // Live: the user's choice stands; a new window gets tmux's.
+        focused.insert(WindowId(0), PaneId(1));
+        seed_focus(&mut focused, &[win(0, Some(2)), win(3, Some(1))], false);
+        assert_eq!(
+            focused,
+            HashMap::from([(WindowId(0), PaneId(1)), (WindowId(3), PaneId(1))])
+        );
+        // Reattach: tmux's active pane again.
+        seed_focus(&mut focused, &[win(0, Some(2))], true);
+        assert_eq!(focused[&WindowId(0)], PaneId(2));
+    }
 
     #[test]
     fn closing_node_removes_it() {
