@@ -2,9 +2,9 @@
 
 use gpui::{App, KeyBinding, actions};
 
-/// Key context of a focused `TerminalView`.
+/// Key context of a focused `TerminalPane`.
 pub const TERMINAL_CONTEXT: &str = "Terminal";
-/// Key context of a `TerminalView` whose find bar is open.
+/// Key context of a `TerminalPane` whose find bar is open.
 pub const TERMINAL_FIND_CONTEXT: &str = "Terminal FindBar";
 /// Binding predicate matching [`TERMINAL_FIND_CONTEXT`]. A context lists
 /// identifiers with spaces but a predicate needs `&&` (a space would parse as
@@ -16,6 +16,10 @@ pub const CONNECT_CONTEXT: &str = "Connect";
 pub const TEXT_INPUT_CONTEXT: &str = "TextInput";
 /// Key context of the host key prompt.
 pub const HOST_KEY_PROMPT_CONTEXT: &str = "HostKeyPrompt";
+/// Key context of the workspace: the whole window once it holds a node.
+pub const WORKSPACE_CONTEXT: &str = "Workspace";
+/// Key context of the container picker overlay.
+pub const CONTAINER_PICKER_CONTEXT: &str = "ContainerPicker";
 
 actions!(xorp, [Quit]);
 
@@ -32,7 +36,33 @@ actions!(
         ScrollPageUp,
         ScrollPageDown,
         Reconnect,
-        BackToConnect,
+    ]
+);
+
+actions!(
+    workspace,
+    [
+        NewTab,
+        ClosePane,
+        SplitRight,
+        SplitDown,
+        FocusLeft,
+        FocusRight,
+        FocusUp,
+        FocusDown,
+        PrevTab,
+        NextTab,
+        SelectTab1,
+        SelectTab2,
+        SelectTab3,
+        SelectTab4,
+        SelectTab5,
+        SelectTab6,
+        SelectTab7,
+        SelectTab8,
+        SelectTab9,
+        AddNode,
+        ContainerShell,
     ]
 );
 
@@ -56,6 +86,11 @@ actions!(
 
 actions!(connect, [Submit, CancelConnect]);
 
+actions!(
+    container_picker,
+    [PickerUp, PickerDown, PickerChoose, PickerClose]
+);
+
 actions!(host_key_prompt, [CancelPrompt, FocusNext, FocusPrev]);
 
 pub fn bind_keys(cx: &mut App) {
@@ -64,6 +99,8 @@ pub fn bind_keys(cx: &mut App) {
     let input = Some(TEXT_INPUT_CONTEXT);
     let connect = Some(CONNECT_CONTEXT);
     let prompt = Some(HOST_KEY_PROMPT_CONTEXT);
+    let workspace = Some(WORKSPACE_CONTEXT);
+    let picker = Some(CONTAINER_PICKER_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
@@ -74,8 +111,33 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-k", ClearScrollback, terminal),
         KeyBinding::new("shift-pageup", ScrollPageUp, terminal),
         KeyBinding::new("shift-pagedown", ScrollPageDown, terminal),
-        KeyBinding::new("cmd-r", Reconnect, terminal),
-        KeyBinding::new("cmd-shift-n", BackToConnect, terminal),
+        // Workspace bindings apply wherever focus is inside the window: a
+        // pane, a status tab or the add-node overlay.
+        KeyBinding::new("cmd-r", Reconnect, workspace),
+        KeyBinding::new("cmd-shift-n", AddNode, workspace),
+        KeyBinding::new("cmd-t", NewTab, workspace),
+        KeyBinding::new("cmd-w", ClosePane, workspace),
+        KeyBinding::new("cmd-d", SplitRight, workspace),
+        KeyBinding::new("cmd-shift-d", SplitDown, workspace),
+        KeyBinding::new("cmd-alt-left", FocusLeft, workspace),
+        KeyBinding::new("cmd-alt-right", FocusRight, workspace),
+        KeyBinding::new("cmd-alt-up", FocusUp, workspace),
+        KeyBinding::new("cmd-alt-down", FocusDown, workspace),
+        // ⌘⇧[ arrives as `[` with shift, or as the `{` it types: bind both.
+        KeyBinding::new("cmd-shift-[", PrevTab, workspace),
+        KeyBinding::new("cmd-{", PrevTab, workspace),
+        KeyBinding::new("cmd-shift-]", NextTab, workspace),
+        KeyBinding::new("cmd-}", NextTab, workspace),
+        KeyBinding::new("cmd-1", SelectTab1, workspace),
+        KeyBinding::new("cmd-2", SelectTab2, workspace),
+        KeyBinding::new("cmd-3", SelectTab3, workspace),
+        KeyBinding::new("cmd-4", SelectTab4, workspace),
+        KeyBinding::new("cmd-5", SelectTab5, workspace),
+        KeyBinding::new("cmd-6", SelectTab6, workspace),
+        KeyBinding::new("cmd-7", SelectTab7, workspace),
+        KeyBinding::new("cmd-8", SelectTab8, workspace),
+        KeyBinding::new("cmd-9", SelectTab9, workspace),
+        KeyBinding::new("cmd-shift-e", ContainerShell, workspace),
         KeyBinding::new("enter", FindNext, find_bar),
         KeyBinding::new("shift-enter", FindPrev, find_bar),
         KeyBinding::new("escape", CloseFind, find_bar),
@@ -93,6 +155,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-v", InputPaste, input),
         KeyBinding::new("cmd-c", InputCopy, input),
         KeyBinding::new("cmd-x", InputCut, input),
+        KeyBinding::new("up", PickerUp, picker),
+        KeyBinding::new("down", PickerDown, picker),
+        KeyBinding::new("enter", PickerChoose, picker),
+        KeyBinding::new("escape", PickerClose, picker),
         KeyBinding::new("enter", Submit, connect),
         KeyBinding::new("escape", CancelConnect, connect),
         // The prompt is outside the Connect and Terminal contexts and binds no Enter:

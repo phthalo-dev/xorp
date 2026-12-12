@@ -1,4 +1,4 @@
-//! Find-in-scrollback state and its overlay. The `TerminalView` owns the
+//! Find-in-scrollback state and its overlay. The `TerminalPane` owns the
 //! state and feeds it keystrokes while the bar is open; the current match is
 //! highlighted with the terminal selection.
 

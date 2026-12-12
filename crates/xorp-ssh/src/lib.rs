@@ -6,7 +6,7 @@ pub mod error;
 pub mod host;
 pub mod known_hosts;
 
-pub use channel::{PtyChannel, PtyEvent};
+pub use channel::{ExecOutput, PtyChannel, PtyEvent};
 pub use connection::{ConnectOptions, SshConnection};
 pub use error::SshError;
 pub use host::{AgentSource, HostSpec, resolve_host};

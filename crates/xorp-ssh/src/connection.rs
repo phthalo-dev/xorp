@@ -9,7 +9,7 @@ use russh::keys::agent::client::AgentClient;
 use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use xorp_terminal::TermSize;
 
-use crate::channel::{self, PtyChannel};
+use crate::channel::{self, ExecOutput, PtyChannel};
 use crate::error::SshError;
 use crate::host::{AgentSource, HostSpec};
 use crate::known_hosts::{HostKeyStatus, check_host_key, fingerprint};
@@ -99,6 +99,7 @@ impl client::Handler for ClientHandler {
 
 /// An authenticated SSH session. Channels opened from it keep the session
 /// alive on their own, so this may be dropped while they are in use.
+#[derive(Clone)]
 pub struct SshConnection {
     handle: Arc<Handle<ClientHandler>>,
 }
@@ -163,7 +164,38 @@ impl SshConnection {
         size: TermSize,
         command: Option<&str>,
     ) -> Result<PtyChannel, SshError> {
-        channel::open(self.handle.clone(), size, command).await
+        channel::open(self.handle.clone(), Some(size), command).await
+    }
+
+    /// Run `command` without a PTY and collect its output. Waits for the
+    /// channel to close, not just EOF. Gives up after 10 s, then spends at most
+    /// 2 s more closing the channel, so it returns within about 12 s; each output
+    /// stream is capped at 1 MiB (see [`ExecOutput`]). The channel is closed
+    /// on every exit path, including timeout.
+    pub async fn exec(&self, command: &str) -> Result<ExecOutput, SshError> {
+        channel::exec(self.handle.clone(), command, channel::EXEC_TIMEOUT).await
+    }
+
+    /// [`exec`](Self::exec) with a custom timeout. Exposed for tests.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub async fn exec_with_timeout(
+        &self,
+        command: &str,
+        timeout: Duration,
+    ) -> Result<ExecOutput, SshError> {
+        channel::exec(self.handle.clone(), command, timeout).await
+    }
+
+    /// Run `command` on a channel with no PTY, with the same events and close
+    /// semantics as [`open_pty`](Self::open_pty); `resize` is a no-op.
+    pub async fn open_stream(&self, command: &str) -> Result<PtyChannel, SshError> {
+        channel::open(self.handle.clone(), None, Some(command)).await
+    }
+
+    /// Whether the underlying SSH session has ended.
+    pub fn is_closed(&self) -> bool {
+        self.handle.is_closed()
     }
 }
 

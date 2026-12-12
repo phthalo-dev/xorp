@@ -6775,6 +6775,7 @@ dependencies = [
  "tokio",
  "xorp-ssh",
  "xorp-terminal",
+ "xorp-tmux",
 ]
 
 [[package]]
@@ -6792,6 +6793,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+ "xorp-ssh",
  "xorp-terminal",
 ]
 
@@ -6801,6 +6803,13 @@ version = "0.1.0"
 dependencies = [
  "alacritty_terminal",
  "bitflags",
+]
+
+[[package]]
+name = "xorp-tmux"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

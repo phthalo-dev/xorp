@@ -25,7 +25,9 @@ const EVENT_BUFFER: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtyEvent {
-    /// Output from the remote side (stdout and stderr alike).
+    /// Output from the remote side: stdout, and stderr too on a PTY
+    /// channel. A stream without a PTY carries stdout only; its stderr goes
+    /// to the app's own stderr, so it never mixes into a protocol.
     Data(Vec<u8>),
     /// The channel is gone; always the last event. `reason` is `None` for an
     /// orderly close and says what happened otherwise.
@@ -59,19 +61,28 @@ impl PtyChannel {
     }
 }
 
+/// Open a session channel. With `pty` a PTY of that size is requested;
+/// without one `command` must be `Some` (exec) and `resize` is a no-op.
 pub(crate) async fn open(
     handle: Arc<Handle<ClientHandler>>,
-    size: TermSize,
+    pty: Option<TermSize>,
     command: Option<&str>,
 ) -> Result<PtyChannel, SshError> {
     let mut channel = handle.channel_open_session().await?;
     let mut early = Vec::new();
-    channel
-        .request_pty(true, TERM, size.cols.into(), size.rows.into(), 0, 0, &[])
-        .await?;
-    await_reply(&mut channel, &mut early, "pty request").await?;
+    if let Some(size) = pty {
+        channel
+            .request_pty(true, TERM, size.cols.into(), size.rows.into(), 0, 0, &[])
+            .await?;
+        await_reply(&mut channel, &mut early, "pty request").await?;
+    }
     match command {
-        None => channel.request_shell(true).await?,
+        None if pty.is_some() => channel.request_shell(true).await?,
+        None => {
+            return Err(SshError::Protocol(
+                "a channel without a pty needs a command".into(),
+            ));
+        }
         Some(cmd) => channel.exec(true, cmd).await?,
     }
     await_reply(&mut channel, &mut early, "shell request").await?;
@@ -80,12 +91,90 @@ pub(crate) async fn open(
     let (events_tx, events_rx) = async_channel::bounded(EVENT_BUFFER);
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = oneshot::channel();
-    tokio::spawn(read_loop(read, early, events_tx, stop_tx, handle.clone()));
-    tokio::spawn(write_loop(write, commands_rx, stop_rx, handle));
+    let merge_stderr = pty.is_some();
+    tokio::spawn(read_loop(
+        read,
+        early,
+        merge_stderr,
+        events_tx,
+        stop_tx,
+        handle.clone(),
+    ));
+    tokio::spawn(write_loop(
+        write,
+        commands_rx,
+        stop_rx,
+        pty.is_some(),
+        handle,
+    ));
     Ok(PtyChannel {
         events: events_rx,
         commands: commands_tx,
     })
+}
+
+/// Result of [`SshConnection::exec`](crate::SshConnection::exec). Each of
+/// `stdout` and `stderr` is capped at 1 MiB; output beyond that is silently
+/// discarded so a runaway command cannot exhaust memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub status: Option<u32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+const EXEC_CAP: usize = 1024 * 1024;
+/// Bound on closing the channel after a timeout, so a stalled session cannot
+/// stretch `exec` past its deadline.
+const CLOSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+pub(crate) const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn append_capped(buf: &mut Vec<u8>, data: &[u8]) {
+    let room = EXEC_CAP.saturating_sub(buf.len());
+    buf.extend_from_slice(&data[..data.len().min(room)]);
+}
+
+/// Run `command` on a fresh no-PTY channel and collect its output. Waits for
+/// the channel to close (not merely EOF). Gives up after `timeout` with
+/// `Protocol("command timed out")`. The channel is closed on every exit path,
+/// which takes at most `CLOSE_TIMEOUT` more.
+pub(crate) async fn exec(
+    handle: Arc<Handle<ClientHandler>>,
+    command: &str,
+    timeout: std::time::Duration,
+) -> Result<ExecOutput, SshError> {
+    // Held out here so it can be closed after a timeout or error too.
+    let mut slot: Option<Channel<Msg>> = None;
+    let result = tokio::time::timeout(timeout, async {
+        let channel = slot.insert(handle.channel_open_session().await?);
+        let mut early = Vec::new();
+        channel.exec(true, command).await?;
+        await_reply(channel, &mut early, "exec request").await?;
+        let mut out = ExecOutput::default();
+        let mut early = early.into_iter();
+        loop {
+            let msg = match early.next() {
+                Some(m) => Some(m),
+                None => channel.wait().await,
+            };
+            match msg {
+                Some(ChannelMsg::Data { data }) => append_capped(&mut out.stdout, &data),
+                Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                    append_capped(&mut out.stderr, &data)
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => out.status = Some(exit_status),
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .unwrap_or_else(|_| Err(SshError::Protocol("command timed out".into())));
+    if let Some(channel) = slot {
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, channel.close()).await;
+    }
+    result
 }
 
 /// Wait for the server's answer to a `want_reply` request, keeping any
@@ -113,6 +202,8 @@ async fn await_reply(
 struct Exit {
     status: Option<u32>,
     signal: Option<String>,
+    /// Forward stderr as data (a PTY); else it is logged, not forwarded.
+    merge_stderr: bool,
 }
 
 impl Exit {
@@ -121,7 +212,14 @@ impl Exit {
     fn handle(&mut self, msg: ChannelMsg) -> Option<Option<Vec<u8>>> {
         match msg {
             ChannelMsg::Data { data } => Some(Some(data.to_vec())),
-            ChannelMsg::ExtendedData { data, .. } => Some(Some(data.to_vec())),
+            ChannelMsg::ExtendedData { data, .. } if self.merge_stderr => Some(Some(data.to_vec())),
+            ChannelMsg::ExtendedData { data, .. } => {
+                eprintln!(
+                    "xorp: remote stderr: {}",
+                    String::from_utf8_lossy(&data).trim_end()
+                );
+                Some(None)
+            }
             ChannelMsg::ExitStatus { exit_status } => {
                 self.status = Some(exit_status);
                 Some(None)
@@ -154,11 +252,15 @@ impl Exit {
 async fn read_loop(
     mut read: ChannelReadHalf,
     early: Vec<ChannelMsg>,
+    merge_stderr: bool,
     events: async_channel::Sender<PtyEvent>,
     _stop_writer: oneshot::Sender<()>,
     _session: Arc<Handle<ClientHandler>>,
 ) {
-    let mut exit = Exit::default();
+    let mut exit = Exit {
+        merge_stderr,
+        ..Exit::default()
+    };
     let mut early = early.into_iter();
     let closed = loop {
         let msg = match early.next() {
@@ -194,6 +296,7 @@ async fn write_loop(
     write: ChannelWriteHalf<Msg>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     mut stop: oneshot::Receiver<()>,
+    has_pty: bool,
     _session: Arc<Handle<ClientHandler>>,
 ) {
     loop {
@@ -202,6 +305,8 @@ async fn write_loop(
         let step = async {
             match commands.recv().await {
                 Some(Command::Write(bytes)) => write.data_bytes(bytes).await.is_ok(),
+                // No PTY: there is no window to resize.
+                Some(Command::Resize(_)) if !has_pty => true,
                 Some(Command::Resize(size)) => write
                     .window_change(size.cols.into(), size.rows.into(), 0, 0)
                     .await
@@ -224,4 +329,21 @@ async fn write_loop(
     // already closed) are irrelevant.
     let _ = write.eof().await;
     let _ = write.close().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_capped_truncates_at_one_mib() {
+        let mut buf = Vec::new();
+        append_capped(&mut buf, &vec![1; EXEC_CAP - 10]);
+        append_capped(&mut buf, &[2; 100]);
+        assert_eq!(buf.len(), EXEC_CAP);
+        assert_eq!(buf[EXEC_CAP - 11], 1);
+        assert_eq!(buf[EXEC_CAP - 10], 2);
+        append_capped(&mut buf, &[3; 5]);
+        assert_eq!(buf.len(), EXEC_CAP);
+    }
 }

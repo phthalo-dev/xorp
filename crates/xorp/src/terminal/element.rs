@@ -31,7 +31,7 @@ fn cell_height() -> Pixels {
 }
 
 /// Cell size of the terminal font: the advance of `m` in Menlo 13px by
-/// 1.2 × the font size, rounded. `TerminalView` uses this with
+/// 1.2 × the font size, rounded. `TerminalPane` uses this with
 /// `size_for_bounds` and `point_to_cell`.
 pub fn cell_metrics(window: &mut Window) -> CellMetrics {
     let text_system = window.text_system();

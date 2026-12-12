@@ -1,4 +1,4 @@
-//! Pure input decisions for `TerminalView`: which keystrokes are encoded,
+//! Pure input decisions for `TerminalPane`: which keystrokes are encoded,
 //! and where mouse clicks and wheel events go. No GPUI state, so unit-tested.
 
 use gpui::{Keystroke, Modifiers};

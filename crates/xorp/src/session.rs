@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use xorp_ssh::{HostSpec, PtyChannel, PublicKey, SshConnection, SshError, resolve_host};
+use xorp_ssh::{
+    ExecOutput, HostSpec, PtyChannel, PublicKey, SshConnection, SshError, resolve_host,
+};
 use xorp_terminal::TermSize;
 
 use crate::runtime;
@@ -34,14 +36,158 @@ pub fn spawn_open(
     spec: HostSpec,
     size: TermSize,
 ) -> impl Future<Output = Result<PtyChannel, SshError>> {
+    on_tokio(open(spec, size))
+}
+
+/// Connect and authenticate on the tokio runtime, without opening a channel:
+/// the node probes tmux and opens its own. Await from a GPUI task.
+pub fn spawn_connect(spec: HostSpec) -> impl Future<Output = Result<SshConnection, SshError>> {
+    on_tokio(async move { SshConnection::connect(&spec, &known_hosts_path()?).await })
+}
+
+/// Runs `command` on `connection` on the tokio runtime (bounded by `exec`'s
+/// own timeout). Await from a GPUI task.
+pub fn spawn_exec(
+    connection: SshConnection,
+    command: String,
+) -> impl Future<Output = Result<ExecOutput, SshError>> {
+    on_tokio(async move { connection.exec(&command).await })
+}
+
+/// Runs `work` on the tokio runtime; the returned future (awaited from a
+/// GPUI task) yields its result.
+fn on_tokio<T: Send + 'static>(
+    work: impl Future<Output = Result<T, SshError>> + Send + 'static,
+) -> impl Future<Output = Result<T, SshError>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     runtime::tokio().spawn(async move {
-        let _ = tx.send(open(spec, size).await);
+        let _ = tx.send(work.await);
     });
     async move {
         rx.await
             .unwrap_or_else(|_| Err(SshError::Protocol("connection task stopped".into())))
     }
+}
+
+/// The oldest tmux Xorp attaches to.
+const MIN_TMUX: (u32, u32) = (3, 2);
+
+/// Attaches (or creates) the node's `xorp` session in control mode. Run on a
+/// channel without a PTY.
+pub const TMUX_ATTACH: &str = "tmux -C new-session -A -s xorp";
+
+/// What `tmux -V` says about the node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TmuxSupport {
+    /// Usable; the version as tmux printed it (`3.5a`, `next-3.6`, `master`).
+    Ok(String),
+    Missing,
+    /// Older than 3.2.
+    TooOld(String),
+}
+
+/// Reads `tmux -V`'s stdout. Anything but `tmux <version>` is `Missing`; a
+/// version without a readable `major.minor` (`master`) is taken as new.
+pub fn parse_tmux_version(stdout: &str) -> TmuxSupport {
+    let Some(version) = stdout
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix("tmux "))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return TmuxSupport::Missing;
+    };
+    let numeric = version.strip_prefix("next-").unwrap_or(version);
+    match major_minor(numeric) {
+        Some(found) if found < MIN_TMUX => TmuxSupport::TooOld(version.to_string()),
+        _ => TmuxSupport::Ok(version.to_string()),
+    }
+}
+
+/// `3.5a` → `(3, 5)`; `None` without a leading `major.minor`.
+fn major_minor(version: &str) -> Option<(u32, u32)> {
+    let (major, rest) = version.split_once('.')?;
+    let minor_len = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    Some((major.parse().ok()?, rest[..minor_len].parse().ok()?))
+}
+
+/// The plain shell's one-line notice, or `None` when tmux is usable.
+pub fn plain_hint(support: &TmuxSupport, host: &str) -> Option<String> {
+    match support {
+        TmuxSupport::Ok(_) => None,
+        TmuxSupport::Missing => Some(format!(
+            "tmux isn't installed on {host}, so this shell won't survive a disconnect. \
+             Install it on the node: apt install tmux"
+        )),
+        TmuxSupport::TooOld(version) => Some(format!(
+            "tmux {version} on {host} is too old (Xorp needs 3.2+). This is a plain shell."
+        )),
+    }
+}
+
+/// How a node's shell was opened.
+pub enum NodeOpen {
+    /// The control-mode stream of [`TMUX_ATTACH`].
+    Tmux(PtyChannel),
+    /// A login shell PTY at `INITIAL_SIZE`, because tmux is missing or too old.
+    Plain {
+        channel: PtyChannel,
+        support: TmuxSupport,
+    },
+}
+
+async fn open_node(
+    connection: Option<SshConnection>,
+    spec: HostSpec,
+    size: TermSize,
+) -> Result<(SshConnection, NodeOpen), SshError> {
+    let connection = match connection {
+        Some(connection) if !connection.is_closed() => connection,
+        _ => SshConnection::connect(&spec, &known_hosts_path()?).await?,
+    };
+    let probe = connection.exec("tmux -V").await?;
+    let support = parse_tmux_version(&String::from_utf8_lossy(&probe.stdout));
+    let open = match support {
+        TmuxSupport::Ok(_) => NodeOpen::Tmux(connection.open_stream(TMUX_ATTACH).await?),
+        support => NodeOpen::Plain {
+            channel: connection.open_pty(size, None).await?,
+            support,
+        },
+    };
+    Ok((connection, open))
+}
+
+/// Bound on a whole node open (reconnect, probe, stream or PTY), so a
+/// half-dead transport cannot leave the node in `Connecting`.
+pub const OPEN_NODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// `work`, or the connect timeout error (shown as "Timed out connecting to
+/// {host}") once `limit` has passed.
+async fn bounded<T>(
+    limit: std::time::Duration,
+    work: impl Future<Output = Result<T, SshError>>,
+) -> Result<T, SshError> {
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err(SshError::Protocol(TIMED_OUT.into())))
+}
+
+/// On the tokio runtime: connects to `spec` if there is no `connection` (a
+/// node restored on launch) or it has closed, probes `tmux -V`, then opens
+/// the control stream, or a login shell PTY of `size` when tmux is missing
+/// or too old. Returns the connection used.
+pub fn spawn_open_node(
+    connection: Option<SshConnection>,
+    spec: HostSpec,
+    size: TermSize,
+) -> impl Future<Output = Result<(SshConnection, NodeOpen), SshError>> {
+    on_tokio(bounded(
+        OPEN_NODE_TIMEOUT,
+        open_node(connection, spec, size),
+    ))
 }
 
 /// Why opening a session failed, as the UI acts on it.
@@ -63,6 +209,21 @@ impl OpenFailure {
             SshError::UnknownHostKey { fingerprint, key } => Self::NeedsTrust { fingerprint, key },
             e => Self::Failed(error_message(&e, host)),
         }
+    }
+}
+
+/// Why a node's own (re)connect failed, as its status text, and whether the
+/// host key needs the connect view: the node never prompts. An unknown key
+/// is only named here; a changed key keeps its full explanation, and the
+/// connect view refuses it again rather than accepting it.
+pub fn node_failure(e: &SshError, host: &str) -> (String, bool) {
+    match e {
+        SshError::UnknownHostKey { .. } => (
+            format!("Host key for {host} needs confirming — press Reconnect to review it"),
+            true,
+        ),
+        SshError::HostKeyChanged { .. } => (error_message(e, host), true),
+        e => (error_message(e, host), false),
     }
 }
 
@@ -171,6 +332,95 @@ pub fn host_key_prompt_message(host: &str, fingerprint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn node_failure_never_prompts_for_host_keys() {
+        let (text, trust) = node_failure(
+            &SshError::UnknownHostKey {
+                fingerprint: "SHA256:abc".into(),
+                key: test_key(),
+            },
+            "pve1",
+        );
+        assert_eq!(
+            text,
+            "Host key for pve1 needs confirming — press Reconnect to review it"
+        );
+        assert!(trust);
+
+        let changed = SshError::HostKeyChanged {
+            known_fingerprint: "SHA256:old".into(),
+            presented_fingerprint: "SHA256:new".into(),
+            line: 3,
+        };
+        let (text, trust) = node_failure(&changed, "pve1");
+        assert_eq!(text, error_message(&changed, "pve1"));
+        assert!(
+            trust,
+            "a changed key goes through the connect view, never accepted here"
+        );
+
+        let timeout = SshError::Protocol(TIMED_OUT.into());
+        assert_eq!(
+            node_failure(&timeout, "pve1"),
+            ("Timed out connecting to pve1".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn tmux_version_parsing() {
+        let ok = |v: &str| TmuxSupport::Ok(v.into());
+        assert_eq!(parse_tmux_version("tmux 3.5a\n"), ok("3.5a"));
+        assert_eq!(parse_tmux_version("tmux 3.2"), ok("3.2"));
+        assert_eq!(parse_tmux_version("tmux 3.10"), ok("3.10"));
+        assert_eq!(parse_tmux_version("tmux next-3.6\n"), ok("next-3.6"));
+        assert_eq!(parse_tmux_version("tmux master\n"), ok("master"));
+        assert_eq!(
+            parse_tmux_version("tmux 3.1c\n"),
+            TmuxSupport::TooOld("3.1c".into())
+        );
+        assert_eq!(
+            parse_tmux_version("tmux 2.9"),
+            TmuxSupport::TooOld("2.9".into())
+        );
+        assert_eq!(
+            parse_tmux_version("bash: tmux: command not found\n"),
+            TmuxSupport::Missing
+        );
+        assert_eq!(parse_tmux_version(""), TmuxSupport::Missing);
+        assert_eq!(parse_tmux_version("tmux \n"), TmuxSupport::Missing);
+    }
+
+    #[test]
+    fn a_hung_open_times_out_with_the_connect_wording() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let hung = std::future::pending::<Result<(), SshError>>();
+        let e = rt
+            .block_on(bounded(std::time::Duration::from_millis(10), hung))
+            .unwrap_err();
+        assert_eq!(error_message(&e, "pve1"), "Timed out connecting to pve1");
+        let done = rt.block_on(bounded(std::time::Duration::from_secs(5), async {
+            Ok::<_, SshError>(7)
+        }));
+        assert_eq!(done.unwrap(), 7);
+    }
+
+    #[test]
+    fn plain_hints_are_word_for_word() {
+        assert_eq!(plain_hint(&TmuxSupport::Ok("3.5a".into()), "pve1"), None);
+        assert_eq!(
+            plain_hint(&TmuxSupport::Missing, "pve1").unwrap(),
+            "tmux isn't installed on pve1, so this shell won't survive a disconnect. \
+             Install it on the node: apt install tmux"
+        );
+        assert_eq!(
+            plain_hint(&TmuxSupport::TooOld("3.1c".into()), "pve1").unwrap(),
+            "tmux 3.1c on pve1 is too old (Xorp needs 3.2+). This is a plain shell."
+        );
+    }
 
     const FP: &str = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
     const OTHER: &str = "SHA256:ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxwvut";

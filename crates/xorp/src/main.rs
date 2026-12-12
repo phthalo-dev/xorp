@@ -1,104 +1,23 @@
 use gpui::*;
 use gpui_platform::application;
-use xorp_ssh::{HostSpec, PtyChannel};
 
 pub mod connect_view;
+pub mod container_picker;
 pub mod host_key_prompt;
 pub mod keymap;
+pub mod node;
+pub mod plain_shell;
 pub mod runtime;
 pub mod session;
 pub mod settings;
+pub mod tab_bar;
 pub mod terminal;
 pub mod text_input;
 pub mod theme;
+pub mod window_view;
+pub mod workspace;
 
-use connect_view::ConnectView;
-use terminal::{TerminalEvent, TerminalView};
-
-const APP_TITLE: &str = "Xorp";
-
-enum Screen {
-    Connect(Entity<ConnectView>),
-    Terminal {
-        view: Entity<TerminalView>,
-        _subscription: Subscription,
-    },
-}
-
-/// The window's root: the connect screen, then the terminal once connected,
-/// and back to the connect screen when the terminal asks.
-struct Root {
-    screen: Screen,
-}
-
-impl Root {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self {
-            screen: Self::connect_screen(None, window, cx),
-        }
-    }
-
-    fn connect_screen(host: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Screen {
-        let root = cx.weak_entity();
-        let on_connected: connect_view::OnConnected =
-            Box::new(move |host, spec, channel, window, cx| {
-                let _ = root.update(cx, |root, cx| {
-                    root.show_terminal(host, spec, channel, window, cx);
-                });
-            });
-        let connect =
-            cx.new(|cx| ConnectView::new(settings::settings_path(), on_connected, window, cx));
-        if let Some(host) = host {
-            connect.update(cx, |view, cx| view.set_host(host, window, cx));
-        }
-        window.set_window_title(APP_TITLE);
-        Screen::Connect(connect)
-    }
-
-    fn show_terminal(
-        &mut self,
-        host: String,
-        spec: HostSpec,
-        channel: PtyChannel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        window.set_window_title(&host);
-        let view = cx.new(|cx| TerminalView::new(channel, host, spec, window, cx));
-        let subscription = cx.subscribe_in(&view, window, Self::on_terminal_event);
-        window.focus(&view.focus_handle(cx), cx);
-        self.screen = Screen::Terminal {
-            view,
-            _subscription: subscription,
-        };
-        cx.notify();
-    }
-
-    fn on_terminal_event(
-        &mut self,
-        _: &Entity<TerminalView>,
-        event: &TerminalEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            TerminalEvent::BackToConnect { host } => {
-                self.screen = Self::connect_screen(Some(host), window, cx);
-                cx.notify();
-            }
-        }
-    }
-}
-
-impl Render for Root {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let child: AnyView = match &self.screen {
-            Screen::Connect(view) => view.clone().into(),
-            Screen::Terminal { view, .. } => view.clone().into(),
-        };
-        div().size_full().child(child)
-    }
-}
+use workspace::{APP_TITLE, Workspace};
 
 /// The menu bar. Copy and Paste dispatch the terminal's own actions, so they
 /// are enabled while a terminal has focus.
@@ -134,7 +53,7 @@ fn main() {
                 }),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Root::new(window, cx)),
+            |window, cx| cx.new(|cx| Workspace::new(window, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);
