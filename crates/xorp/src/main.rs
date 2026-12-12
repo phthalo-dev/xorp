@@ -5,6 +5,7 @@ use xorp_ssh::{HostSpec, PtyChannel};
 pub mod connect_view;
 pub mod host_key_prompt;
 pub mod keymap;
+pub mod node;
 pub mod plain_shell;
 pub mod runtime;
 pub mod session;

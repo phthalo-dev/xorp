@@ -1,0 +1,1055 @@
+//! `NodeSession`: one SSH node. It probes tmux, attaches to the node's `xorp`
+//! session in control mode over a channel without a PTY, drives the
+//! [`ControlClient`] and owns a [`TerminalPane`] per tmux pane. Without a
+//! usable tmux it falls back to M1's [`PlainShell`] with a one-line hint.
+//!
+//! Every command line, keystrokes from panes included, goes through the
+//! client's `send`/`send_with_reply`, so replies match commands in order.
+//! Panes queue their lines on an unbounded [`TmuxSink`]; this entity drains
+//! it onto the channel.
+//!
+//! Pane grid sizes come only from the tmux layout (`set_grid_size`). The
+//! client size (`refresh-client -C`) is sent only by [`NodeSession::
+//! set_client_size`] (and once at attach), never in answer to a layout
+//! change: another client resizing the window must not start a ping-pong.
+//!
+//! Losing the channel without `%exit` leaves the panes on screen, detached
+//! and dimmed, under `Disconnected`; [`NodeSession::reconnect`] re-attaches
+//! with a fresh client and keeps every pane and window whose id survived.
+//! Dropping the session only closes the channel, which detaches: the tmux
+//! session lives on.
+
+use std::collections::{HashMap, HashSet};
+
+use gpui::{AppContext, Context, Entity, EventEmitter, Task, Window};
+use xorp_ssh::{HostSpec, PtyChannel, SshConnection};
+use xorp_terminal::TermSize;
+use xorp_tmux::{
+    Axis, ClientEvent, ControlClient, PaneId, WindowId, kill_pane, new_window, refresh_client_size,
+    resize_pane, split_window,
+};
+
+use crate::plain_shell::PlainShell;
+use crate::session::{self, NodeOpen, error_message, plain_hint};
+use crate::terminal::pump::{Batch, run_pump, yield_to_ui};
+use crate::terminal::{INITIAL_SIZE, PaneIo, TerminalPane, TmuxSink};
+
+pub use crate::session::{TmuxSupport, parse_tmux_version};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeState {
+    /// Connecting, probing or attaching; panes from before (if any) stay
+    /// detached until the attach completes.
+    Connecting,
+    Attached,
+    /// No usable tmux: [`NodeSession::plain_shell`] is the node's shell.
+    Plain {
+        hint: String,
+    },
+    Disconnected {
+        reason: String,
+    },
+    /// tmux sent `%exit`: the session is gone. Reconnect starts a new one.
+    Ended,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NodeEvent {
+    /// Windows were added, closed or renamed, or the list was replaced on
+    /// attach. Window ids survive reattach.
+    WindowsChanged,
+    /// The window's layout changed; its panes already have their new sizes.
+    WindowLayout(WindowId),
+    /// The pane is gone; its entity has been dropped.
+    PaneClosed(PaneId),
+    StateChanged,
+    /// A window opened by [`NodeSession::new_window`], emitted once it is in
+    /// [`NodeSession::windows`] and its pane exists, for focus.
+    NewWindow(WindowId, PaneId),
+    /// A pane made by [`NodeSession::split`], emitted once it exists.
+    NewPane(PaneId),
+}
+
+/// Sends `refresh-client -C` only when the size changes. Driven only by the
+/// workspace's size (and attach), never by layout events.
+#[derive(Debug, Default)]
+pub struct ClientSizer {
+    sent: Option<TermSize>,
+}
+
+impl ClientSizer {
+    pub fn update(&mut self, size: TermSize) -> Option<String> {
+        if self.sent == Some(size) {
+            return None;
+        }
+        self.sent = Some(size);
+        Some(refresh_client_size(size.cols, size.rows))
+    }
+}
+
+/// `(kept, added, removed)` going from `old` to `new`, each in its list's
+/// order.
+pub fn reconcile<T: Copy + PartialEq>(old: &[T], new: &[T]) -> (Vec<T>, Vec<T>, Vec<T>) {
+    let kept = old.iter().filter(|o| new.contains(o)).copied().collect();
+    let added = new.iter().filter(|n| !old.contains(n)).copied().collect();
+    let removed = old.iter().filter(|o| !new.contains(o)).copied().collect();
+    (kept, added, removed)
+}
+
+/// The `-P -F '#{window_id} #{pane_id}'` reply of `new_window`.
+fn parse_new_window_reply(line: &str) -> Option<(WindowId, PaneId)> {
+    let (window, pane) = line.trim().split_once(' ')?;
+    Some((
+        WindowId(window.strip_prefix('@')?.parse().ok()?),
+        parse_pane_id(pane)?,
+    ))
+}
+
+fn parse_pane_id(s: &str) -> Option<PaneId> {
+    Some(PaneId(s.trim().strip_prefix('%')?.parse().ok()?))
+}
+
+/// tmux takes one command per line: user text must not break it.
+fn one_line(s: &str) -> String {
+    s.replace(['\n', '\r'], " ")
+}
+
+fn grid_size(rect: xorp_tmux::Rect) -> TermSize {
+    TermSize {
+        cols: rect.width.max(1),
+        rows: rect.height.max(1),
+    }
+}
+
+/// A command whose reply we wait for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    NewWindow,
+    Split,
+}
+
+/// What [`NodeSession`] does for a client event: [`Mirror`]'s output.
+#[derive(Debug, PartialEq, Eq)]
+enum Action {
+    /// The attach completed.
+    Attached,
+    /// A new pane entity at `size`, on the current sink.
+    Create {
+        pane: PaneId,
+        size: TermSize,
+    },
+    /// A pane kept across reattach: fresh model at `size`, back on the
+    /// current sink, undimmed. Its seed follows.
+    Reseed {
+        pane: PaneId,
+        size: TermSize,
+    },
+    Feed {
+        pane: PaneId,
+        data: Vec<u8>,
+    },
+    Resize {
+        pane: PaneId,
+        size: TermSize,
+    },
+    Remove(PaneId),
+    Emit(NodeEvent),
+    /// `%exit`.
+    Ended,
+}
+
+/// The app's view of the node's windows and panes, kept from client events:
+/// pure, so the event handling is testable without GPUI.
+#[derive(Debug, Default)]
+struct Mirror {
+    /// The client's windows as of the last event; kept across a disconnect
+    /// so tabs stay until the reattach replaces them.
+    windows: Vec<xorp_tmux::Window>,
+    /// Panes that have an entity.
+    panes: HashSet<PaneId>,
+    /// Replies we wait for, by the current client's token.
+    pending: HashMap<u64, Pending>,
+    /// New windows/panes from replies, announced once they exist.
+    announce: Vec<NodeEvent>,
+}
+
+impl Mirror {
+    fn expect(&mut self, token: u64, what: Pending) {
+        self.pending.insert(token, what);
+    }
+
+    /// The client is gone: its tokens mean nothing to the next one.
+    fn detach(&mut self) {
+        self.pending.clear();
+        self.announce.clear();
+    }
+
+    fn size_of(&self, pane: PaneId) -> Option<TermSize> {
+        self.windows
+            .iter()
+            .flat_map(|w| w.layout.panes())
+            .find(|(p, _)| *p == pane)
+            .map(|(_, rect)| grid_size(rect))
+    }
+
+    fn layout_panes(&self) -> Vec<PaneId> {
+        self.windows
+            .iter()
+            .flat_map(|w| w.layout.panes())
+            .map(|(p, _)| p)
+            .collect()
+    }
+
+    /// `client_windows` is the client's state after the `feed` that produced
+    /// `event` (all of that feed's events see the same final state).
+    fn apply(&mut self, event: ClientEvent, client_windows: &[xorp_tmux::Window]) -> Vec<Action> {
+        // Events come only after `Attached`, when the client's list is
+        // complete; before that the previous attach's windows stay.
+        self.windows = client_windows.to_vec();
+        let mut out = Vec::new();
+        match event {
+            ClientEvent::Attached => {
+                let mut old: Vec<PaneId> = self.panes.iter().copied().collect();
+                old.sort();
+                let (kept, _, removed) = reconcile(&old, &self.layout_panes());
+                for pane in removed {
+                    self.remove(pane, &mut out);
+                }
+                for pane in kept {
+                    let size = self.size_of(pane).unwrap_or(INITIAL_SIZE);
+                    out.push(Action::Reseed { pane, size });
+                }
+                out.push(Action::Attached);
+                out.push(Action::Emit(NodeEvent::WindowsChanged));
+            }
+            ClientEvent::WindowAdded(_) | ClientEvent::WindowRenamed(_) => {
+                out.push(Action::Emit(NodeEvent::WindowsChanged));
+            }
+            ClientEvent::WindowClosed(_) => {
+                // The client reports the window's panes first; this only
+                // catches any it did not.
+                let present = self.layout_panes();
+                let mut gone: Vec<PaneId> = self
+                    .panes
+                    .iter()
+                    .filter(|p| !present.contains(p))
+                    .copied()
+                    .collect();
+                gone.sort();
+                for pane in gone {
+                    self.remove(pane, &mut out);
+                }
+                out.push(Action::Emit(NodeEvent::WindowsChanged));
+            }
+            ClientEvent::LayoutChanged(window) => {
+                let panes = self
+                    .windows
+                    .iter()
+                    .find(|w| w.id == window)
+                    .map(|w| w.layout.panes())
+                    .unwrap_or_default();
+                for (pane, rect) in panes {
+                    if self.panes.contains(&pane) {
+                        out.push(Action::Resize {
+                            pane,
+                            size: grid_size(rect),
+                        });
+                    }
+                }
+                out.push(Action::Emit(NodeEvent::WindowLayout(window)));
+            }
+            ClientEvent::PaneOutput { pane, data } => {
+                if self.panes.insert(pane) {
+                    let size = self.size_of(pane).unwrap_or(INITIAL_SIZE);
+                    out.push(Action::Create { pane, size });
+                }
+                out.push(Action::Feed { pane, data });
+            }
+            ClientEvent::PaneClosed(pane) => {
+                if self.panes.contains(&pane) {
+                    self.remove(pane, &mut out);
+                }
+            }
+            ClientEvent::Reply { token, ok, lines } => {
+                let first = lines.first().map(String::as_str).unwrap_or("");
+                let announce = match (self.pending.remove(&token), ok) {
+                    (Some(Pending::NewWindow), true) => parse_new_window_reply(first)
+                        .map(|(window, pane)| NodeEvent::NewWindow(window, pane)),
+                    (Some(Pending::Split), true) => parse_pane_id(first).map(NodeEvent::NewPane),
+                    _ => None,
+                };
+                self.announce.extend(announce);
+            }
+            ClientEvent::Exit(_) => out.push(Action::Ended),
+        }
+        self.flush_announcements(&mut out);
+        out
+    }
+
+    fn remove(&mut self, pane: PaneId, out: &mut Vec<Action>) {
+        self.panes.remove(&pane);
+        self.announce.retain(
+            |e| !matches!(e, NodeEvent::NewWindow(_, p) | NodeEvent::NewPane(p) if *p == pane),
+        );
+        out.push(Action::Remove(pane));
+        out.push(Action::Emit(NodeEvent::PaneClosed(pane)));
+    }
+
+    /// Announces new windows and panes whose entity exists by now.
+    fn flush_announcements(&mut self, out: &mut Vec<Action>) {
+        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.announce)
+            .into_iter()
+            .partition(|e| match e {
+                NodeEvent::NewWindow(window, pane) => {
+                    self.panes.contains(pane) && self.windows.iter().any(|w| w.id == *window)
+                }
+                NodeEvent::NewPane(pane) => self.panes.contains(pane),
+                _ => true,
+            });
+        self.announce = waiting;
+        out.extend(ready.into_iter().map(Action::Emit));
+    }
+}
+
+/// The live control channel of one attach.
+struct Link {
+    client: ControlClient,
+    channel: PtyChannel,
+    sink: TmuxSink,
+    _pump: Task<()>,
+    _commands: Task<()>,
+}
+
+impl Link {
+    /// Writes command lines through the client, so it expects their replies.
+    fn send(&mut self, lines: &[String]) {
+        let mut bytes = Vec::new();
+        for line in lines {
+            bytes.extend(self.client.send(line));
+        }
+        if !bytes.is_empty() {
+            self.channel.write(bytes);
+        }
+    }
+}
+
+pub struct NodeSession {
+    /// The host as the user typed it.
+    pub host: String,
+    pub state: NodeState,
+    spec: HostSpec,
+    connection: SshConnection,
+    mirror: Mirror,
+    panes: HashMap<PaneId, Entity<TerminalPane>>,
+    plain: Option<Entity<PlainShell>>,
+    link: Option<Link>,
+    /// The size the workspace wants the tmux client to be.
+    client_size: TermSize,
+    sizer: ClientSizer,
+    _opening: Option<Task<()>>,
+}
+
+impl EventEmitter<NodeEvent> for NodeSession {}
+
+impl NodeSession {
+    /// Starts probing and attaching on `connection` (already authenticated).
+    /// `window` is where the node's panes live.
+    pub fn connect(
+        host: String,
+        spec: HostSpec,
+        connection: SshConnection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut node = Self {
+            host,
+            state: NodeState::Connecting,
+            spec,
+            connection,
+            mirror: Mirror::default(),
+            panes: HashMap::new(),
+            plain: None,
+            link: None,
+            client_size: INITIAL_SIZE,
+            sizer: ClientSizer::default(),
+            _opening: None,
+        };
+        node.open(window, cx);
+        node
+    }
+
+    /// Ordered by index. Kept while disconnected; replaced on reattach.
+    pub fn windows(&self) -> &[xorp_tmux::Window] {
+        &self.mirror.windows
+    }
+
+    pub fn pane(&self, id: PaneId) -> Option<Entity<TerminalPane>> {
+        self.panes.get(&id).cloned()
+    }
+
+    pub fn plain_shell(&self) -> Option<Entity<PlainShell>> {
+        self.plain.clone()
+    }
+
+    /// The size of the area the node's windows are shown in, in cells.
+    /// Sends `refresh-client -C` only when it changed.
+    pub fn set_client_size(&mut self, size: TermSize) {
+        self.client_size = size;
+        if let Some(link) = &mut self.link
+            && let Some(line) = self.sizer.update(size)
+        {
+            link.send(&[line]);
+        }
+    }
+
+    /// A new window running `command` (the login shell if `None`).
+    /// [`NodeEvent::NewWindow`] follows once it exists.
+    pub fn new_window(&mut self, name: Option<&str>, command: Option<&str>) {
+        let name = name.map(one_line);
+        let command = command.map(one_line);
+        self.send_with_reply(
+            &new_window(name.as_deref(), command.as_deref()),
+            Pending::NewWindow,
+        );
+    }
+
+    /// Splits `pane` side by side (`horizontal`) or stacked.
+    /// [`NodeEvent::NewPane`] follows once the new pane exists.
+    pub fn split(&mut self, pane: PaneId, horizontal: bool) {
+        self.send_with_reply(&split_window(pane, horizontal), Pending::Split);
+    }
+
+    pub fn kill_pane(&mut self, pane: PaneId) {
+        if let Some(link) = &mut self.link {
+            link.send(&[kill_pane(pane)]);
+        }
+    }
+
+    /// `vertical` as in `Divider::vertical`: a vertical divider sets the
+    /// pane's width, a horizontal one its height, to `cells`.
+    pub fn resize_pane(&mut self, pane: PaneId, vertical: bool, cells: u16) {
+        let axis = if vertical { Axis::Width } else { Axis::Height };
+        if let Some(link) = &mut self.link {
+            link.send(&[resize_pane(pane, axis, cells)]);
+        }
+    }
+
+    /// From `Disconnected` or `Ended`: reconnects if the SSH connection is
+    /// gone, then probes and attaches again with a fresh client. A plain
+    /// shell reconnects itself (⌘R on its banner).
+    pub fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.state,
+            NodeState::Disconnected { .. } | NodeState::Ended
+        ) {
+            self.open(window, cx);
+        }
+    }
+
+    fn send_with_reply(&mut self, line: &str, what: Pending) {
+        if let Some(link) = &mut self.link {
+            let (token, bytes) = link.client.send_with_reply(line);
+            self.mirror.expect(token, what);
+            link.channel.write(bytes);
+        }
+    }
+
+    fn set_state(&mut self, state: NodeState, cx: &mut Context<Self>) {
+        self.state = state;
+        cx.emit(NodeEvent::StateChanged);
+        cx.notify();
+    }
+
+    /// Probe and open on the tokio runtime, then attach or fall back.
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_state(NodeState::Connecting, cx);
+        let opening =
+            session::spawn_open_node(self.connection.clone(), self.spec.clone(), INITIAL_SIZE);
+        self._opening = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = opening.await;
+            let _ = this.update_in(cx, |node, window, cx| {
+                node._opening = None;
+                match result {
+                    Ok((connection, open)) => {
+                        node.connection = connection;
+                        match open {
+                            NodeOpen::Tmux(channel) => node.attach(channel, window, cx),
+                            NodeOpen::Plain { channel, support } => {
+                                node.open_plain(channel, &support, window, cx)
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let reason = error_message(&e, &node.host);
+                        node.set_state(NodeState::Disconnected { reason }, cx);
+                    }
+                }
+            });
+        }));
+    }
+
+    fn open_plain(
+        &mut self,
+        channel: PtyChannel,
+        support: &TmuxSupport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hint = plain_hint(support, &self.host).unwrap_or_default();
+        let (host, spec, notice) = (self.host.clone(), self.spec.clone(), hint.clone());
+        self.plain = Some(cx.new(|cx| {
+            let mut shell = PlainShell::new(channel, host, spec, window, cx);
+            shell.set_notice(Some(notice));
+            shell
+        }));
+        self.set_state(NodeState::Plain { hint }, cx);
+    }
+
+    /// Starts the control client on `channel`: the attach commands and the
+    /// client size, the output pump and the pane command queue.
+    fn attach(&mut self, channel: PtyChannel, window: &mut Window, cx: &mut Context<Self>) {
+        self.mirror.detach();
+        let (tx, rx) = async_channel::unbounded::<String>();
+        let mut client = ControlClient::new();
+        let mut bytes = client.start();
+        self.sizer = ClientSizer::default();
+        if let Some(line) = self.sizer.update(self.client_size) {
+            bytes.extend(client.send(&line));
+        }
+        channel.write(bytes);
+
+        let events = channel.events.clone();
+        let pump = cx.spawn_in(window, async move |this, cx| {
+            let (apply_cx, yield_cx) = (cx.clone(), cx.clone());
+            run_pump(
+                &events,
+                move |batch| {
+                    let mut cx = apply_cx.clone();
+                    this.update_in(&mut cx, |node, window, cx| {
+                        node.apply_batch(batch, window, cx)
+                    })
+                    .is_ok()
+                },
+                move || yield_to_ui(yield_cx.clone()),
+            )
+            .await;
+        });
+        let commands = cx.spawn(async move |this, cx| {
+            while let Ok(first) = rx.recv().await {
+                let mut lines = vec![first];
+                lines.extend(std::iter::from_fn(|| rx.try_recv().ok()));
+                let sent = this.update(cx, |node, _| {
+                    if let Some(link) = &mut node.link {
+                        link.send(&lines);
+                    }
+                });
+                if sent.is_err() {
+                    break;
+                }
+            }
+        });
+        self.link = Some(Link {
+            client,
+            channel,
+            sink: TmuxSink::new(tx),
+            _pump: pump,
+            _commands: commands,
+        });
+    }
+
+    fn apply_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
+        if self.link.is_none() {
+            return;
+        }
+        if !batch.data.is_empty()
+            && let Some(link) = &mut self.link
+        {
+            let (events, commands) = link.client.feed(&batch.data);
+            if !commands.is_empty() {
+                link.channel.write(commands);
+            }
+            let sink = link.sink.clone();
+            let mut actions = Vec::new();
+            for event in events {
+                actions.extend(self.mirror.apply(event, link.client.windows()));
+            }
+            for action in actions {
+                self.run(action, &sink, window, cx);
+            }
+        }
+        // After `%exit` the link is gone and the close means nothing more.
+        if let Some(reason) = batch.closed
+            && self.link.is_some()
+        {
+            self.detach_panes(cx);
+            self.set_state(NodeState::Disconnected { reason }, cx);
+        }
+    }
+
+    fn run(
+        &mut self,
+        action: Action,
+        sink: &TmuxSink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tmux = |pane| PaneIo::Tmux {
+            pane,
+            sink: sink.clone(),
+        };
+        match action {
+            Action::Attached => self.set_state(NodeState::Attached, cx),
+            Action::Create { pane, size } => {
+                let entity = cx.new(|cx| TerminalPane::new(tmux(pane), size, window, cx));
+                self.panes.insert(pane, entity);
+            }
+            Action::Reseed { pane, size } => {
+                if let Some(entity) = self.panes.get(&pane) {
+                    entity.update(cx, |p, cx| {
+                        p.replace_model(cx);
+                        p.set_grid_size(size, cx);
+                        p.set_io(tmux(pane));
+                        p.set_dimmed(false, cx);
+                        cx.notify();
+                    });
+                }
+            }
+            Action::Feed { pane, data } => {
+                if let Some(entity) = self.panes.get(&pane) {
+                    entity.update(cx, |p, cx| p.feed(&data, window, cx));
+                }
+            }
+            Action::Resize { pane, size } => {
+                if let Some(entity) = self.panes.get(&pane) {
+                    entity.update(cx, |p, cx| p.set_grid_size(size, cx));
+                }
+            }
+            Action::Remove(pane) => {
+                self.panes.remove(&pane);
+            }
+            Action::Emit(event) => cx.emit(event),
+            Action::Ended => {
+                // Dropping the link closes the channel; tmux is gone anyway.
+                self.detach_panes(cx);
+                self.set_state(NodeState::Ended, cx);
+            }
+        }
+    }
+
+    /// The channel is gone: panes keep their screens, dimmed, and drop input.
+    fn detach_panes(&mut self, cx: &mut Context<Self>) {
+        self.link = None;
+        self.mirror.detach();
+        for pane in self.panes.values() {
+            pane.update(cx, |p, cx| {
+                p.set_io(PaneIo::Detached);
+                p.set_dimmed(true, cx);
+                cx.notify();
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xorp_tmux::parse_layout;
+
+    fn size(cols: u16, rows: u16) -> TermSize {
+        TermSize { cols, rows }
+    }
+
+    fn window(id: u32, index: u32, layout: &str) -> xorp_tmux::Window {
+        xorp_tmux::Window {
+            id: WindowId(id),
+            index,
+            name: format!("w{id}"),
+            layout: parse_layout(layout).unwrap(),
+        }
+    }
+
+    /// Window @0: `%0` | `%1` side by side, 40x24 and 39x24.
+    const SPLIT: &str = "8205,80x24,0,0{40x24,0,0,0,39x24,41,0,1}";
+
+    #[test]
+    fn layout_change_does_not_resize_client() {
+        let mut sizer = ClientSizer::default();
+        assert_eq!(
+            sizer.update(size(80, 24)).as_deref(),
+            Some("refresh-client -C 80x24")
+        );
+        assert_eq!(sizer.update(size(80, 24)), None);
+        assert_eq!(
+            sizer.update(size(120, 40)).as_deref(),
+            Some("refresh-client -C 120x40")
+        );
+        assert_eq!(sizer.update(size(120, 40)), None);
+
+        // Another client resizing the window: the panes follow the layout,
+        // and nothing about the client size comes out.
+        let mut m = Mirror::default();
+        let before = [window(0, 0, "b25d,80x24,0,0,0")];
+        m.apply(ClientEvent::Attached, &before);
+        m.apply(
+            ClientEvent::PaneOutput {
+                pane: PaneId(0),
+                data: b"$ ".to_vec(),
+            },
+            &before,
+        );
+        let after = [window(0, 0, "b25d,100x30,0,0,0")];
+        let actions = m.apply(ClientEvent::LayoutChanged(WindowId(0)), &after);
+        assert_eq!(
+            actions,
+            vec![
+                Action::Resize {
+                    pane: PaneId(0),
+                    size: size(100, 30)
+                },
+                Action::Emit(NodeEvent::WindowLayout(WindowId(0))),
+            ]
+        );
+    }
+
+    #[test]
+    fn reattach_reuses_window_ids() {
+        let old = [WindowId(0), WindowId(3), WindowId(5)];
+        let new = [WindowId(3), WindowId(0), WindowId(7)];
+        assert_eq!(
+            reconcile(&old, &new),
+            (
+                vec![WindowId(0), WindowId(3)],
+                vec![WindowId(7)],
+                vec![WindowId(5)]
+            )
+        );
+        assert_eq!(reconcile::<WindowId>(&[], &[]), (vec![], vec![], vec![]));
+
+        // Through the mirror: a reattach keeps the surviving windows and
+        // panes (reseeded, not recreated), drops the vanished ones and
+        // creates new ones on their seed.
+        let mut m = Mirror::default();
+        let first = [window(0, 0, SPLIT), window(3, 1, "b25d,80x24,0,0,2")];
+        m.apply(ClientEvent::Attached, &first);
+        for p in 0..3 {
+            m.apply(
+                ClientEvent::PaneOutput {
+                    pane: PaneId(p),
+                    data: vec![],
+                },
+                &first,
+            );
+        }
+        m.detach();
+        // %1 and @3 are gone; @4 with %4 is new.
+        let second = [
+            window(0, 0, "b25d,80x24,0,0,0"),
+            window(4, 1, "b25d,80x24,0,0,4"),
+        ];
+        let actions = m.apply(ClientEvent::Attached, &second);
+        assert_eq!(
+            actions,
+            vec![
+                Action::Remove(PaneId(1)),
+                Action::Emit(NodeEvent::PaneClosed(PaneId(1))),
+                Action::Remove(PaneId(2)),
+                Action::Emit(NodeEvent::PaneClosed(PaneId(2))),
+                Action::Reseed {
+                    pane: PaneId(0),
+                    size: size(80, 24)
+                },
+                Action::Attached,
+                Action::Emit(NodeEvent::WindowsChanged),
+            ]
+        );
+        let ids: Vec<WindowId> = m.windows.iter().map(|w| w.id).collect();
+        assert_eq!(ids, [WindowId(0), WindowId(4)]);
+        // The kept pane's seed feeds the existing entity; the new one is created.
+        assert_eq!(
+            m.apply(
+                ClientEvent::PaneOutput {
+                    pane: PaneId(0),
+                    data: b"s".to_vec()
+                },
+                &second
+            ),
+            vec![Action::Feed {
+                pane: PaneId(0),
+                data: b"s".to_vec()
+            }]
+        );
+        assert_eq!(
+            m.apply(
+                ClientEvent::PaneOutput {
+                    pane: PaneId(4),
+                    data: b"t".to_vec()
+                },
+                &second
+            ),
+            vec![
+                Action::Create {
+                    pane: PaneId(4),
+                    size: size(80, 24)
+                },
+                Action::Feed {
+                    pane: PaneId(4),
+                    data: b"t".to_vec()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn panes_are_created_at_their_layout_size_before_the_seed() {
+        let mut m = Mirror::default();
+        let ws = [window(0, 0, SPLIT)];
+        assert_eq!(
+            m.apply(ClientEvent::Attached, &ws),
+            vec![Action::Attached, Action::Emit(NodeEvent::WindowsChanged)]
+        );
+        let actions = m.apply(
+            ClientEvent::PaneOutput {
+                pane: PaneId(1),
+                data: b"seed".to_vec(),
+            },
+            &ws,
+        );
+        assert_eq!(
+            actions,
+            vec![
+                Action::Create {
+                    pane: PaneId(1),
+                    size: size(39, 24)
+                },
+                Action::Feed {
+                    pane: PaneId(1),
+                    data: b"seed".to_vec()
+                },
+            ]
+        );
+    }
+
+    /// Lines, each `\n`-terminated.
+    fn bytes(lines: &[String]) -> Vec<u8> {
+        lines
+            .iter()
+            .flat_map(|l| format!("{l}\n").into_bytes())
+            .collect()
+    }
+
+    fn reply(n: u32, body: &[&str]) -> Vec<String> {
+        let mut v = vec![format!("%begin 1 {n} 1")];
+        v.extend(body.iter().map(|s| s.to_string()));
+        v.push(format!("%end 1 {n} 1"));
+        v
+    }
+
+    /// One pane's seed replies: modes, failed `-a` capture, capture.
+    fn seed(n: u32) -> Vec<String> {
+        let mut v = reply(n, &["0 0 0 1 0 0 0 1 0 0 0 0 0 23 0 4294967295 4294967295"]);
+        v.extend([
+            format!("%begin 1 {} 1", n + 1),
+            "no alternate screen".into(),
+            format!("%error 1 {} 1", n + 1),
+        ]);
+        v.extend(reply(n + 2, &["$ "]));
+        v
+    }
+
+    fn run_client(c: &mut ControlClient, m: &mut Mirror, lines: &[String]) -> Vec<Action> {
+        let (events, _) = c.feed(&bytes(lines));
+        let mut actions = Vec::new();
+        for e in events {
+            actions.extend(m.apply(e, c.windows()));
+        }
+        actions
+    }
+
+    #[test]
+    fn window_add_during_attach_makes_one_window() {
+        // tmux 3.5a sends `%window-add @0` while the attach is in progress.
+        let mut c = ControlClient::new();
+        let mut m = Mirror::default();
+        c.start();
+        let mut lines: Vec<String> = vec![
+            "%begin 1 1 0".into(),
+            "%end 1 1 0".into(),
+            "%window-add @0".into(),
+            "%session-changed $0 xorp".into(),
+        ];
+        lines.extend(reply(2, &[]));
+        lines.extend(reply(3, &["@0 0 b25d,80x24,0,0,0 1 bash"]));
+        lines.extend(reply(4, &["%0 @0"]));
+        // The window-add's own list_windows / list_panes.
+        lines.extend(reply(5, &["@0 0 b25d,80x24,0,0,0 1 bash"]));
+        lines.extend(reply(6, &["%0 @0"]));
+        lines.extend(seed(7));
+        let actions = run_client(&mut c, &mut m, &lines);
+        assert_eq!(m.windows.len(), 1);
+        let creates = actions
+            .iter()
+            .filter(|a| matches!(a, Action::Create { .. }))
+            .count();
+        assert_eq!(creates, 1, "{actions:?}");
+        assert_eq!(actions[0], Action::Attached);
+        // A late %window-add for a known window changes nothing.
+        let mut lines = vec!["%window-add @0".to_string()];
+        lines.extend(reply(10, &["@0 0 b25d,80x24,0,0,0 1 bash"]));
+        lines.extend(reply(11, &["%0 @0"]));
+        let actions = run_client(&mut c, &mut m, &lines);
+        assert!(actions.is_empty(), "{actions:?}");
+        assert_eq!(m.windows.len(), 1);
+    }
+
+    #[test]
+    fn new_window_is_announced_once_its_pane_exists() {
+        let mut c = ControlClient::new();
+        let mut m = Mirror::default();
+        c.start();
+        let mut lines = reply(1, &[]);
+        lines.extend(reply(2, &["@0 0 b25d,80x24,0,0,0 1 bash"]));
+        lines.extend(reply(3, &["%0 @0"]));
+        lines.extend(seed(4));
+        run_client(&mut c, &mut m, &lines);
+
+        let (token, _) = c.send_with_reply(&new_window(None, None));
+        m.expect(token, Pending::NewWindow);
+        let mut lines = vec!["%window-add @1".to_string()];
+        lines.extend(reply(7, &["@1 %1"]));
+        let actions = run_client(&mut c, &mut m, &lines);
+        assert!(
+            !actions.contains(&Action::Emit(NodeEvent::NewWindow(WindowId(1), PaneId(1)))),
+            "announced before the window is listed: {actions:?}"
+        );
+        let mut lines = reply(
+            8,
+            &[
+                "@0 0 b25d,80x24,0,0,0 0 bash",
+                "@1 1 b25d,80x24,0,0,1 1 bash",
+            ],
+        );
+        lines.extend(reply(9, &["%0 @0", "%1 @1"]));
+        lines.extend(seed(10));
+        let actions = run_client(&mut c, &mut m, &lines);
+        let at = |a: &Action| actions.iter().position(|x| x == a);
+        let created = at(&Action::Create {
+            pane: PaneId(1),
+            size: size(80, 24),
+        })
+        .expect("pane created");
+        let announced =
+            at(&Action::Emit(NodeEvent::NewWindow(WindowId(1), PaneId(1)))).expect("announced");
+        assert!(created < announced, "{actions:?}");
+        assert!(m.announce.is_empty());
+    }
+
+    #[test]
+    fn split_reply_announces_new_pane() {
+        let mut m = Mirror::default();
+        let ws = [window(0, 0, SPLIT)];
+        m.apply(ClientEvent::Attached, &ws);
+        m.expect(4, Pending::Split);
+        let actions = m.apply(
+            ClientEvent::Reply {
+                token: 4,
+                ok: true,
+                lines: vec!["%1".into()],
+            },
+            &ws,
+        );
+        assert!(actions.is_empty());
+        let actions = m.apply(
+            ClientEvent::PaneOutput {
+                pane: PaneId(1),
+                data: vec![],
+            },
+            &ws,
+        );
+        assert_eq!(
+            actions.last(),
+            Some(&Action::Emit(NodeEvent::NewPane(PaneId(1))))
+        );
+        // A failed split announces nothing; an unknown token is ignored.
+        m.expect(5, Pending::Split);
+        for token in [5, 99] {
+            let actions = m.apply(
+                ClientEvent::Reply {
+                    token,
+                    ok: false,
+                    lines: vec!["no space for new pane".into()],
+                },
+                &ws,
+            );
+            assert!(actions.is_empty());
+        }
+        assert!(m.announce.is_empty() && m.pending.is_empty());
+    }
+
+    #[test]
+    fn pane_close_and_exit() {
+        let mut m = Mirror::default();
+        let ws = [window(0, 0, SPLIT)];
+        m.apply(ClientEvent::Attached, &ws);
+        for p in 0..2 {
+            m.apply(
+                ClientEvent::PaneOutput {
+                    pane: PaneId(p),
+                    data: vec![],
+                },
+                &ws,
+            );
+        }
+        let one = [window(0, 0, "b25d,80x24,0,0,0")];
+        assert_eq!(
+            m.apply(ClientEvent::PaneClosed(PaneId(1)), &one),
+            vec![
+                Action::Remove(PaneId(1)),
+                Action::Emit(NodeEvent::PaneClosed(PaneId(1)))
+            ]
+        );
+        // Twice (or unknown): nothing.
+        assert!(m.apply(ClientEvent::PaneClosed(PaneId(1)), &one).is_empty());
+        assert_eq!(m.apply(ClientEvent::Exit(None), &one), vec![Action::Ended]);
+    }
+
+    #[test]
+    fn window_close_drops_its_panes() {
+        let mut m = Mirror::default();
+        let ws = [
+            window(0, 0, "b25d,80x24,0,0,0"),
+            window(1, 1, "b25d,80x24,0,0,1"),
+        ];
+        m.apply(ClientEvent::Attached, &ws);
+        for p in 0..2 {
+            m.apply(
+                ClientEvent::PaneOutput {
+                    pane: PaneId(p),
+                    data: vec![],
+                },
+                &ws,
+            );
+        }
+        let left = [window(0, 0, "b25d,80x24,0,0,0")];
+        assert_eq!(
+            m.apply(ClientEvent::WindowClosed(WindowId(1)), &left),
+            vec![
+                Action::Remove(PaneId(1)),
+                Action::Emit(NodeEvent::PaneClosed(PaneId(1))),
+                Action::Emit(NodeEvent::WindowsChanged),
+            ]
+        );
+        assert_eq!(m.windows.len(), 1);
+    }
+
+    #[test]
+    fn replies_parse() {
+        assert_eq!(
+            parse_new_window_reply("@12 %40"),
+            Some((WindowId(12), PaneId(40)))
+        );
+        assert_eq!(parse_new_window_reply("garbage"), None);
+        assert_eq!(parse_pane_id("%7"), Some(PaneId(7)));
+        assert_eq!(parse_pane_id("7"), None);
+        assert_eq!(one_line("a\nb\rc"), "a b c");
+    }
+}

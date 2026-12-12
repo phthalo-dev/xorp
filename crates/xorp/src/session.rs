@@ -34,14 +34,125 @@ pub fn spawn_open(
     spec: HostSpec,
     size: TermSize,
 ) -> impl Future<Output = Result<PtyChannel, SshError>> {
+    on_tokio(open(spec, size))
+}
+
+/// Runs `work` on the tokio runtime; the returned future (awaited from a
+/// GPUI task) yields its result.
+fn on_tokio<T: Send + 'static>(
+    work: impl Future<Output = Result<T, SshError>> + Send + 'static,
+) -> impl Future<Output = Result<T, SshError>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     runtime::tokio().spawn(async move {
-        let _ = tx.send(open(spec, size).await);
+        let _ = tx.send(work.await);
     });
     async move {
         rx.await
             .unwrap_or_else(|_| Err(SshError::Protocol("connection task stopped".into())))
     }
+}
+
+/// The oldest tmux Xorp attaches to.
+const MIN_TMUX: (u32, u32) = (3, 2);
+
+/// Attaches (or creates) the node's `xorp` session in control mode. Run on a
+/// channel without a PTY.
+pub const TMUX_ATTACH: &str = "tmux -C new-session -A -s xorp";
+
+/// What `tmux -V` says about the node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TmuxSupport {
+    /// Usable; the version as tmux printed it (`3.5a`, `next-3.6`, `master`).
+    Ok(String),
+    Missing,
+    /// Older than 3.2.
+    TooOld(String),
+}
+
+/// Reads `tmux -V`'s stdout. Anything but `tmux <version>` is `Missing`; a
+/// version without a readable `major.minor` (`master`) is taken as new.
+pub fn parse_tmux_version(stdout: &str) -> TmuxSupport {
+    let Some(version) = stdout
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix("tmux "))
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    else {
+        return TmuxSupport::Missing;
+    };
+    let numeric = version.strip_prefix("next-").unwrap_or(version);
+    match major_minor(numeric) {
+        Some(found) if found < MIN_TMUX => TmuxSupport::TooOld(version.to_string()),
+        _ => TmuxSupport::Ok(version.to_string()),
+    }
+}
+
+/// `3.5a` → `(3, 5)`; `None` without a leading `major.minor`.
+fn major_minor(version: &str) -> Option<(u32, u32)> {
+    let (major, rest) = version.split_once('.')?;
+    let minor_len = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    Some((major.parse().ok()?, rest[..minor_len].parse().ok()?))
+}
+
+/// The plain shell's one-line notice, or `None` when tmux is usable.
+pub fn plain_hint(support: &TmuxSupport, host: &str) -> Option<String> {
+    match support {
+        TmuxSupport::Ok(_) => None,
+        TmuxSupport::Missing => Some(format!(
+            "tmux isn't installed on {host}, so this shell won't survive a disconnect. \
+             Install it on the node: apt install tmux"
+        )),
+        TmuxSupport::TooOld(version) => Some(format!(
+            "tmux {version} on {host} is too old (Xorp needs 3.2+). This is a plain shell."
+        )),
+    }
+}
+
+/// How a node's shell was opened.
+pub enum NodeOpen {
+    /// The control-mode stream of [`TMUX_ATTACH`].
+    Tmux(PtyChannel),
+    /// A login shell PTY at `INITIAL_SIZE`, because tmux is missing or too old.
+    Plain {
+        channel: PtyChannel,
+        support: TmuxSupport,
+    },
+}
+
+async fn open_node(
+    connection: SshConnection,
+    spec: HostSpec,
+    size: TermSize,
+) -> Result<(SshConnection, NodeOpen), SshError> {
+    let connection = if connection.is_closed() {
+        SshConnection::connect(&spec, &known_hosts_path()?).await?
+    } else {
+        connection
+    };
+    let probe = connection.exec("tmux -V").await?;
+    let support = parse_tmux_version(&String::from_utf8_lossy(&probe.stdout));
+    let open = match support {
+        TmuxSupport::Ok(_) => NodeOpen::Tmux(connection.open_stream(TMUX_ATTACH).await?),
+        support => NodeOpen::Plain {
+            channel: connection.open_pty(size, None).await?,
+            support,
+        },
+    };
+    Ok((connection, open))
+}
+
+/// On the tokio runtime: reconnects to `spec` if `connection` has closed,
+/// probes `tmux -V`, then opens the control stream, or a login shell PTY of
+/// `size` when tmux is missing or too old. Returns the connection used.
+pub fn spawn_open_node(
+    connection: SshConnection,
+    spec: HostSpec,
+    size: TermSize,
+) -> impl Future<Output = Result<(SshConnection, NodeOpen), SshError>> {
+    on_tokio(open_node(connection, spec, size))
 }
 
 /// Why opening a session failed, as the UI acts on it.
@@ -171,6 +282,44 @@ pub fn host_key_prompt_message(host: &str, fingerprint: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tmux_version_parsing() {
+        let ok = |v: &str| TmuxSupport::Ok(v.into());
+        assert_eq!(parse_tmux_version("tmux 3.5a\n"), ok("3.5a"));
+        assert_eq!(parse_tmux_version("tmux 3.2"), ok("3.2"));
+        assert_eq!(parse_tmux_version("tmux 3.10"), ok("3.10"));
+        assert_eq!(parse_tmux_version("tmux next-3.6\n"), ok("next-3.6"));
+        assert_eq!(parse_tmux_version("tmux master\n"), ok("master"));
+        assert_eq!(
+            parse_tmux_version("tmux 3.1c\n"),
+            TmuxSupport::TooOld("3.1c".into())
+        );
+        assert_eq!(
+            parse_tmux_version("tmux 2.9"),
+            TmuxSupport::TooOld("2.9".into())
+        );
+        assert_eq!(
+            parse_tmux_version("bash: tmux: command not found\n"),
+            TmuxSupport::Missing
+        );
+        assert_eq!(parse_tmux_version(""), TmuxSupport::Missing);
+        assert_eq!(parse_tmux_version("tmux \n"), TmuxSupport::Missing);
+    }
+
+    #[test]
+    fn plain_hints_are_word_for_word() {
+        assert_eq!(plain_hint(&TmuxSupport::Ok("3.5a".into()), "pve1"), None);
+        assert_eq!(
+            plain_hint(&TmuxSupport::Missing, "pve1").unwrap(),
+            "tmux isn't installed on pve1, so this shell won't survive a disconnect. \
+             Install it on the node: apt install tmux"
+        );
+        assert_eq!(
+            plain_hint(&TmuxSupport::TooOld("3.1c".into()), "pve1").unwrap(),
+            "tmux 3.1c on pve1 is too old (Xorp needs 3.2+). This is a plain shell."
+        );
+    }
 
     const FP: &str = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
     const OTHER: &str = "SHA256:ZYXWVUTSRQPONMLKJIHGFEDCBA9876543210zyxwvut";

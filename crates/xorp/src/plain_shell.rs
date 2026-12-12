@@ -54,6 +54,8 @@ pub struct PlainShell {
     theme: TerminalTheme,
     /// The host key prompt, open after a reconnect met an unknown key.
     host_key: Option<PendingTrust>,
+    /// A one-line notice above the terminal (why this is a plain shell).
+    notice: Option<String>,
     _pane_events: Subscription,
     _pump: Task<()>,
     _reconnect: Option<Task<()>>,
@@ -80,6 +82,7 @@ impl PlainShell {
             status: TerminalStatus::Connected,
             theme: TerminalTheme::default_dark(),
             host_key: None,
+            notice: None,
             _pane_events: pane_events,
             _pump: pump,
             _reconnect: None,
@@ -232,6 +235,11 @@ impl PlainShell {
         self.set_status(TerminalStatus::Connected, cx);
     }
 
+    /// Shows `notice` as one line above the terminal, or removes it.
+    pub fn set_notice(&mut self, notice: Option<String>) {
+        self.notice = notice;
+    }
+
     /// The screen is dimmed whenever the session is not connected.
     pub fn set_status(&mut self, s: TerminalStatus, cx: &mut Context<Self>) {
         let dimmed = s != TerminalStatus::Connected;
@@ -304,6 +312,30 @@ impl Render for PlainShell {
                 .children(buttons.into_iter().flatten())
         });
 
+        // With a notice, a column: the notice's line, then the terminal.
+        let body = match &self.notice {
+            None => self.pane.clone().into_any_element(),
+            Some(text) => div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(10.))
+                        .py(px(4.))
+                        .bg(self.theme.selection)
+                        .text_color(self.theme.foreground)
+                        .text_size(px(13.))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(text.clone()),
+                )
+                .child(div().relative().flex_1().min_h_0().child(self.pane.clone()))
+                .into_any_element(),
+        };
+
         // The prompt sits outside the pane's Terminal key context, so no
         // terminal binding or key handler sees keys while it is focused.
         div()
@@ -311,7 +343,7 @@ impl Render for PlainShell {
             .size_full()
             .on_action(cx.listener(Self::reconnect))
             .on_action(cx.listener(Self::back_to_connect))
-            .child(self.pane.clone())
+            .child(body)
             .children(banner)
             .children(self.host_key.as_ref().map(PendingTrust::prompt))
     }
