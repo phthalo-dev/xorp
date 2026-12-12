@@ -6,7 +6,7 @@
 
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, ScrollHandle,
     StatefulInteractiveElement, Styled, Task, Window, div, prelude::FluentBuilder, px,
 };
 use xorp_ssh::{ExecOutput, SshConnection};
@@ -52,6 +52,18 @@ fn slice(line: &str, from: usize, to: usize) -> &str {
     line.get(from..to).unwrap_or("")
 }
 
+/// The name: the last whitespace-delimited token (hostnames have no
+/// spaces), as long as it lies past the status column. A `Lock` value wider
+/// than its column (`snapshot-delete`) pushes the name right, so the Name
+/// header's offset cannot be trusted.
+fn name_of(line: &str, status_end: usize) -> String {
+    let start = line.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+    if start < status_end {
+        return String::new();
+    }
+    line[start..].to_owned()
+}
+
 /// Parses `pct list` stdout. Columns come from the header's offsets, so an
 /// empty `Lock` cell does not shift the name. `VMID` is right-aligned under
 /// its header: the id is whatever precedes the `Status` column.
@@ -80,7 +92,7 @@ pub fn parse_pct_list(stdout: &str) -> Vec<Container> {
             Some(Container {
                 vmid,
                 status: status.to_owned(),
-                name: slice(line, name_at, line.len()).trim().to_owned(),
+                name: name_of(line, status_end),
             })
         })
         .collect()
@@ -255,6 +267,20 @@ impl ContainerPicker {
         }
     }
 
+    /// Replaces the list with `message` (the node lost its link).
+    pub fn show_message(&mut self, message: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.status = Status::Message(message);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    /// A click on the picker's chrome keeps typing going to the filter.
+    fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.status, Status::List(_)) {
+            window.focus(&self.input.focus_handle(cx), cx);
+        }
+    }
+
     fn close(&mut self, _: &PickerClose, _: &mut Window, cx: &mut Context<Self>) {
         cx.emit(PickerEvent::Close);
     }
@@ -363,6 +389,10 @@ impl Render for ContainerPicker {
         div()
             .key_context(CONTAINER_PICKER_CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|p, _, window, cx| p.focus_filter(window, cx)),
+            )
             .on_action(cx.listener(Self::choose_selected))
             .on_action(cx.listener(Self::close))
             .on_action(cx.listener(|p, _: &PickerUp, _, cx| p.step(false, cx)))
@@ -446,6 +476,18 @@ mod tests {
             row("7", "running", "", "x")
         );
         assert_eq!(parse_pct_list(&text), vec![c(7, "running", "x")]);
+
+        // A lock wider than its column pushes the name right.
+        let text = format!(
+            "{}\n{}\n{}\n",
+            row("VMID", "Status", "Lock", "Name"),
+            row("300", "running", "snapshot-delete", "cache"),
+            row("301", "stopped", "", "tail"),
+        );
+        assert_eq!(
+            parse_pct_list(&text),
+            vec![c(300, "running", "cache"), c(301, "stopped", "tail")]
+        );
 
         // A node whose output has no Lock column, left-aligned ids.
         let text = "VMID       Status     Name\n100        running    web\n";

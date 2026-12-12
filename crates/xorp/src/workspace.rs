@@ -612,15 +612,7 @@ impl Workspace {
         let session = self.nodes[node].node.read(cx);
         let host = session.host.clone();
         let connection = session.connection();
-        let message = match &session.state {
-            NodeState::Attached => None,
-            NodeState::Plain { .. } => Some(format!(
-                "Container shells need tmux, and {host} is running a plain shell."
-            )),
-            NodeState::Disconnected { reason } => Some(format!("Disconnected: {reason}")),
-            NodeState::Connecting => Some("Reconnecting…".to_owned()),
-            NodeState::Ended => Some("Session ended".to_owned()),
-        };
+        let message = self.picker_blocked(node, cx);
         let view = cx.new(|cx| match message {
             Some(message) => ContainerPicker::message(&host, message, window, cx),
             None => ContainerPicker::load(&host, connection, window, cx),
@@ -635,6 +627,21 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Why the node cannot open a container shell now (its state), if so.
+    fn picker_blocked(&self, node: usize, cx: &App) -> Option<String> {
+        let session = self.nodes.get(node)?.node.read(cx);
+        let host = &session.host;
+        match &session.state {
+            NodeState::Attached => None,
+            NodeState::Plain { .. } => Some(format!(
+                "Container shells need tmux, and {host} is running a plain shell."
+            )),
+            NodeState::Disconnected { reason } => Some(format!("Disconnected: {reason}")),
+            NodeState::Connecting => Some("Reconnecting…".to_owned()),
+            NodeState::Ended => Some("Session ended".to_owned()),
+        }
+    }
+
     fn on_picker_event(
         &mut self,
         _: &Entity<ContainerPicker>,
@@ -643,6 +650,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let node = self.picker.as_ref().map(|p| p.node);
+        // The link may have dropped while the picker was open: stay open
+        // and say so rather than sending a command into nothing.
+        if let (PickerEvent::Choose(_), Some(node)) = (event, node)
+            && let Some(message) = self.picker_blocked(node, cx)
+        {
+            if let Some(p) = &self.picker {
+                p.view
+                    .update(cx, |view, cx| view.show_message(message, window, cx));
+            }
+            return;
+        }
         self.close_picker(window, cx);
         if let (PickerEvent::Choose(container), Some(node)) = (event, node) {
             self.open_container(node, &container.clone(), cx);
