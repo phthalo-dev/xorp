@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use xorp_tmux::{ClientEvent, ControlClient, PaneId, kill_pane, send_keys, split_window};
@@ -41,21 +42,13 @@ macro_rules! tmux_or_skip {
 struct Server {
     tmux: PathBuf,
     socket: String,
-    /// The socket file, removed on drop: `kill-server` leaves it behind.
-    socket_path: Option<PathBuf>,
     n: usize,
 }
 
 impl Server {
+    /// A server with session `xorp` running `/bin/sh`.
     fn start() -> Option<Server> {
-        let tmux = tmux_path()?;
-        let n = NEXT.fetch_add(1, Ordering::SeqCst);
-        let mut server = Server {
-            tmux,
-            socket: format!("xorp-test-{}-{n}", std::process::id()),
-            socket_path: None,
-            n,
-        };
+        let server = Server::none()?;
         let status = server
             .command()
             .args([
@@ -73,16 +66,27 @@ impl Server {
             .status()
             .expect("run tmux new-session");
         assert!(status.success(), "tmux new-session failed: {status}");
-        let path = server
-            .command()
-            .args(["display-message", "-p", "#{socket_path}"])
-            .stdin(Stdio::null())
-            .output()
-            .expect("run tmux display-message");
-        let path = String::from_utf8_lossy(&path.stdout).trim().to_string();
-        assert!(!path.is_empty(), "no socket_path from tmux");
-        server.socket_path = Some(path.into());
         Some(server)
+    }
+
+    /// A socket with no server yet: the first client's `new-session -A`
+    /// starts it.
+    fn none() -> Option<Server> {
+        let tmux = tmux_path()?;
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        Some(Server {
+            tmux,
+            socket: format!("xorp-test-{}-{n}", std::process::id()),
+            n,
+        })
+    }
+
+    /// Where `-L` puts the socket with `TMUX_TMPDIR` unset, as in
+    /// [`Server::command`]'s environment.
+    fn socket_path(&self) -> PathBuf {
+        let uid = Command::new("id").arg("-u").output().expect("run id -u");
+        let uid = String::from_utf8_lossy(&uid.stdout).trim().to_string();
+        PathBuf::from(format!("/tmp/tmux-{uid}/{}", self.socket))
     }
 
     /// `tmux -L {socket} -f /dev/null` in a cleared, deterministic environment.
@@ -111,9 +115,21 @@ impl Server {
             .args(["-C", "new-session", "-A", "-s", "xorp"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("spawn tmux -C");
+        let mut stderr_pipe = child.stderr.take().unwrap();
+        let stderr = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&stderr);
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = stderr_pipe.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().extend_from_slice(&buf[..n]);
+            }
+        });
         let mut stdout = child.stdout.take().unwrap();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
@@ -139,6 +155,7 @@ impl Server {
             outputs: HashMap::new(),
             raw: Vec::new(),
             latency,
+            stderr,
         };
         let start = client.control.start();
         client.write(&start);
@@ -158,9 +175,8 @@ impl Drop for Server {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
-        if let Some(path) = &self.socket_path {
-            let _ = std::fs::remove_file(path);
-        }
+        // `kill-server` (or the last session ending) leaves the socket file.
+        let _ = std::fs::remove_file(self.socket_path());
     }
 }
 
@@ -178,6 +194,8 @@ struct Client {
     raw: Vec<u8>,
     /// Delay before writing commands the client asked for while reading.
     latency: Duration,
+    /// What `tmux -C` wrote to stderr, for failure messages.
+    stderr: Arc<Mutex<Vec<u8>>>,
 }
 
 impl Client {
@@ -231,12 +249,14 @@ impl Client {
                     self.write(&commands);
                 }
                 Err(RecvTimeoutError::Timeout) => panic!(
-                    "timed out after {timeout:?} waiting for {what}; events: {}",
-                    self.describe()
+                    "timed out after {timeout:?} waiting for {what}; events: {}; stderr: {:?}",
+                    self.describe(),
+                    self.stderr()
                 ),
                 Err(RecvTimeoutError::Disconnected) => panic!(
-                    "tmux -C exited while waiting for {what}; events: {}",
-                    self.describe()
+                    "tmux -C exited while waiting for {what}; events: {}; stderr: {:?}",
+                    self.describe(),
+                    self.stderr()
                 ),
             }
         }
@@ -282,6 +302,10 @@ impl Client {
 
     fn first_pane(&self) -> PaneId {
         *self.panes().first().expect("a pane")
+    }
+
+    fn stderr(&self) -> String {
+        String::from_utf8_lossy(&self.stderr.lock().unwrap()).into_owned()
     }
 
     fn describe(&self) -> String {
@@ -540,15 +564,23 @@ fn seed_batch_is_atomic_under_output() {
 /// without reading pane output in between.
 fn check_batch_uninterrupted(c: &Client) {
     let lines: Vec<&[u8]> = c.raw.split(|b| *b == b'\n').collect();
-    // The modes reply: 17 numbers.
+    // The modes reply: 17 numbers, as `command::pane_modes` asks for. The
+    // batch is that reply and the two captures (`seed::SEED_CAPTURES`), as
+    // `client.rs` sends them: 3 replies in all.
     let modes = lines
         .iter()
         .position(|l| {
             let fields: Vec<&[u8]> = l.split(|b| *b == b' ').collect();
-            fields.len() == 17 && fields.iter().all(|f| f.iter().all(u8::is_ascii_digit))
+            fields.len() == 17
+                && fields
+                    .iter()
+                    .all(|f| !f.is_empty() && f.iter().all(u8::is_ascii_digit))
         })
         .expect("a modes reply in the raw stream");
-    assert!(lines[modes - 1].starts_with(b"%begin "));
+    assert!(
+        modes > 0 && lines[modes - 1].starts_with(b"%begin "),
+        "the modes reply is not inside a block"
+    );
     let mut closes = 0;
     for line in &lines[modes..] {
         assert!(
@@ -640,16 +672,26 @@ fn last_pane_exit_ends_session() {
     client.wait_for("Exit", TIMEOUT, |c| {
         c.events.iter().any(|e| matches!(e, ClientEvent::Exit(_)))
     });
-    // tmux 3.8a writes a bare `%exit` when the session's last window goes:
-    // no `%window-close` or `%layout-change` first. The app must treat
-    // `Exit` itself as "session ended".
-    assert_eq!(client.events.last(), Some(&ClientEvent::Exit(None)));
+    // Versions differ in what comes before `%exit` (3.8a sends nothing
+    // else; 3.5a differs during attach), so only `Exit` being last is
+    // pinned: the app treats it as "session ended".
     assert!(
-        !client
-            .events
-            .iter()
-            .any(|e| matches!(e, ClientEvent::PaneClosed(_) | ClientEvent::WindowClosed(_))),
+        matches!(client.events.last(), Some(ClientEvent::Exit(_))),
         "{}",
         client.describe()
     );
+}
+
+#[test]
+fn attach_creates_session_when_no_server() {
+    let Some(server) = Server::none() else {
+        eprintln!("skipping: tmux not installed");
+        return;
+    };
+    // The app's first attach: `-C new-session -A -s xorp` starts the server
+    // and the session.
+    let client = server.attach();
+    assert_eq!(client.control.windows().len(), 1, "{}", client.describe());
+    assert_eq!(client.panes().len(), 1);
+    assert!(!client.output(client.first_pane()).is_empty());
 }
