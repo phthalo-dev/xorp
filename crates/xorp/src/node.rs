@@ -27,7 +27,7 @@ use xorp_ssh::{HostSpec, PtyChannel, SshConnection};
 use xorp_terminal::TermSize;
 use xorp_tmux::{
     Axis, ClientEvent, ControlClient, PaneId, WindowId, kill_pane, new_window, refresh_client_size,
-    resize_pane, split_window,
+    resize_pane, select_pane, split_window,
 };
 
 use crate::plain_shell::PlainShell;
@@ -511,6 +511,13 @@ impl NodeSession {
     pub fn kill_pane(&mut self, pane: PaneId) {
         if let Some(link) = &mut self.link {
             link.send(&[kill_pane(pane)]);
+        }
+    }
+
+    /// Makes `pane` tmux's active pane, following the app's focus.
+    pub fn select_pane(&mut self, pane: PaneId) {
+        if let Some(link) = &mut self.link {
+            link.send(&[select_pane(pane)]);
         }
     }
 

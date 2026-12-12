@@ -37,6 +37,8 @@ pub struct Divider {
     pub to: u16,
     /// Resize target: the pane left of / above the divider.
     pub before: PaneId,
+    /// `before`'s current width (vertical divider) or height, in cells.
+    pub before_size: u16,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -231,18 +233,15 @@ impl LayoutNode {
                     r.y + r.height == at
                 }
             };
-            let before = panes
-                .iter()
-                .find(|(_, r)| touches(r))
-                .or(panes.last())
-                .map(|(id, _)| *id);
-            if let Some(before) = before {
+            let before = panes.iter().find(|(_, r)| touches(r)).or(panes.last());
+            if let Some(&(before, r)) = before {
                 out.push(Divider {
                     vertical,
                     at,
                     from,
                     to,
                     before,
+                    before_size: if vertical { r.width } else { r.height },
                 });
             }
         }

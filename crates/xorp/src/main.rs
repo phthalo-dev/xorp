@@ -13,6 +13,7 @@ pub mod tab_bar;
 pub mod terminal;
 pub mod text_input;
 pub mod theme;
+pub mod window_view;
 pub mod workspace;
 
 use workspace::{APP_TITLE, Workspace};

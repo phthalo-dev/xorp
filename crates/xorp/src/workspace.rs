@@ -16,23 +16,31 @@
 //! order until another is chosen), the plain shell, or the status body. It
 //! moves only when that target changes (tab switch, pane created or closed,
 //! overlay closed), so it never fights a find bar or a prompt inside a tab.
+//!
+//! A tmux window's panes are drawn at their tmux layout rects with the
+//! dividers in the gaps between (`window_view`). ⌘D / ⌘⇧D ask tmux to split
+//! the focused pane, ⌘⌥arrows and clicks move focus (and tmux's active pane),
+//! and dragging a divider sends `resize-pane`; the picture changes only when
+//! tmux reports the new layout.
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled,
-    Subscription, Window, canvas, div, px,
+    App, AppContext, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable,
+    FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled,
+    Subscription, Window, canvas, div, point, px,
 };
 use xorp_ssh::{HostSpec, SshConnection};
 use xorp_terminal::TermSize;
-use xorp_tmux::{PaneId, WindowId};
+use xorp_tmux::{Divider, PaneId, Rect, WindowId};
 
 use crate::connect_view::{AlreadyOpen, ConnectView, OnConnected};
 use crate::keymap::{
-    AddNode, CancelConnect, ClosePane, NewTab, NextTab, PrevTab, Reconnect, SelectTab1, SelectTab2,
-    SelectTab3, SelectTab4, SelectTab5, SelectTab6, SelectTab7, SelectTab8, SelectTab9,
-    WORKSPACE_CONTEXT,
+    AddNode, CancelConnect, ClosePane, FocusDown, FocusLeft, FocusRight, FocusUp, NewTab, NextTab,
+    PrevTab, Reconnect, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
+    SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight, WORKSPACE_CONTEXT,
 };
 use crate::node::{NodeEvent, NodeSession, NodeState};
 use crate::plain_shell::{PlainShell, TerminalEvent};
@@ -41,12 +49,20 @@ use crate::tab_bar::{
     NodeTabs, TabKey, TabView, render_tab_bar, retarget, select_tab, step_tab, tab_order,
     without_node,
 };
-use crate::terminal::{TerminalPane, cell_metrics, size_for_bounds};
+use crate::terminal::{CellMetrics, TerminalPane, cell_metrics, size_for_bounds};
 use crate::theme::TerminalTheme;
+use crate::window_view::{
+    Direction, ResizeThrottle, cell_bounds, closest_pane, divider_rect, drag_to_cells, neighbor,
+    pane_bounds,
+};
 
 pub const APP_TITLE: &str = "Xorp";
 const OVERLAY_WIDTH: f32 = 620.;
 const OVERLAY_HEIGHT: f32 = 500.;
+/// The focused pane's outline, over the cursor color, when a window is split.
+const FOCUS_BORDER_ALPHA: f32 = 0.45;
+/// The veil over a split window's other panes, in the background color.
+const INACTIVE_VEIL_ALPHA: f32 = 0.25;
 
 /// Hosts compare as typed, trimmed and lowercased: `PVE1 ` is `pve1`.
 pub fn host_key(host: &str) -> String {
@@ -58,6 +74,10 @@ struct NodeEntry {
     host_key: String,
     /// The focused pane of each window, once one was chosen.
     focused: HashMap<WindowId, PaneId>,
+    /// Every pane's window and rect as last seen, kept past its removal
+    /// from the layout until `PaneClosed`, so focus can fall back to the
+    /// pane nearest the closed one.
+    rects: HashMap<PaneId, (WindowId, Rect)>,
     /// False once the session ended, until the next attach: the old windows
     /// are dead, so the node shows its status tab instead.
     show_windows: bool,
@@ -80,7 +100,19 @@ pub struct Workspace {
     last_target: Option<FocusHandle>,
     /// The content area below the tab bar, in cells, as last laid out.
     content_size: Option<TermSize>,
+    /// The divider being dragged, if any.
+    drag: Option<DividerDrag>,
     theme: TerminalTheme,
+}
+
+/// A divider drag in progress: sizes come from the total pointer travel
+/// since the press, applied to the divider as tmux last laid it out then.
+struct DividerDrag {
+    node: usize,
+    divider: Divider,
+    start: Point<Pixels>,
+    cell: CellMetrics,
+    throttle: ResizeThrottle,
 }
 
 impl Workspace {
@@ -94,6 +126,7 @@ impl Workspace {
             status_focus: cx.focus_handle(),
             last_target: None,
             content_size: None,
+            drag: None,
             theme: TerminalTheme::default_dark(),
         }
     }
@@ -156,6 +189,7 @@ impl Workspace {
             node,
             host_key: key,
             focused: HashMap::new(),
+            rects: HashMap::new(),
             show_windows: true,
             _events: events,
             _observe: observe,
@@ -187,6 +221,7 @@ impl Workspace {
             return;
         }
         self.nodes.remove(index);
+        self.drag = None;
         self.rebuild(|key| without_node(key, index), window, cx);
         if self.nodes.is_empty() && self.connect.is_none() {
             self.connect = Some(Self::connect_view(None, window, cx));
@@ -209,6 +244,9 @@ impl Workspace {
         let Some(index) = self.node_index(node) else {
             return;
         };
+        if !matches!(event, NodeEvent::PaneClosed(_)) {
+            self.remember_rects(index, cx);
+        }
         match event {
             NodeEvent::NewWindow(id, pane) => {
                 self.nodes[index].focused.insert(*id, *pane);
@@ -235,7 +273,7 @@ impl Workspace {
                 self.rebuild(Some, window, cx);
             }
             NodeEvent::PaneClosed(pane) => {
-                self.nodes[index].focused.retain(|_, p| p != pane);
+                self.pane_closed(index, *pane, cx);
                 self.rebuild(Some, window, cx);
             }
             NodeEvent::StateChanged => {
@@ -245,6 +283,46 @@ impl Workspace {
             NodeEvent::WindowsChanged | NodeEvent::WindowLayout(_) => {
                 self.rebuild(Some, window, cx);
             }
+        }
+    }
+
+    /// Records every pane's current rect; a pane missing from the layout
+    /// keeps its last one until `PaneClosed`, and a closed window's go.
+    fn remember_rects(&mut self, index: usize, cx: &App) {
+        let entry = &mut self.nodes[index];
+        let windows = entry.node.read(cx).windows();
+        entry
+            .rects
+            .retain(|_, (w, _)| windows.iter().any(|x| x.id == *w));
+        for w in windows {
+            for (pane, rect) in w.layout.panes() {
+                entry.rects.insert(pane, (w.id, rect));
+            }
+        }
+    }
+
+    /// If `pane` was its window's focused pane, focus moves to the
+    /// remaining pane nearest where it was.
+    fn pane_closed(&mut self, index: usize, pane: PaneId, cx: &App) {
+        let entry = &mut self.nodes[index];
+        let last = entry.rects.remove(&pane);
+        let node = entry.node.read(cx);
+        let mut fallback = None;
+        if let Some((window, rect)) = last
+            && entry.focused.get(&window) == Some(&pane)
+            && let Some(w) = node.windows().iter().find(|w| w.id == window)
+        {
+            let remaining: Vec<_> = w
+                .layout
+                .panes()
+                .into_iter()
+                .filter(|(p, _)| *p != pane && node.pane(*p).is_some())
+                .collect();
+            fallback = closest_pane(rect, &remaining).map(|p| (window, p));
+        }
+        entry.focused.retain(|_, p| *p != pane);
+        if let Some((window, p)) = fallback {
+            entry.focused.insert(window, p);
         }
     }
 
@@ -525,6 +603,115 @@ impl Workspace {
         }
     }
 
+    /// The active tab's tmux window and its focused pane, while the
+    /// overlay is closed. Without a live link the node sends nothing.
+    fn active_pane(&self, cx: &App) -> Option<(usize, WindowId, PaneId)> {
+        let TabKey::Window { node, window } = self.active_key().filter(|_| self.tabs_live())?
+        else {
+            return None;
+        };
+        let (pane, _) = self.focused_pane(node, window, cx)?;
+        Some((node, window, pane))
+    }
+
+    /// ⌘D (`horizontal`: side by side) and ⌘⇧D: tmux splits the focused
+    /// pane; `NewPane` then focuses the new one. Nothing on a plain shell.
+    fn split(&mut self, horizontal: bool, cx: &mut Context<Self>) {
+        if let Some((node, _, pane)) = self.active_pane(cx) {
+            self.nodes[node]
+                .node
+                .update(cx, |node, _| node.split(pane, horizontal));
+        }
+    }
+
+    /// ⌘⌥arrows: focus the neighboring pane; nothing at the window's edge.
+    fn focus_dir(&mut self, dir: Direction, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((node, id, pane)) = self.active_pane(cx) else {
+            return;
+        };
+        let next = self.nodes[node]
+            .node
+            .read(cx)
+            .windows()
+            .iter()
+            .find(|w| w.id == id)
+            .and_then(|w| neighbor(&w.layout, pane, dir));
+        if let Some(next) = next {
+            self.focus_pane(node, id, next, window, cx);
+        }
+    }
+
+    /// Makes `pane` its window's focused pane, here and in tmux.
+    fn focus_pane(
+        &mut self,
+        node: usize,
+        id: WindowId,
+        pane: PaneId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.nodes.get_mut(node) else {
+            return;
+        };
+        if entry.focused.insert(id, pane) != Some(pane) {
+            entry.node.update(cx, |node, _| node.select_pane(pane));
+        }
+        self.focus_active(false, window, cx);
+        cx.notify();
+    }
+
+    // ---- divider drags ----
+
+    fn start_drag(
+        &mut self,
+        node: usize,
+        divider: Divider,
+        start: Point<Pixels>,
+        cell: CellMetrics,
+        cx: &mut Context<Self>,
+    ) {
+        if self.nodes[node].node.read(cx).state != NodeState::Attached {
+            return;
+        }
+        self.drag = Some(DividerDrag {
+            node,
+            divider,
+            start,
+            cell,
+            throttle: ResizeThrottle::default(),
+        });
+        cx.notify();
+    }
+
+    /// The pointer moved to `at` mid-drag (`released`: the drag is over).
+    fn drag_to(&mut self, at: Point<Pixels>, released: bool, cx: &mut Context<Self>) {
+        let Some(drag) = &mut self.drag else {
+            return;
+        };
+        let delta = if drag.divider.vertical {
+            at.x - drag.start.x
+        } else {
+            at.y - drag.start.y
+        };
+        let cells = drag_to_cells(&drag.divider, delta, drag.cell);
+        let now = Instant::now();
+        let send = if released {
+            drag.throttle.on_release(now, cells)
+        } else {
+            drag.throttle.on_move(now, cells)
+        };
+        let (node, divider) = (drag.node, drag.divider);
+        if released {
+            self.drag = None;
+            cx.notify();
+        }
+        if let (Some(cells), Some(entry)) = (send, self.nodes.get(node)) {
+            entry.node.update(cx, |node, _| {
+                node.resize_pane(divider.before, divider.vertical, cells)
+            });
+        }
+    }
+
     fn reconnect(&mut self, _: &Reconnect, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(key) = self.active_key().filter(|_| self.tabs_live()) {
             self.reconnect_node(key.node(), window, cx);
@@ -553,13 +740,136 @@ impl Workspace {
 
     // ---- rendering ----
 
-    /// A tmux window's body. Task 10 lays out all its panes with dividers;
-    /// for now the focused pane fills the content area at its grid size.
-    fn window_body(&self, node: usize, window: WindowId, cx: &App) -> gpui::AnyElement {
-        match self.focused_pane(node, window, cx) {
-            Some((_, pane)) => pane.into_any_element(),
-            None => div().size_full().into_any_element(),
-        }
+    /// A tmux window's body: each pane at its layout rect, a 1px line in
+    /// each divider's gap. In a split window the focused pane is outlined
+    /// and the others veiled.
+    fn window_body(
+        &self,
+        node: usize,
+        id: WindowId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let session = self.nodes[node].node.read(cx);
+        let Some(layout) = session
+            .windows()
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| w.layout.clone())
+        else {
+            return div().size_full().into_any_element();
+        };
+        let cell = cell_metrics(window);
+        let origin = point(px(0.), px(0.));
+        let focused = self.focused_pane(node, id, cx).map(|(p, _)| p);
+        let split = layout.panes().len() > 1;
+
+        let panes: Vec<_> = pane_bounds(&layout, origin, cell)
+            .into_iter()
+            .filter_map(|(pane, bounds)| {
+                let entity = session.pane(pane)?;
+                let active = focused == Some(pane);
+                let overlay = || div().absolute().top_0().left_0().size_full();
+                Some(
+                    div()
+                        .id(("pane", pane.0 as usize))
+                        .absolute()
+                        .left(bounds.origin.x)
+                        .top(bounds.origin.y)
+                        .w(bounds.size.width)
+                        .h(bounds.size.height)
+                        // Capture: the pane takes the press for itself.
+                        .capture_any_mouse_down(cx.listener(move |ws, _, window, cx| {
+                            ws.focus_pane(node, id, pane, window, cx)
+                        }))
+                        .child(entity)
+                        .children((split && !active).then(|| {
+                            overlay().bg(self.theme.background.opacity(INACTIVE_VEIL_ALPHA))
+                        }))
+                        .children((split && active).then(|| {
+                            overlay()
+                                .border_1()
+                                .border_color(self.theme.cursor.opacity(FOCUS_BORDER_ALPHA))
+                        })),
+                )
+            })
+            .collect();
+
+        let dividers: Vec<_> = layout
+            .dividers()
+            .into_iter()
+            .enumerate()
+            .map(|(i, divider)| {
+                let gap = cell_bounds(divider_rect(&divider), origin, cell);
+                let line = div().absolute().bg(self.theme.selection);
+                let line = if divider.vertical {
+                    line.top_0()
+                        .h_full()
+                        .w(px(1.))
+                        .left((cell.width - px(1.)) / 2.)
+                } else {
+                    line.left_0()
+                        .w_full()
+                        .h(px(1.))
+                        .top((cell.height - px(1.)) / 2.)
+                };
+                div()
+                    .id(("divider", i))
+                    .absolute()
+                    .left(gap.origin.x)
+                    .top(gap.origin.y)
+                    .w(gap.size.width)
+                    .h(gap.size.height)
+                    .cursor(if divider.vertical {
+                        CursorStyle::ResizeLeftRight
+                    } else {
+                        CursorStyle::ResizeUpDown
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |ws, e: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            ws.start_drag(node, divider, e.position, cell, cx);
+                        }),
+                    )
+                    .child(line)
+            })
+            .collect();
+
+        div()
+            .relative()
+            .size_full()
+            .children(panes)
+            .children(dividers)
+            .into_any_element()
+    }
+
+    /// While dragging: follows the pointer anywhere in the window until the
+    /// button is released.
+    fn drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                let on_move = this.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let released = e.pressed_button != Some(MouseButton::Left);
+                        let _ = on_move.update(cx, |ws, cx| ws.drag_to(e.position, released, cx));
+                    }
+                });
+                let on_up = this.clone();
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                        let _ = on_up.update(cx, |ws, cx| ws.drag_to(e.position, true, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 
     fn button(&self, id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
@@ -659,12 +969,12 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn body(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn body(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         match self.active_key() {
-            Some(TabKey::Window { node, window }) => div()
+            Some(TabKey::Window { node, window: id }) => div()
                 .relative()
                 .size_full()
-                .child(self.window_body(node, window, cx))
+                .child(self.window_body(node, id, window, cx))
                 .children(self.banner(node, cx))
                 .into_any_element(),
             Some(TabKey::Plain { node }) => match self.nodes[node].node.read(cx).plain_shell() {
@@ -726,7 +1036,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let root = div()
             .relative()
             .size_full()
@@ -736,6 +1046,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_tab))
             .on_action(cx.listener(Self::close_pane))
             .on_action(cx.listener(Self::reconnect))
+            .on_action(cx.listener(|ws, _: &SplitRight, _, cx| ws.split(true, cx)))
+            .on_action(cx.listener(|ws, _: &SplitDown, _, cx| ws.split(false, cx)))
+            .on_action(cx.listener(|ws, _: &FocusLeft, w, cx| ws.focus_dir(Direction::Left, w, cx)))
+            .on_action(
+                cx.listener(|ws, _: &FocusRight, w, cx| ws.focus_dir(Direction::Right, w, cx)),
+            )
+            .on_action(cx.listener(|ws, _: &FocusUp, w, cx| ws.focus_dir(Direction::Up, w, cx)))
+            .on_action(cx.listener(|ws, _: &FocusDown, w, cx| ws.focus_dir(Direction::Down, w, cx)))
             .on_action(cx.listener(|ws, _: &PrevTab, w, cx| ws.step(false, w, cx)))
             .on_action(cx.listener(|ws, _: &NextTab, w, cx| ws.step(true, w, cx)))
             .on_action(cx.listener(|ws, _: &SelectTab1, w, cx| ws.select(1, w, cx)))
@@ -783,8 +1101,9 @@ impl Render for Workspace {
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .child(self.body(cx))
-            .child(self.sizer(cx));
+            .child(self.body(window, cx))
+            .child(self.sizer(cx))
+            .children(self.drag.is_some().then(|| self.drag_tracker(cx)));
 
         root.flex()
             .flex_col()

@@ -38,6 +38,7 @@ fn horizontal_split() {
     assert!(d[0].vertical);
     assert_eq!((d[0].at, d[0].from, d[0].to), (79, 0, 48));
     assert_eq!(d[0].before, PaneId(79));
+    assert_eq!(d[0].before_size, 79);
 }
 
 #[test]
@@ -66,6 +67,7 @@ fn nested() {
     assert!(d[0].vertical && d[0].at == 40 && d[0].before == PaneId(0));
     assert!(!d[1].vertical && d[1].at == 12 && d[1].from == 41 && d[1].to == 80);
     assert_eq!(d[1].before, PaneId(1));
+    assert_eq!((d[0].before_size, d[1].before_size), (40, 12));
 }
 
 #[test]
