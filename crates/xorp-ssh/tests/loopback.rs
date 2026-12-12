@@ -38,6 +38,8 @@ struct TestServer {
     sizes: Arc<Mutex<Vec<(u32, u32)>>>,
     /// Session channels the client closed.
     closes: Arc<AtomicUsize>,
+    /// PTY requests received.
+    ptys: Arc<AtomicUsize>,
 }
 
 impl server::Handler for TestServer {
@@ -76,6 +78,7 @@ impl server::Handler for TestServer {
         _modes: &[(Pty, u32)],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.ptys.fetch_add(1, Ordering::SeqCst);
         self.sizes.lock().unwrap().push((col_width, row_height));
         session.channel_success(channel)
     }
@@ -86,6 +89,31 @@ impl server::Handler for TestServer {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        match data {
+            b"echo hi" => {
+                session.data(channel, b"hi\n".to_vec())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            b"false" => {
+                session.exit_status_request(channel, 1)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            // Anything else (e.g. `cat`) stays open and echoes via `data`.
+            _ => {}
+        }
+        Ok(())
     }
 
     async fn window_change_request(
@@ -138,6 +166,7 @@ struct Fixture {
     identity: PathBuf,
     sizes: Arc<Mutex<Vec<(u32, u32)>>>,
     closes: Arc<AtomicUsize>,
+    ptys: Arc<AtomicUsize>,
 }
 
 impl Fixture {
@@ -199,10 +228,12 @@ async fn start(accept_client: bool) -> Fixture {
     });
     let sizes = Arc::new(Mutex::new(Vec::new()));
     let closes = Arc::new(AtomicUsize::new(0));
+    let ptys = Arc::new(AtomicUsize::new(0));
     let handler = TestServer {
         accept: accept_client.then(|| client.public_key().clone()),
         sizes: sizes.clone(),
         closes: closes.clone(),
+        ptys: ptys.clone(),
     };
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -226,6 +257,7 @@ async fn start(accept_client: bool) -> Fixture {
         identity,
         sizes,
         closes,
+        ptys,
     }
 }
 
@@ -487,4 +519,47 @@ async fn loopback_dropping_last_handle_closes_channel() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     drop(conn);
+}
+
+#[tokio::test]
+async fn loopback_exec_captures_stdout_and_status() {
+    let fx = start(true).await;
+    fx.trust();
+    let conn = fx.connect().await.expect("connect");
+    let out = conn.exec("echo hi").await.expect("exec");
+    assert_eq!(out.stdout, b"hi\n");
+    assert!(out.stderr.is_empty());
+    assert_eq!(out.status, Some(0));
+    assert_eq!(fx.ptys.load(Ordering::SeqCst), 0);
+    assert!(!conn.is_closed());
+}
+
+#[tokio::test]
+async fn loopback_exec_reports_failure_status() {
+    let fx = start(true).await;
+    fx.trust();
+    let conn = fx.connect().await.expect("connect");
+    let out = conn.clone().exec("false").await.expect("exec");
+    assert_eq!(out.status, Some(1));
+    assert!(out.stdout.is_empty());
+}
+
+#[tokio::test]
+async fn loopback_open_stream_requests_no_pty() {
+    let fx = start(true).await;
+    fx.trust();
+    let conn = fx.connect().await.expect("connect");
+    let stream = conn.open_stream("cat").await.expect("open_stream");
+    stream.resize(size(100, 30)); // no-op
+    stream.write(b"ping\n".to_vec());
+    assert_eq!(
+        next_event(&stream).await,
+        PtyEvent::Data(b"ping\n".to_vec())
+    );
+    assert_eq!(
+        fx.ptys.load(Ordering::SeqCst),
+        0,
+        "no pty must be requested"
+    );
+    assert!(fx.sizes.lock().unwrap().is_empty(), "no window change sent");
 }

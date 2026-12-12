@@ -59,19 +59,28 @@ impl PtyChannel {
     }
 }
 
+/// Open a session channel. With `pty` a PTY of that size is requested;
+/// without one `command` must be `Some` (exec) and `resize` is a no-op.
 pub(crate) async fn open(
     handle: Arc<Handle<ClientHandler>>,
-    size: TermSize,
+    pty: Option<TermSize>,
     command: Option<&str>,
 ) -> Result<PtyChannel, SshError> {
     let mut channel = handle.channel_open_session().await?;
     let mut early = Vec::new();
-    channel
-        .request_pty(true, TERM, size.cols.into(), size.rows.into(), 0, 0, &[])
-        .await?;
-    await_reply(&mut channel, &mut early, "pty request").await?;
+    if let Some(size) = pty {
+        channel
+            .request_pty(true, TERM, size.cols.into(), size.rows.into(), 0, 0, &[])
+            .await?;
+        await_reply(&mut channel, &mut early, "pty request").await?;
+    }
     match command {
-        None => channel.request_shell(true).await?,
+        None if pty.is_some() => channel.request_shell(true).await?,
+        None => {
+            return Err(SshError::Protocol(
+                "a channel without a pty needs a command".into(),
+            ));
+        }
         Some(cmd) => channel.exec(true, cmd).await?,
     }
     await_reply(&mut channel, &mut early, "shell request").await?;
@@ -81,11 +90,71 @@ pub(crate) async fn open(
     let (commands_tx, commands_rx) = mpsc::unbounded_channel();
     let (stop_tx, stop_rx) = oneshot::channel();
     tokio::spawn(read_loop(read, early, events_tx, stop_tx, handle.clone()));
-    tokio::spawn(write_loop(write, commands_rx, stop_rx, handle));
+    tokio::spawn(write_loop(
+        write,
+        commands_rx,
+        stop_rx,
+        pty.is_some(),
+        handle,
+    ));
     Ok(PtyChannel {
         events: events_rx,
         commands: commands_tx,
     })
+}
+
+/// Result of [`SshConnection::exec`](crate::SshConnection::exec). Each of
+/// `stdout` and `stderr` is capped at 1 MiB; output beyond that is silently
+/// discarded so a runaway command cannot exhaust memory.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExecOutput {
+    pub status: Option<u32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+const EXEC_CAP: usize = 1024 * 1024;
+const EXEC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn append_capped(buf: &mut Vec<u8>, data: &[u8]) {
+    let room = EXEC_CAP.saturating_sub(buf.len());
+    buf.extend_from_slice(&data[..data.len().min(room)]);
+}
+
+/// Run `command` on a fresh no-PTY channel and collect its output. Gives up
+/// after 10 s with `Protocol("command timed out")`.
+pub(crate) async fn exec(
+    handle: Arc<Handle<ClientHandler>>,
+    command: &str,
+) -> Result<ExecOutput, SshError> {
+    let run = async {
+        let mut channel = handle.channel_open_session().await?;
+        let mut early = Vec::new();
+        channel.exec(true, command).await?;
+        await_reply(&mut channel, &mut early, "exec request").await?;
+        let mut out = ExecOutput::default();
+        let mut early = early.into_iter();
+        loop {
+            let msg = match early.next() {
+                Some(m) => Some(m),
+                None => channel.wait().await,
+            };
+            match msg {
+                Some(ChannelMsg::Data { data }) => append_capped(&mut out.stdout, &data),
+                Some(ChannelMsg::ExtendedData { data, ext: 1 }) => {
+                    append_capped(&mut out.stderr, &data)
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => out.status = Some(exit_status),
+                Some(ChannelMsg::Close) | None => break,
+                Some(_) => {}
+            }
+        }
+        let _ = channel.close().await;
+        Ok(out)
+    };
+    tokio::time::timeout(EXEC_TIMEOUT, run)
+        .await
+        .unwrap_or_else(|_| Err(SshError::Protocol("command timed out".into())))
 }
 
 /// Wait for the server's answer to a `want_reply` request, keeping any
@@ -194,6 +263,7 @@ async fn write_loop(
     write: ChannelWriteHalf<Msg>,
     mut commands: mpsc::UnboundedReceiver<Command>,
     mut stop: oneshot::Receiver<()>,
+    has_pty: bool,
     _session: Arc<Handle<ClientHandler>>,
 ) {
     loop {
@@ -202,6 +272,8 @@ async fn write_loop(
         let step = async {
             match commands.recv().await {
                 Some(Command::Write(bytes)) => write.data_bytes(bytes).await.is_ok(),
+                // No PTY: there is no window to resize.
+                Some(Command::Resize(_)) if !has_pty => true,
                 Some(Command::Resize(size)) => write
                     .window_change(size.cols.into(), size.rows.into(), 0, 0)
                     .await
