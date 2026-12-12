@@ -185,3 +185,162 @@ pub async fn handshake(
     assert_eq!(buf, b"hello");
     Ok(())
 }
+
+// ---- canned HTTP/1.1 over TLS ----------------------------------------------
+
+/// One request as the test server read it.
+#[derive(Debug, Clone)]
+pub struct HttpRequest {
+    pub method: String,
+    /// Path and query, exactly as sent on the request line.
+    pub target: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpRequest {
+    /// The first header named `name` (case-insensitive).
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// What the server does with a request.
+pub enum Reply {
+    /// Write these bytes verbatim, then close.
+    Raw(Vec<u8>),
+    /// Read the request and never answer.
+    Hang,
+}
+
+/// `HTTP/1.1 {status_line}` with a JSON body. `status_line` is the code and
+/// reason phrase, e.g. `200 OK` or `403 Permission check failed (…)`.
+pub fn reply(status_line: &str, body: &str) -> Reply {
+    Reply::Raw(
+        format!(
+            "HTTP/1.1 {status_line}\r\nContent-Type: application/json;charset=UTF-8\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes(),
+    )
+}
+
+pub fn ok(body: &str) -> Reply {
+    reply("200 OK", body)
+}
+
+pub struct HttpServer {
+    pub addr: SocketAddr,
+    /// Every request read so far, in arrival order.
+    pub requests: Arc<std::sync::Mutex<Vec<HttpRequest>>>,
+}
+
+impl HttpServer {
+    pub fn requests(&self) -> Vec<HttpRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+/// A TLS server presenting `leaf` that answers each HTTP/1.1 request with
+/// `handler(&request)`, one request per connection.
+pub async fn serve_http<F>(leaf: &Leaf, handler: F) -> HttpServer
+where
+    F: Fn(&HttpRequest) -> Reply + Send + Sync + 'static,
+{
+    let provider = provider();
+    let key = provider
+        .key_provider
+        .load_private_key(leaf.key_der())
+        .unwrap();
+    let certified = Arc::new(CertifiedKey::new(vec![leaf.cert.clone()], key));
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(rustls::ALL_VERSIONS)
+        .unwrap()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(FixedResolver(certified)));
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let handler = Arc::new(handler);
+    let log = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let acceptor = acceptor.clone();
+            let handler = handler.clone();
+            let log = log.clone();
+            tokio::spawn(async move {
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Some(request) = read_request(&mut tls).await else {
+                    return;
+                };
+                log.lock().unwrap().push(request.clone());
+                match handler(&request) {
+                    Reply::Raw(bytes) => {
+                        let _ = tls.write_all(&bytes).await;
+                        let _ = tls.shutdown().await;
+                    }
+                    Reply::Hang => {
+                        // Keep the connection open without answering.
+                        std::future::pending::<()>().await;
+                    }
+                }
+            });
+        }
+    });
+    HttpServer { addr, requests }
+}
+
+async fn read_request<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option<HttpRequest> {
+    let mut buf = Vec::new();
+    let head_end = loop {
+        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i;
+        }
+        let mut chunk = [0u8; 4096];
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8(buf[..head_end].to_vec()).ok()?;
+    let mut lines = head.split("\r\n");
+    let mut request_line = lines.next()?.split(' ');
+    let method = request_line.next()?.to_string();
+    let target = request_line.next()?.to_string();
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(n, v)| (n.trim().to_string(), v.trim().to_string()))
+        .collect();
+    let len: usize = headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(0);
+    let mut body = buf[head_end + 4..].to_vec();
+    while body.len() < len {
+        let mut chunk = [0u8; 4096];
+        let n = stream.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+    Some(HttpRequest {
+        method,
+        target,
+        headers,
+        body,
+    })
+}
