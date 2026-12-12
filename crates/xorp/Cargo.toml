@@ -8,6 +8,7 @@ gpui.workspace = true
 gpui_platform.workspace = true
 xorp-terminal = { path = "../xorp-terminal" }
 xorp-ssh = { path = "../xorp-ssh" }
+xorp-tmux = { path = "../xorp-tmux" }
 tokio.workspace = true
 async-channel.workspace = true
 dirs.workspace = true

@@ -1,38 +1,34 @@
-//! `TerminalView`: one SSH PTY session wired to a `TerminalModel` and drawn
-//! with `TerminalElement`.
+//! `TerminalPane`: one terminal screen, a `TerminalModel` drawn with
+//! `TerminalElement`, with keyboard, mouse, selection, find and links. Where
+//! its input goes is its `PaneIo`; who feeds it output (the plain shell's
+//! pump, or a node's tmux session) is up to the owner, through `feed`.
 //!
 //! Grid geometry is shared through `GridLayout`: an absolutely positioned
 //! `canvas` laid over the `TerminalElement` gets exactly the element's
 //! bounds; its prepaint stores `{origin, cell_metrics(window)}` in an
-//! `Rc<Cell<_>>` the view reads for hit testing, and resizes the model and the
-//! PTY when `size_for_bounds` changes. The element derives its own origin and
-//! metrics from the same bounds and the same `cell_metrics`, so the two agree.
-//! The canvas's paint registers the view as the window's input handler.
+//! `Rc<Cell<_>>` the pane reads for hit testing. The element derives its own
+//! origin and metrics from the same bounds and the same `cell_metrics`, so
+//! the two agree. The canvas's paint registers the pane as the window's input
+//! handler.
+//!
+//! Grid size follows `GridSizing`: a PTY pane resizes the model and the PTY
+//! when `size_for_bounds` changes, as in M1; a tmux pane's bounds never
+//! choose its size, only `set_grid_size` (from the tmux layout) does.
 //!
 //! Typed text arrives through `EntityInputHandler` (IME, dead keys); the
 //! key-down listener only encodes keys `map_keystroke` claims.
-//!
-//! When the session ends the last screen stays visible, dimmed, under a
-//! "Disconnected" banner. Reconnect (⌘R or the banner button) opens a new PTY
-//! to the same `HostSpec` and swaps in a fresh model and channel. If the
-//! host key is now unknown (say the user removed a changed key's line), the
-//! shared host key prompt opens over the terminal for exactly the presented
-//! key. "Back to connect" (⌘⇧N or the banner button) asks the root to show
-//! the connect screen again.
 
 use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
-use std::time::Duration;
 
 use gpui::{
-    App, AsyncWindowContext, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ModifiersChangedEvent, MouseButton as GpuiMouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent,
-    StatefulInteractiveElement, Styled, Task, UTF16Selection, Window, canvas, div, point, px, size,
+    App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, EntityInputHandler,
+    EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent,
+    ModifiersChangedEvent, MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollEvent, Styled, Subscription,
+    UTF16Selection, Window, canvas, div, point, px, size,
 };
-use xorp_ssh::{HostSpec, PtyChannel, SshError};
 use xorp_terminal::{
     CellFlags, GridPoint, Key, Mods, MouseAction, MouseButton, SelectionKind, TermEvent, TermSize,
     TerminalModel, encode_key, encode_mouse, encode_paste, url_at,
@@ -43,35 +39,50 @@ use super::find_bar::{FindState, Toward, render_find_bar};
 use super::input::{
     MouseRoute, WheelRoute, map_keystroke, mouse_route, term_mods, wheel_lines, wheel_route,
 };
+use super::io::{PaneIo, forwards_pty_write};
 use super::layout::{CellMetrics, point_to_cell, size_for_bounds};
-use super::pump::{Batch, run_pump};
-use crate::host_key_prompt::{PendingTrust, PromptEvent};
 use crate::keymap::{
-    BackToConnect, ClearScrollback, CloseFind, Copy, Find, FindNext, FindPrev, Paste, Reconnect,
-    ScrollPageDown, ScrollPageUp, TERMINAL_CONTEXT, TERMINAL_FIND_CONTEXT,
+    ClearScrollback, CloseFind, Copy, Find, FindNext, FindPrev, Paste, ScrollPageDown,
+    ScrollPageUp, TERMINAL_CONTEXT, TERMINAL_FIND_CONTEXT,
 };
-use crate::session::{self, OpenFailure, error_message};
 use crate::theme::TerminalTheme;
 
 /// Size the PTY is opened with; the first layout corrects it.
 pub const INITIAL_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
 const SCROLLBACK_LINES: usize = 10_000;
-/// Opacity of the black veil over the screen while not connected.
+/// Opacity of the black veil over a dimmed screen.
 const DIM: f32 = 0.45;
 
+/// What the pane tells its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TerminalStatus {
-    Connecting,
-    Connected,
-    Disconnected(String),
+pub enum PaneEvent {
+    /// The pane took keyboard focus.
+    Focused,
+    /// The remote side set the title; empty when it reset it, so the owner
+    /// shows its default.
+    TitleChanged(String),
 }
 
-/// Requests for the window's root.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TerminalEvent {
-    /// Leave this (disconnected) session for the connect screen, with `host`
-    /// pre-filled.
-    BackToConnect { host: String },
+/// Who chooses the grid size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GridSizing {
+    /// The pane's own bounds, at every layout (a PTY: M1 behavior).
+    FromBounds,
+    /// Only `set_grid_size` (a tmux pane: the tmux layout decides).
+    External,
+}
+
+impl GridSizing {
+    /// The sizing after switching to `io`. `Detached` keeps the current one,
+    /// so a disconnected plain shell still follows its bounds and a
+    /// disconnected tmux pane still waits for its layout.
+    fn after(self, io: &PaneIo) -> Self {
+        match io {
+            PaneIo::Pty(_) => GridSizing::FromBounds,
+            PaneIo::Tmux { .. } => GridSizing::External,
+            PaneIo::Detached => self,
+        }
+    }
 }
 
 /// Where the grid is on screen, as last laid out.
@@ -99,13 +110,13 @@ struct HoverLink {
     url: String,
 }
 
-pub struct TerminalView {
-    /// The host as the user typed it, for messages and the window title.
-    host: String,
-    spec: HostSpec,
+pub struct TerminalPane {
     model: TerminalModel,
-    channel: Option<PtyChannel>,
-    status: TerminalStatus,
+    io: PaneIo,
+    sizing: GridSizing,
+    /// A black veil over the screen (not over the find bar), set by the owner
+    /// while not connected.
+    dimmed: bool,
     find: Option<FindState>,
     focus_handle: FocusHandle,
     theme: TerminalTheme,
@@ -120,212 +131,120 @@ pub struct TerminalView {
     hover_link: Option<HoverLink>,
     /// IME composition in progress (not drawn in M1).
     marked_text: Option<String>,
-    /// The host key prompt, open after a reconnect met an unknown key.
-    host_key: Option<PendingTrust>,
-    _pump: Task<()>,
-    _reconnect: Option<Task<()>>,
+    _focus_subscription: Subscription,
 }
 
-impl EventEmitter<TerminalEvent> for TerminalView {}
+impl EventEmitter<PaneEvent> for TerminalPane {}
 
-impl TerminalView {
-    pub fn new(
-        channel: PtyChannel,
-        host: String,
-        spec: HostSpec,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let pump = Self::start_pump(&channel, window, cx);
+impl TerminalPane {
+    /// A pane at `size`. A PTY in `io` must already be at that size.
+    pub fn new(io: PaneIo, size: TermSize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
+        let focus_subscription = cx.on_focus(&focus_handle, window, |_, _, cx| {
+            cx.emit(PaneEvent::Focused)
+        });
         Self {
-            host,
-            spec,
-            model: TerminalModel::new(INITIAL_SIZE, SCROLLBACK_LINES),
-            channel: Some(channel),
-            status: TerminalStatus::Connected,
+            model: TerminalModel::new(size, SCROLLBACK_LINES),
+            sizing: GridSizing::FromBounds.after(&io),
+            io,
+            dimmed: false,
             find: None,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             theme: TerminalTheme::default_dark(),
             grid: Rc::new(Cell::new(None)),
-            size: INITIAL_SIZE,
+            size,
             rendered_offset: 0,
             rendered_cursor: None,
             drag: None,
             wheel_accum: 0.,
             hover_link: None,
             marked_text: None,
-            host_key: None,
-            _pump: pump,
-            _reconnect: None,
+            _focus_subscription: focus_subscription,
         }
     }
 
-    fn start_pump(channel: &PtyChannel, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
-        let events = channel.events.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let (apply_cx, yield_cx) = (cx.clone(), cx.clone());
-            run_pump(
-                &events,
-                move |batch| {
-                    let mut cx = apply_cx.clone();
-                    this.update_in(&mut cx, |view, window, cx| {
-                        view.apply_batch(batch, window, cx);
-                    })
-                    .is_ok()
-                },
-                move || yield_to_ui(yield_cx.clone()),
-            )
-            .await;
-        })
-    }
-
-    fn reconnect(&mut self, _: &Reconnect, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_reconnect(window, cx);
-    }
-
-    /// Only from `Disconnected` with no prompt open; shows `Connecting`
-    /// until the attempt ends.
-    fn start_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_disconnected() {
-            return;
-        }
-        let open = session::spawn_open(self.spec.clone(), self.size);
-        self._reconnect = Some(cx.spawn_in(window, async move |this, cx| {
-            let result = open.await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                view._reconnect = None;
-                match result {
-                    Ok(channel) => view.attach(channel, window, cx),
-                    Err(e) => view.reconnect_failed(e, window, cx),
-                }
-            });
-        }));
-        self.set_status(TerminalStatus::Connecting, cx);
-    }
-
-    /// Back to the Disconnected banner; an unknown host key also opens the
-    /// prompt. Changed and revoked keys only ever get the banner text.
-    fn reconnect_failed(&mut self, e: SshError, window: &mut Window, cx: &mut Context<Self>) {
-        let message = error_message(&e, &self.host);
-        if let OpenFailure::NeedsTrust { fingerprint, key } = OpenFailure::from_error(e, &self.host)
-        {
-            self.find = None;
-            self.host_key = Some(PendingTrust::open(
-                self.host.clone(),
-                self.spec.clone(),
-                &fingerprint,
-                key,
-                window,
-                cx,
-                Self::on_host_key_answer,
-            ));
-        }
-        self.set_status(TerminalStatus::Disconnected(message), cx);
-    }
-
-    /// Cancel leaves the Disconnected banner; Trust writes the presented key
-    /// to known_hosts and reconnects.
-    fn on_host_key_answer(
-        &mut self,
-        event: PromptEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pending) = self.host_key.take() else {
-            return;
-        };
-        window.focus(&self.focus_handle, cx);
-        match event {
-            PromptEvent::Cancel => cx.notify(),
-            PromptEvent::Trust => match pending.trust() {
-                Ok(_) => self.start_reconnect(window, cx),
-                Err((host, e)) => {
-                    let message = error_message(&e, &host);
-                    self.set_status(TerminalStatus::Disconnected(message), cx);
-                }
-            },
-        }
-    }
-
-    fn is_disconnected(&self) -> bool {
-        matches!(self.status, TerminalStatus::Disconnected(_)) && self.host_key.is_none()
-    }
-
-    fn back_to_connect(&mut self, _: &BackToConnect, _: &mut Window, cx: &mut Context<Self>) {
-        self.request_connect_screen(cx);
-    }
-
-    /// Only while disconnected: a live session is never dropped this way.
-    fn request_connect_screen(&mut self, cx: &mut Context<Self>) {
-        if self.is_disconnected() {
-            cx.emit(TerminalEvent::BackToConnect {
-                host: self.host.clone(),
-            });
-        }
-    }
-
-    /// A fresh model and pump for a new channel, at the current grid size.
-    fn attach(&mut self, channel: PtyChannel, window: &mut Window, cx: &mut Context<Self>) {
-        self._pump = Self::start_pump(&channel, window, cx);
-        self.model = TerminalModel::new(self.size, SCROLLBACK_LINES);
-        channel.resize(self.size);
-        self.channel = Some(channel);
-        self.find = None;
-        self.drag = None;
-        self.hover_link = None;
-        self.marked_text = None;
-        self.wheel_accum = 0.;
-        window.set_window_title(&self.host);
-        self.set_status(TerminalStatus::Connected, cx);
-    }
-
-    pub fn set_status(&mut self, s: TerminalStatus, cx: &mut Context<Self>) {
-        self.status = s;
-        cx.notify();
-    }
-
-    fn apply_batch(&mut self, batch: Batch, window: &mut Window, cx: &mut Context<Self>) {
-        if !batch.data.is_empty() {
-            self.model.advance(&batch.data);
+    /// Feed output bytes; handles TermEvents (PtyWrite only for PaneIo::Pty).
+    pub fn feed(&mut self, bytes: &[u8], _window: &mut Window, cx: &mut Context<Self>) {
+        if !bytes.is_empty() {
+            self.model.advance(bytes);
             self.hover_link = None;
         }
         for event in self.model.take_events() {
             match event {
-                TermEvent::PtyWrite(bytes) => self.send(bytes),
-                TermEvent::Title(title) => window.set_window_title(&title),
-                TermEvent::ResetTitle => window.set_window_title(&self.host),
+                TermEvent::PtyWrite(bytes) => {
+                    if forwards_pty_write(&self.io) {
+                        self.send(bytes);
+                    }
+                }
+                TermEvent::Title(title) => cx.emit(PaneEvent::TitleChanged(title)),
+                TermEvent::ResetTitle => cx.emit(PaneEvent::TitleChanged(String::new())),
                 TermEvent::Bell => {}
                 // TODO(M2): OSC 52 lets the remote side write the local
                 // clipboard; that needs an opt-in security decision first.
                 TermEvent::ClipboardStore(_) => {}
             }
         }
-        if let Some(reason) = batch.closed {
-            self.channel = None;
-            self.drag = None;
-            self.status = TerminalStatus::Disconnected(reason);
-        }
         cx.notify();
     }
 
-    fn send(&self, bytes: Vec<u8>) {
-        if let Some(channel) = &self.channel {
-            channel.write(bytes);
-        }
-    }
-
-    /// Called from layout with the size that fits the element's bounds.
-    fn resize_grid(&mut self, size: TermSize, cx: &mut Context<Self>) {
+    /// The model takes this size; the PTY is told only for PaneIo::Pty.
+    pub fn set_grid_size(&mut self, size: TermSize, cx: &mut Context<Self>) {
         if size == self.size {
             return;
         }
         self.size = size;
         self.model.resize(size);
-        if let Some(channel) = &self.channel {
+        if let PaneIo::Pty(channel) = &self.io {
             channel.resize(size);
         }
         self.hover_link = None;
         cx.notify();
+    }
+
+    /// Switch where input goes. A PTY is told the current grid size; any
+    /// gesture in progress ends.
+    pub fn set_io(&mut self, io: PaneIo) {
+        if let PaneIo::Pty(channel) = &io {
+            channel.resize(self.size);
+        }
+        self.sizing = self.sizing.after(&io);
+        self.io = io;
+        self.drag = None;
+    }
+
+    /// Fresh model, for re-seeding: scrollback, find, selection, hover and
+    /// any composition are gone; the size stays.
+    pub fn replace_model(&mut self, cx: &mut Context<Self>) {
+        self.model = TerminalModel::new(self.size, SCROLLBACK_LINES);
+        self.find = None;
+        self.drag = None;
+        self.hover_link = None;
+        self.marked_text = None;
+        self.wheel_accum = 0.;
+        cx.notify();
+    }
+
+    pub fn size(&self) -> TermSize {
+        self.size
+    }
+
+    /// Veil the screen (the find bar stays clear), as while disconnected.
+    pub fn set_dimmed(&mut self, dimmed: bool, cx: &mut Context<Self>) {
+        if self.dimmed != dimmed {
+            self.dimmed = dimmed;
+            cx.notify();
+        }
+    }
+
+    /// Close the find bar, if open.
+    pub fn dismiss_find(&mut self, cx: &mut Context<Self>) {
+        if self.find.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn send(&self, bytes: Vec<u8>) {
+        self.io.send(bytes);
     }
 
     fn cell_at(&self, pos: Point<Pixels>, display_offset: usize) -> Option<GridPoint> {
@@ -677,39 +596,13 @@ impl TerminalView {
     }
 }
 
-/// Upper bound on the wait for a frame, so output keeps flowing while the
-/// window is hidden and the display link is paused.
-const FRAME_WAIT_FALLBACK: Duration = Duration::from_millis(16);
-
-/// Wait until the next frame has started (so the batch just applied gets
-/// painted, and input queued meanwhile is handled), or `FRAME_WAIT_FALLBACK`,
-/// whichever comes first. Paces the pump at the display rate during a flood.
-async fn yield_to_ui(mut cx: AsyncWindowContext) {
-    let (tx, rx) = async_channel::bounded::<()>(1);
-    let frame_tx = tx.clone();
-    let scheduled = cx.update(|window, _| {
-        window.on_next_frame(move |_, _| {
-            let _ = frame_tx.try_send(());
-        });
-    });
-    if scheduled.is_err() {
-        return; // window gone; the next apply fails and stops the pump
-    }
-    let timer = cx.background_executor().timer(FRAME_WAIT_FALLBACK);
-    let _fallback = cx.background_executor().spawn(async move {
-        timer.await;
-        let _ = tx.try_send(());
-    });
-    let _ = rx.recv().await;
-}
-
-impl Focusable for TerminalView {
+impl Focusable for TerminalPane {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
 }
 
-impl EntityInputHandler for TerminalView {
+impl EntityInputHandler for TerminalPane {
     fn text_for_range(
         &mut self,
         _range: Range<usize>,
@@ -796,7 +689,7 @@ impl EntityInputHandler for TerminalView {
     }
 }
 
-impl Render for TerminalView {
+impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut snapshot = self.model.snapshot();
         self.rendered_offset = snapshot.display_offset;
@@ -834,6 +727,9 @@ impl Render for TerminalView {
         let grid = self.grid.clone();
         let focus = self.focus_handle.clone();
         let current_size = self.size;
+        // Only a pane that sizes from its bounds resizes itself at layout; a
+        // tmux pane's size comes from `set_grid_size` alone.
+        let from_bounds = self.sizing == GridSizing::FromBounds;
         let layout = canvas(
             move |bounds, window, cx| {
                 let metrics = cell_metrics(window);
@@ -842,11 +738,11 @@ impl Render for TerminalView {
                     metrics,
                 }));
                 let size = size_for_bounds(bounds.size, metrics);
-                if size != current_size {
+                if from_bounds && size != current_size {
                     // Deferred past this frame: a notify during drawing would
                     // not schedule the re-render the new size needs.
                     window.defer(cx, move |_, cx| {
-                        view.update(cx, |view, cx| view.resize_grid(size, cx));
+                        view.update(cx, |view, cx| view.set_grid_size(size, cx));
                     });
                 }
             },
@@ -859,14 +755,7 @@ impl Render for TerminalView {
         .left_0()
         .size_full();
 
-        let status = match &self.status {
-            TerminalStatus::Connected => None,
-            TerminalStatus::Connecting => Some("Connecting…".to_string()),
-            TerminalStatus::Disconnected(reason) => Some(format!("Disconnected: {reason}")),
-        };
-        // Hidden while the host key prompt is open: it is the way forward.
-        let actions = self.is_disconnected();
-        let veil = status.is_some().then(|| {
+        let veil = self.dimmed.then(|| {
             div()
                 .absolute()
                 .top_0()
@@ -875,7 +764,7 @@ impl Render for TerminalView {
                 .bg(gpui::black().opacity(DIM))
         });
 
-        let terminal = div()
+        div()
             .relative()
             .size_full()
             .bg(self.theme.background)
@@ -891,8 +780,6 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::clear_scrollback))
             .on_action(cx.listener(Self::scroll_page_up))
             .on_action(cx.listener(Self::scroll_page_down))
-            .on_action(cx.listener(Self::reconnect))
-            .on_action(cx.listener(Self::back_to_connect))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_mouse_down(GpuiMouseButton::Left, cx.listener(Self::on_mouse_down))
@@ -914,59 +801,29 @@ impl Render for TerminalView {
                     .as_ref()
                     .map(|find| render_find_bar(find, &self.theme)),
             )
-            .children(status.map(|text| {
-                let banner_button = |id: &'static str, label: &'static str| {
-                    div()
-                        .id(id)
-                        .flex_none()
-                        .px(px(10.))
-                        .py(px(3.))
-                        .rounded(px(4.))
-                        .bg(self.theme.ansi[4].opacity(0.45))
-                        .text_color(self.theme.ansi[15])
-                        .cursor_pointer()
-                        .child(label)
-                        // Keep the press from starting a selection underneath.
-                        .on_mouse_down(GpuiMouseButton::Left, |_, _, cx| cx.stop_propagation())
-                };
-                let buttons = actions.then(|| {
-                    [
-                        banner_button("back-to-connect", "Back to connect ⌘⇧N").on_click(
-                            cx.listener(|view, _, _, cx| view.request_connect_screen(cx)),
-                        ),
-                        banner_button("reconnect", "Reconnect ⌘R").on_click(
-                            cx.listener(|view, _, window, cx| view.start_reconnect(window, cx)),
-                        ),
-                    ]
-                });
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .bg(self.theme.selection)
-                    .text_color(self.theme.foreground)
-                    .text_size(px(13.))
-                    .cursor(CursorStyle::Arrow)
-                    .child(
-                        div()
-                            .flex_1()
-                            .children(text.lines().map(|l| div().child(l.to_owned()))),
-                    )
-                    .children(buttons.into_iter().flatten())
-            }));
+    }
+}
 
-        // The prompt sits outside the Terminal key context, so no terminal
-        // binding or key handler sees keys while it is focused.
-        div()
-            .relative()
-            .size_full()
-            .child(terminal)
-            .children(self.host_key.as_ref().map(PendingTrust::prompt))
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal::io::TmuxSink;
+    use xorp_tmux::PaneId;
+
+    #[test]
+    fn tmux_panes_never_size_from_bounds() {
+        let (tx, _rx) = async_channel::unbounded();
+        let tmux = PaneIo::Tmux {
+            pane: PaneId(1),
+            sink: TmuxSink::new(tx),
+        };
+        assert_eq!(GridSizing::FromBounds.after(&tmux), GridSizing::External);
+        // Detaching keeps whoever was sizing the grid.
+        let detached = PaneIo::Detached;
+        assert_eq!(GridSizing::External.after(&detached), GridSizing::External);
+        assert_eq!(
+            GridSizing::FromBounds.after(&detached),
+            GridSizing::FromBounds
+        );
     }
 }

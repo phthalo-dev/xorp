@@ -6775,6 +6775,7 @@ dependencies = [
  "tokio",
  "xorp-ssh",
  "xorp-terminal",
+ "xorp-tmux",
 ]
 
 [[package]]

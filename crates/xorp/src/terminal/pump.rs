@@ -2,8 +2,10 @@
 //! to the UI between updates so a flood cannot starve input and painting.
 
 use std::future::Future;
+use std::time::Duration;
 
 use async_channel::{Receiver, TryRecvError};
+use gpui::AsyncWindowContext;
 use xorp_ssh::PtyEvent;
 
 /// Banner text for an orderly end of the session.
@@ -86,6 +88,32 @@ pub async fn run_pump<Y: Future<Output = ()>>(
         }
         yield_to_ui().await;
     }
+}
+
+/// Upper bound on the wait for a frame, so output keeps flowing while the
+/// window is hidden and the display link is paused.
+const FRAME_WAIT_FALLBACK: Duration = Duration::from_millis(16);
+
+/// Wait until the next frame has started (so the batch just applied gets
+/// painted, and input queued meanwhile is handled), or `FRAME_WAIT_FALLBACK`,
+/// whichever comes first. Paces the pump at the display rate during a flood.
+pub async fn yield_to_ui(mut cx: AsyncWindowContext) {
+    let (tx, rx) = async_channel::bounded::<()>(1);
+    let frame_tx = tx.clone();
+    let scheduled = cx.update(|window, _| {
+        window.on_next_frame(move |_, _| {
+            let _ = frame_tx.try_send(());
+        });
+    });
+    if scheduled.is_err() {
+        return; // window gone; the next apply fails and stops the pump
+    }
+    let timer = cx.background_executor().timer(FRAME_WAIT_FALLBACK);
+    let _fallback = cx.background_executor().spawn(async move {
+        timer.await;
+        let _ = tx.try_send(());
+    });
+    let _ = rx.recv().await;
 }
 
 #[cfg(test)]

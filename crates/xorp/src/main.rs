@@ -5,6 +5,7 @@ use xorp_ssh::{HostSpec, PtyChannel};
 pub mod connect_view;
 pub mod host_key_prompt;
 pub mod keymap;
+pub mod plain_shell;
 pub mod runtime;
 pub mod session;
 pub mod settings;
@@ -13,14 +14,14 @@ pub mod text_input;
 pub mod theme;
 
 use connect_view::ConnectView;
-use terminal::{TerminalEvent, TerminalView};
+use plain_shell::{PlainShell, TerminalEvent};
 
 const APP_TITLE: &str = "Xorp";
 
 enum Screen {
     Connect(Entity<ConnectView>),
     Terminal {
-        view: Entity<TerminalView>,
+        view: Entity<PlainShell>,
         _subscription: Subscription,
     },
 }
@@ -64,7 +65,7 @@ impl Root {
         cx: &mut Context<Self>,
     ) {
         window.set_window_title(&host);
-        let view = cx.new(|cx| TerminalView::new(channel, host, spec, window, cx));
+        let view = cx.new(|cx| PlainShell::new(channel, host, spec, window, cx));
         let subscription = cx.subscribe_in(&view, window, Self::on_terminal_event);
         window.focus(&view.focus_handle(cx), cx);
         self.screen = Screen::Terminal {
@@ -76,7 +77,7 @@ impl Root {
 
     fn on_terminal_event(
         &mut self,
-        _: &Entity<TerminalView>,
+        _: &Entity<PlainShell>,
         event: &TerminalEvent,
         window: &mut Window,
         cx: &mut Context<Self>,

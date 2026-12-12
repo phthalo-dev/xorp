@@ -2,9 +2,9 @@
 
 use gpui::{App, KeyBinding, actions};
 
-/// Key context of a focused `TerminalView`.
+/// Key context of a focused `TerminalPane`.
 pub const TERMINAL_CONTEXT: &str = "Terminal";
-/// Key context of a `TerminalView` whose find bar is open.
+/// Key context of a `TerminalPane` whose find bar is open.
 pub const TERMINAL_FIND_CONTEXT: &str = "Terminal FindBar";
 /// Binding predicate matching [`TERMINAL_FIND_CONTEXT`]. A context lists
 /// identifiers with spaces but a predicate needs `&&` (a space would parse as
