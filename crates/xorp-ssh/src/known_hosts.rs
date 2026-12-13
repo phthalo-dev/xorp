@@ -8,7 +8,8 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
 
 use data_encoding::BASE64;
 use hmac::{Hmac, KeyInit, Mac};
@@ -210,14 +211,66 @@ pub(crate) fn host_key_changed(
     }
 }
 
+/// Serializes every known_hosts write in this process.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// Held across read, check and write, so two writers never interleave. The
+/// mutex covers this process; an advisory `flock` on the file's directory
+/// covers other xorp processes. The directory, not the file, is locked
+/// because `replace_host_key` renames a new file over the old one, and a
+/// lock on the old file would not stop a writer that opened the new one.
+/// Fields drop in order: the flock is released before the mutex.
+struct WriteGuard {
+    _dir: Option<File>,
+    _process: MutexGuard<'static, ()>,
+}
+
+/// `path` with symlinks resolved when it exists, so the lock and the temp
+/// file are in the directory the data really lives in.
+fn real_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn lock_for_write(path: &Path) -> Result<WriteGuard, SshError> {
+    // A panic elsewhere while holding it leaves nothing half-done in memory.
+    let process = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = match path.parent() {
+        Some(d) if d.as_os_str().is_empty() => Path::new("."),
+        Some(d) => d,
+        None => Path::new("."),
+    };
+    let dir = match File::open(dir) {
+        Ok(d) => match d.lock() {
+            Ok(()) => Some(d),
+            // A filesystem without flock: the in-process lock still holds.
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => None,
+            Err(e) => return Err(e.into()),
+        },
+        // No directory, so no file: nothing will be written.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    Ok(WriteGuard {
+        _dir: dir,
+        _process: process,
+    })
+}
+
 /// Append the key to known_hosts. Never rewrites existing lines.
 pub fn trust_host_key(
     known_hosts: &Path,
     spec: &HostSpec,
     key: &PublicKey,
 ) -> Result<(), SshError> {
+    if let Some(parent) = known_hosts.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let target = real_path(known_hosts);
+    let _guard = lock_for_write(&target)?;
     // Never offer a one-click accept of a changed or revoked key.
-    match check_host_key(known_hosts, spec, key)? {
+    match check_host_key(&target, spec, key)? {
         HostKeyStatus::Revoked { line } => {
             return Err(SshError::HostKeyRevoked {
                 fingerprint: fingerprint(key),
@@ -231,12 +284,7 @@ pub fn trust_host_key(
         HostKeyStatus::Trusted => return Ok(()),
         HostKeyStatus::Unknown => {}
     }
-    if let Some(parent) = known_hosts.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    let existing = std::fs::read(known_hosts).unwrap_or_default();
+    let existing = std::fs::read(&target).unwrap_or_default();
     let mut line = String::new();
     if !existing.is_empty() && !existing.ends_with(b"\n") {
         line.push('\n');
@@ -248,7 +296,7 @@ pub fn trust_host_key(
     OpenOptions::new()
         .create(true)
         .append(true)
-        .open(known_hosts)?
+        .open(&target)?
         .write_all(line.as_bytes())?;
     Ok(())
 }
@@ -276,7 +324,9 @@ pub fn replace_host_key(
     expected_old: &str,
     key: &PublicKey,
 ) -> Result<(), SshError> {
-    let text = read_known_hosts(known_hosts)?;
+    let target = real_path(known_hosts);
+    let _guard = lock_for_write(&target)?;
+    let text = read_known_hosts(&target)?;
     match status_in(&text, spec, key) {
         HostKeyStatus::Trusted => return Ok(()),
         HostKeyStatus::Revoked { line } => {
@@ -361,17 +411,17 @@ pub fn replace_host_key(
         .to_openssh()
         .map_err(|e| SshError::Protocol(e.to_string()))?;
     out.push_str(&format!("{token} {openssh}{eol}"));
-    write_atomically(known_hosts, text.as_bytes(), out.as_bytes())?;
+    write_atomically(&target, text.as_bytes(), out.as_bytes())?;
     Ok(())
 }
 
 /// Write `bytes` to `<file>.xorp-tmp` in the same directory, fsync it, and
 /// rename it over the file, keeping its permissions. Refuses if the file no
 /// longer holds `was` just before the rename. The temp file is removed on
-/// any failure.
-fn write_atomically(path: &Path, was: &[u8], bytes: &[u8]) -> Result<(), SshError> {
-    let target = std::fs::canonicalize(path)?;
-    let perms = std::fs::metadata(&target)?.permissions();
+/// any failure. The caller holds `lock_for_write`, which is what makes the
+/// fixed temp name safe.
+fn write_atomically(target: &Path, was: &[u8], bytes: &[u8]) -> Result<(), SshError> {
+    let perms = std::fs::metadata(target)?.permissions();
     let mut name = target
         .file_name()
         .ok_or_else(|| SshError::Config("known_hosts path has no file name".into()))?
@@ -394,12 +444,12 @@ fn write_atomically(path: &Path, was: &[u8], bytes: &[u8]) -> Result<(), SshErro
         f.set_permissions(perms)?;
         f.sync_all()?;
         drop(f);
-        if std::fs::read(&target)? != was {
+        if std::fs::read(target)? != was {
             return Err(std::io::Error::other(
                 "known_hosts changed while it was being updated; nothing was written",
             ));
         }
-        std::fs::rename(&tmp, &target)
+        std::fs::rename(&tmp, target)
     })();
     if let Err(e) = written {
         let _ = std::fs::remove_file(&tmp);
@@ -747,5 +797,111 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(fx.text(), format!("pve1 {}\n", o(&new)));
+    }
+    #[test]
+    fn concurrent_replaces_both_land() {
+        for _ in 0..25 {
+            let (old_a, old_b, new_a, new_b) = (key(), key(), key(), key());
+            let fx = Fixture::new(&format!("a {}\nb {}\n", o(&old_a), o(&old_b)));
+            let path = fx.path();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                let runs = [("a", &old_a, &new_a), ("b", &old_b, &new_b)].map(|(h, old, new)| {
+                    let (path, barrier) = (&path, &barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        replace_host_key(path, &spec(h, 22), &fingerprint(old), new)
+                    })
+                });
+                for r in runs {
+                    r.join().unwrap().unwrap();
+                }
+            });
+            let text = fx.text();
+            assert_eq!(text.lines().count(), 2, "{text}");
+            assert!(text.ends_with('\n'));
+            for (h, new) in [("a", &new_a), ("b", &new_b)] {
+                assert!(text.contains(&format!("{h} {}\n", o(new))), "{text}");
+                assert_eq!(
+                    check_host_key(&path, &spec(h, 22), new).unwrap(),
+                    HostKeyStatus::Trusted
+                );
+            }
+            fx.no_tmp_left();
+        }
+    }
+
+    #[test]
+    fn concurrent_trust_and_replace_both_land() {
+        for _ in 0..25 {
+            let (old, new, fresh) = (key(), key(), key());
+            let fx = Fixture::new(&format!("a {}\n", o(&old)));
+            let path = fx.path();
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                let r = s.spawn(|| {
+                    barrier.wait();
+                    replace_host_key(&path, &spec("a", 22), &fingerprint(&old), &new)
+                });
+                let t = s.spawn(|| {
+                    barrier.wait();
+                    trust_host_key(&path, &spec("b", 22), &fresh)
+                });
+                r.join().unwrap().unwrap();
+                t.join().unwrap().unwrap();
+            });
+            assert_eq!(
+                check_host_key(&path, &spec("a", 22), &new).unwrap(),
+                HostKeyStatus::Trusted
+            );
+            assert_eq!(
+                check_host_key(&path, &spec("b", 22), &fresh).unwrap(),
+                HostKeyStatus::Trusted
+            );
+            assert_eq!(fx.text().lines().count(), 2, "{}", fx.text());
+            fx.no_tmp_left();
+        }
+    }
+
+    #[test]
+    fn replace_keeps_cert_authority_line_byte_exact() {
+        let (old, new, ca) = (key(), key(), key());
+        let ca_line = format!("@cert-authority  *.lan,pve1 {}  ca@lan\n", o(&ca));
+        let fx = Fixture::new(&format!("{ca_line}pve1 {}\n", o(&old)));
+        replace_host_key(&fx.path(), &spec("pve1", 22), &fingerprint(&old), &new).unwrap();
+        assert_eq!(fx.text(), format!("{ca_line}pve1 {}\n", o(&new)));
+    }
+
+    #[test]
+    fn replace_trims_comma_list_in_crlf_file() {
+        let (old, new) = (key(), key());
+        let fx = Fixture::new(&format!("# c\r\npve1,10.0.0.5 {} note\r\n", o(&old)));
+        replace_host_key(&fx.path(), &spec("10.0.0.5", 22), &fingerprint(&old), &new).unwrap();
+        assert_eq!(
+            fx.text(),
+            format!("# c\r\npve1 {} note\r\n10.0.0.5 {}\r\n", o(&old), o(&new))
+        );
+    }
+
+    #[test]
+    fn replace_on_missing_or_empty_file_is_unknown_and_creates_nothing() {
+        let (old, new) = (key(), key());
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("known_hosts");
+        let err =
+            replace_host_key(&missing, &spec("pve1", 22), &fingerprint(&old), &new).unwrap_err();
+        assert!(matches!(err, SshError::UnknownHostKey { .. }), "{err:?}");
+        assert!(!missing.exists());
+        let gone = dir.path().join("nope").join("known_hosts");
+        let err = replace_host_key(&gone, &spec("pve1", 22), &fingerprint(&old), &new).unwrap_err();
+        assert!(matches!(err, SshError::UnknownHostKey { .. }), "{err:?}");
+        assert!(!dir.path().join("nope").exists());
+
+        let fx = Fixture::new("");
+        let err =
+            replace_host_key(&fx.path(), &spec("pve1", 22), &fingerprint(&old), &new).unwrap_err();
+        assert!(matches!(err, SshError::UnknownHostKey { .. }), "{err:?}");
+        assert_eq!(fx.text(), "");
+        assert_eq!(std::fs::read_dir(fx.dir.path()).unwrap().count(), 1);
     }
 }

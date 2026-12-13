@@ -249,7 +249,7 @@ pub fn error_message(e: &SshError, host: &str) -> String {
              line {line}. Refusing to connect."
         ),
         SshError::HostKeyNotReplaceable { line } => format!(
-            "The old key for {host} comes from a wildcard or @revoked entry in \
+            "The old key for {host} comes from a wildcard or negated (!) entry in \
              ~/.ssh/known_hosts (line {line}). Edit that line by hand."
         ),
         SshError::AuthFailed {
@@ -491,6 +491,16 @@ mod tests {
             format!("The authenticity of host pve1 can't be established. Key fingerprint: {FP}")
         );
         assert!(!msg.contains("AAAA"), "no key material");
+    }
+
+    #[test]
+    fn not_replaceable_uses_cannot_rewrite_copy() {
+        let e = SshError::HostKeyNotReplaceable { line: 4 };
+        assert_eq!(
+            error_message(&e, "pve1"),
+            "The old key for pve1 comes from a wildcard or negated (!) entry in \
+             ~/.ssh/known_hosts (line 4). Edit that line by hand."
+        );
     }
 
     #[test]
