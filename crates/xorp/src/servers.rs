@@ -1327,6 +1327,7 @@ impl Servers {
             .expect("a client");
             state.client = Some(client);
             state.connecting = false;
+            state.setup_error = None;
             cx.notify();
         }
     }
@@ -1570,7 +1571,12 @@ impl Servers {
             // A new client, so the recorded trust is the one checked against.
             self.connect(id, None, cx);
         }
-        if let Some(problem) = outcome.cert_problem {
+        // A trust just recorded reconnects, which clears the problem: it
+        // would be stale.
+        if let Some(problem) = outcome
+            .cert_problem
+            .filter(|_| outcome.record_trust.is_none())
+        {
             cx.emit(ServersEvent::CertProblem(id.to_owned(), problem));
         }
         if outcome.changed || outcome.record_trust.is_some() {
@@ -3137,6 +3143,42 @@ mod tests {
             let state = s.state("x").unwrap();
             assert!(state.pending.is_empty());
             assert!(state.power_requests.is_empty());
+        });
+    }
+
+    /// A probe that records a renewed certificate while `/cluster/status`
+    /// is refused in the same answer: the trust reconnects, which clears
+    /// the problem, so no `CertProblem` is told.
+    #[test]
+    fn a_recorded_trust_drops_the_same_answers_cert_problem() {
+        let mut cx = gpui::TestAppContext::single();
+        let (_dir, _path, servers) = offline(config("x"), &mut cx);
+        let seen = events(&servers, &mut cx);
+        let problem = CertProblem::Untrusted {
+            presented: fp(0x22),
+        };
+        servers.update(&mut cx, |s, cx| {
+            let connect_gen = s.state("x").unwrap().connect_gen;
+            s.state_mut("x")
+                .unwrap()
+                .start_kind(PollKind::Status, Instant::now());
+            let job = Job::Status(Ok((system(fp(0x11)), Err(cert(&problem)))));
+            s.on_job("x", connect_gen, PollKind::Status, job, cx);
+        });
+        cx.run_until_parked();
+        let seen = seen.borrow();
+        assert!(
+            !seen
+                .iter()
+                .any(|e| matches!(e, ServersEvent::CertProblem(..))),
+            "{seen:?}"
+        );
+        assert!(seen.contains(&ServersEvent::Changed("x".into())));
+        servers.read_with(&cx, |s, _| {
+            assert_eq!(
+                s.state("x").unwrap().config.trust(),
+                CertTrust::System { last: fp(0x11) }
+            );
         });
     }
 }

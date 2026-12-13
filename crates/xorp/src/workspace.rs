@@ -30,6 +30,9 @@
 //! pins it only if that succeeds; Remove… (after its confirm) deletes it,
 //! closing its tree nodes still waiting and keeping those with a shell
 //! open as SSH-only nodes at their current address.
+//! A refused certificate shows a window notice saying where to go (Trust
+//! new certificate… for a changed one, Edit… for an untrusted one), once
+//! per problem: a retry that hits the same one isn't told again.
 //!
 //! Nodes stay in the order they were added; a tab's `node` is its index.
 //! Closing a node drops it, which detaches: the tmux session lives on.
@@ -71,7 +74,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use proxmox_api::PowerAction;
-use proxmox_api::tls::{CertTrust, Fingerprint};
+use proxmox_api::tls::{CertProblem, CertTrust, Fingerprint};
 use xorp_ssh::{HostSpec, SshConnection};
 use xorp_terminal::TermSize;
 use xorp_tmux::{Divider, PaneId, Rect, WindowId};
@@ -259,6 +262,23 @@ pub struct Workspace {
     settings_path: Option<PathBuf>,
     /// The sidebar's edge being dragged, if it is.
     sidebar_drag: Option<SidebarDrag>,
+    /// The certificate problem each server's notice last told of: the same
+    /// one again (each retry hits it) isn't told twice. Forgotten once the
+    /// server polls fine.
+    cert_notified: HashMap<String, CertProblem>,
+}
+
+/// The window notice for server `label` refusing its certificate, saying
+/// where to go next.
+fn cert_problem_notice(label: &str, problem: &CertProblem) -> String {
+    match problem {
+        CertProblem::Mismatch { .. } => format!(
+            "{label}: certificate changed. Use Trust new certificate… in the server's menu."
+        ),
+        CertProblem::Untrusted { .. } => {
+            format!("{label}: certificate not trusted. Use Edit… in the server's menu to check it.")
+        }
+    }
 }
 
 /// A sidebar resize in progress: the width follows the pointer's travel
@@ -391,6 +411,7 @@ impl Workspace {
             retrust_check: None,
             settings_path,
             sidebar_drag: None,
+            cert_notified: HashMap::new(),
         };
         ws.sync_sidebar(cx);
         // Only the first server added or the last removed changes what the
@@ -1057,8 +1078,27 @@ impl Workspace {
                 start_begun(&mut self.start_waits, server, *vmid, upid)
             }
             ServersEvent::Reset(server) => forget_waits(&mut self.start_waits, server),
-            ServersEvent::Changed(server) => self.resolve_waiting(Some(server), window, cx),
-            ServersEvent::CertProblem(..) => {}
+            ServersEvent::Changed(server) => {
+                let fine = servers.read(cx).state(server).is_none_or(|s| {
+                    s.cert_problem.is_none() && !s.connecting && s.error().is_none()
+                });
+                if fine {
+                    self.cert_notified.remove(server);
+                }
+                self.resolve_waiting(Some(server), window, cx)
+            }
+            ServersEvent::CertProblem(server, problem) => {
+                if self.cert_notified.get(server) == Some(problem) {
+                    return;
+                }
+                self.cert_notified.insert(server.clone(), problem.clone());
+                let label = servers
+                    .read(cx)
+                    .state(server)
+                    .map(|s| s.config.label.clone())
+                    .unwrap_or_default();
+                self.show_window_notice(cert_problem_notice(&label, problem), cx);
+            }
         }
     }
 
@@ -3390,5 +3430,66 @@ mod workspace_tests {
         // A move after release changes nothing.
         vcx.simulate_mouse_move(at(400.), None, Modifiers::none());
         assert_eq!(width(&mut vcx).0, 300);
+    }
+
+    fn fingerprint(byte: u8) -> Fingerprint {
+        vec![format!("{byte:02X}"); 32].join(":").parse().unwrap()
+    }
+
+    /// A refused certificate says so in a window notice, pointing where to
+    /// go; the same problem again (a retry) isn't told twice until the
+    /// server polls fine.
+    #[test]
+    fn a_certificate_problem_is_told_once() {
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut config = lab();
+        config.host = "127.0.0.1".into();
+        config.port = closed;
+        let mut settings = Settings::default();
+        settings.upsert_server(config);
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        let servers = servers(&env, &mut cx);
+        let notice = |cx: &mut TestAppContext| env.ws.read_with(cx, |ws, _| ws.notice.clone());
+        let clear = |cx: &mut TestAppContext| env.ws.update(cx, |ws, _| ws.notice = None);
+        let mismatch = CertProblem::Mismatch {
+            expected: fingerprint(0x11),
+            presented: fingerprint(0x22),
+        };
+        let emit = |problem: &CertProblem, cx: &mut TestAppContext| {
+            servers.update(cx, |s, cx| {
+                s.emit_for_test(ServersEvent::CertProblem("s1".into(), problem.clone()), cx)
+            })
+        };
+
+        emit(&mismatch, &mut cx);
+        assert_eq!(
+            notice(&mut cx).as_deref(),
+            Some("Lab: certificate changed. Use Trust new certificate… in the server's menu.")
+        );
+        clear(&mut cx);
+        emit(&mismatch, &mut cx);
+        assert_eq!(notice(&mut cx), None, "the same problem isn't told again");
+
+        let untrusted = CertProblem::Untrusted {
+            presented: fingerprint(0x33),
+        };
+        emit(&untrusted, &mut cx);
+        assert_eq!(
+            notice(&mut cx).as_deref(),
+            Some("Lab: certificate not trusted. Use Edit… in the server's menu to check it.")
+        );
+        clear(&mut cx);
+
+        // Polling fine again: the next refusal is told.
+        servers.update(&mut cx, |s, cx| {
+            s.set_client_for_test("s1", cx);
+            s.emit_for_test(ServersEvent::Changed("s1".into()), cx);
+        });
+        emit(&untrusted, &mut cx);
+        assert!(notice(&mut cx).is_some());
     }
 }
