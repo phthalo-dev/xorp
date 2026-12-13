@@ -16,8 +16,9 @@ use crate::theme::TerminalTheme;
 pub const TAB_BAR_HEIGHT: f32 = 30.;
 
 /// One tab. `node` is the node's index in the workspace, in the order nodes
-/// were added.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// were added. A guest's detail tab belongs to no node: it is keyed by its
+/// server's id and the guest's VMID.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TabKey {
     /// A tmux window.
     Window { node: usize, window: WindowId },
@@ -26,12 +27,18 @@ pub enum TabKey {
     /// A tmux node with no window to show: connecting, disconnected before
     /// any window was seen, or the session ended.
     Status { node: usize },
+    /// A guest's detail tab.
+    Detail { server: String, vmid: u32 },
 }
 
 impl TabKey {
-    pub fn node(&self) -> usize {
+    /// The node the tab belongs to; `None` for a detail tab.
+    pub fn node(&self) -> Option<usize> {
         match *self {
-            TabKey::Window { node, .. } | TabKey::Plain { node } | TabKey::Status { node } => node,
+            TabKey::Window { node, .. } | TabKey::Plain { node } | TabKey::Status { node } => {
+                Some(node)
+            }
+            TabKey::Detail { .. } => None,
         }
     }
 }
@@ -46,11 +53,30 @@ pub enum NodeTabs {
     Status,
 }
 
-/// Tabs grouped by node in the order nodes were added, then by tmux window
-/// index.
-pub fn tab_order(nodes: &[NodeTabs]) -> Vec<TabKey> {
+/// One entry of the tab bar, in the order entries were opened: a node's
+/// tabs, or a guest's detail tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabGroup {
+    Node(NodeTabs),
+    Detail { server: String, vmid: u32 },
+}
+
+/// Tabs in the order their nodes and detail tabs were opened; a node's tabs
+/// together, by tmux window index. Nodes are numbered among nodes only.
+pub fn tab_order(groups: &[TabGroup]) -> Vec<TabKey> {
     let mut order = Vec::new();
-    for (node, tabs) in nodes.iter().enumerate() {
+    let mut node = 0;
+    for group in groups {
+        let tabs = match group {
+            TabGroup::Node(tabs) => tabs,
+            TabGroup::Detail { server, vmid } => {
+                order.push(TabKey::Detail {
+                    server: server.clone(),
+                    vmid: *vmid,
+                });
+                continue;
+            }
+        };
         match tabs {
             NodeTabs::Windows(windows) if !windows.is_empty() => {
                 let mut windows = windows.clone();
@@ -64,6 +90,7 @@ pub fn tab_order(nodes: &[NodeTabs]) -> Vec<TabKey> {
             NodeTabs::Plain => order.push(TabKey::Plain { node }),
             NodeTabs::Windows(_) | NodeTabs::Status => order.push(TabKey::Status { node }),
         }
+        node += 1;
     }
     order
 }
@@ -102,9 +129,11 @@ pub fn step_tab(len: usize, current: usize, forward: bool) -> Option<usize> {
 }
 
 /// `key` once node `removed` is gone: `None` for its own tabs, later nodes
-/// move down one.
+/// move down one. Detail tabs stay as they are.
 pub fn without_node(key: TabKey, removed: usize) -> Option<TabKey> {
-    let node = key.node();
+    let Some(node) = key.node() else {
+        return Some(key);
+    };
     let node = match node.cmp(&removed) {
         std::cmp::Ordering::Less => node,
         std::cmp::Ordering::Equal => return None,
@@ -114,6 +143,7 @@ pub fn without_node(key: TabKey, removed: usize) -> Option<TabKey> {
         TabKey::Window { window, .. } => TabKey::Window { node, window },
         TabKey::Plain { .. } => TabKey::Plain { node },
         TabKey::Status { .. } => TabKey::Status { node },
+        TabKey::Detail { .. } => key,
     })
 }
 
@@ -132,30 +162,32 @@ pub fn retarget(
 ) -> Option<usize> {
     let find = |key: TabKey| new.iter().position(|k| *k == key);
     let first = (!new.is_empty()).then_some(0);
-    let Some(&key) = old.get(active) else {
+    let Some(key) = old.get(active).cloned() else {
         return first;
     };
     if let Some(key) = map(key) {
-        if let Some(i) = find(key) {
+        if let Some(i) = find(key.clone()) {
             return Some(i);
         }
         // A status or plain tab that went away (the node attached): the
         // node's first tab. A closed window: the node's status tab if the
         // session ended or fell back; else a neighbour, below, as for any
         // closed tab.
-        let same_node = |k: &TabKey| k.node() == key.node();
+        let same_node = |k: &TabKey| k.node().is_some() && k.node() == key.node();
         let successor = match key {
             TabKey::Window { .. } => new
                 .iter()
                 .position(|k| same_node(k) && !matches!(k, TabKey::Window { .. })),
             TabKey::Plain { .. } | TabKey::Status { .. } => new.iter().position(same_node),
+            // A closed detail tab: a neighbour, as for any closed tab.
+            TabKey::Detail { .. } => None,
         };
         if successor.is_some() {
             return successor;
         }
     }
     if let Some(i) = focus_after_close(old, active)
-        .and_then(|next| map(old[next]))
+        .and_then(|next| map(old[next].clone()))
         .and_then(find)
     {
         return Some(i);
@@ -164,7 +196,7 @@ pub fn retarget(
     let before = old[..active].iter().rev();
     after
         .chain(before)
-        .find_map(|&k| map(k).and_then(find))
+        .find_map(|k| map(k.clone()).and_then(find))
         .or(first)
 }
 
@@ -255,8 +287,9 @@ mod tests {
             NodeTabs::Status,
             NodeTabs::Windows(vec![]),
         ];
+        let groups: Vec<TabGroup> = nodes.into_iter().map(TabGroup::Node).collect();
         assert_eq!(
-            tab_order(&nodes),
+            tab_order(&groups),
             vec![
                 w(0, 3),
                 w(0, 5),
@@ -339,6 +372,47 @@ mod tests {
         assert_eq!(retarget(&old, &[w(2, 0)], 1, same), Some(0));
         // Nothing left.
         assert_eq!(retarget(&old, &[], 1, same), None);
+    }
+
+    fn detail(vmid: u32) -> TabKey {
+        TabKey::Detail {
+            server: "a".into(),
+            vmid,
+        }
+    }
+
+    /// Detail tabs sit where they were opened among the nodes, which are
+    /// numbered among nodes only; removing a node leaves them be, and
+    /// closing one focuses a neighbour.
+    #[test]
+    fn detail_tabs_sit_in_opening_order() {
+        let groups = [
+            TabGroup::Node(NodeTabs::Plain),
+            TabGroup::Detail {
+                server: "a".into(),
+                vmid: 101,
+            },
+            TabGroup::Node(NodeTabs::Status),
+        ];
+        let order = tab_order(&groups);
+        assert_eq!(
+            order,
+            vec![
+                TabKey::Plain { node: 0 },
+                detail(101),
+                TabKey::Status { node: 1 }
+            ]
+        );
+        assert_eq!(detail(101).node(), None);
+        assert_eq!(without_node(detail(101), 0), Some(detail(101)));
+        // Node 0 removed: the detail tab keeps focus.
+        let new = [detail(101), TabKey::Status { node: 0 }];
+        assert_eq!(retarget(&order, &new, 1, |k| without_node(k, 0)), Some(0));
+        // The detail tab closed: the next tab, not another detail tab.
+        let old = [detail(100), detail(101), TabKey::Plain { node: 0 }];
+        let new = [detail(100), TabKey::Plain { node: 0 }];
+        let closed = |k: TabKey| (k != detail(101)).then_some(k);
+        assert_eq!(retarget(&old, &new, 1, closed), Some(1));
     }
 
     #[test]

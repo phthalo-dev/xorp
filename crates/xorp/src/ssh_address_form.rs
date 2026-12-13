@@ -3,6 +3,10 @@
 //! at without one (its cluster address) is the placeholder. Enter saves: an
 //! empty field, or one holding just that derived address, clears the
 //! override. Esc cancels.
+//!
+//! The same one-field form sets a guest's SSH login user ("Log in as…",
+//! blank: root) and its address override ("Set SSH address…", checked by
+//! [`validate_guest_address`]: a refused one says why and stays open).
 
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -10,10 +14,23 @@ use gpui::{
 };
 
 use crate::keymap::{CancelAddress, SSH_ADDRESS_CONTEXT, SubmitAddress};
+use crate::settings::validate_guest_address;
 use crate::text_input::TextInput;
 use crate::theme::TerminalTheme;
 
 const PLACEHOLDER: &str = "e.g. 10.0.0.2 or root@pve2.lan";
+const GUEST_ADDRESS_PLACEHOLDER: &str = "e.g. 10.0.0.5 or web.lan:2222";
+
+/// What the field sets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FormKind {
+    /// A tree node's address override; `derived`: its address without one.
+    NodeAddress { derived: Option<String> },
+    /// A guest's login user; blank logs in as root.
+    GuestUser,
+    /// A guest's `host[:port]` override; blank uses its own addresses.
+    GuestAddress,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SshAddressEvent {
@@ -30,9 +47,10 @@ pub fn override_to_save(text: &str, derived: Option<&str>) -> Option<String> {
 }
 
 pub struct SshAddressForm {
-    node: String,
-    /// The address without an override, if the cluster gives one.
-    derived: Option<String>,
+    title: String,
+    kind: FormKind,
+    /// Why the text can't be saved, until it changes.
+    error: Option<&'static str>,
     input: Entity<TextInput>,
     focus_handle: FocusHandle,
 }
@@ -50,24 +68,88 @@ impl SshAddressForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let kind = FormKind::NodeAddress {
+            derived: derived.map(str::to_owned),
+        };
+        let placeholder = derived.unwrap_or(PLACEHOLDER);
+        let title = format!("SSH address for {node}");
+        Self::with_kind(title, kind, current, placeholder, window, cx)
+    }
+
+    /// "Log in as…" for guest `name`: the field holds its user override.
+    pub fn guest_user(
+        name: &str,
+        current: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let title = format!("Log in to {name} as");
+        Self::with_kind(title, FormKind::GuestUser, current, "root", window, cx)
+    }
+
+    /// "Set SSH address…" for guest `name`: the field holds its override.
+    pub fn guest_address(
+        name: &str,
+        current: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let title = format!("SSH address for {name}");
+        let placeholder = GUEST_ADDRESS_PLACEHOLDER;
+        Self::with_kind(
+            title,
+            FormKind::GuestAddress,
+            current,
+            placeholder,
+            window,
+            cx,
+        )
+    }
+
+    fn with_kind(
+        title: String,
+        kind: FormKind,
+        current: Option<&str>,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let theme = TerminalTheme::default_dark();
-        let placeholder = derived.unwrap_or(PLACEHOLDER).to_owned();
+        let placeholder = placeholder.to_owned();
         let input = cx.new(|cx| TextInput::new(placeholder, theme.foreground, theme.cursor, cx));
         if let Some(current) = current {
             input.update(cx, |input, cx| input.set_text(current, window, cx));
         }
         window.focus(&input.focus_handle(cx), cx);
         Self {
-            node: node.to_owned(),
-            derived: derived.map(str::to_owned),
+            title,
+            kind,
+            error: None,
             input,
             focus_handle: cx.focus_handle(),
         }
     }
 
+    /// Why the last Enter didn't save, if it didn't.
+    pub fn error(&self) -> Option<&'static str> {
+        self.error
+    }
+
     fn submit(&mut self, _: &SubmitAddress, _: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).text();
-        let save = override_to_save(text, self.derived.as_deref());
+        let save = match &self.kind {
+            FormKind::NodeAddress { derived } => override_to_save(text, derived.as_deref()),
+            FormKind::GuestUser => Some(text.trim().to_owned()).filter(|t| !t.is_empty()),
+            FormKind::GuestAddress => match validate_guest_address(text) {
+                Ok(address) => address,
+                Err(why) => {
+                    self.error = Some(why);
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        self.error = None;
         cx.emit(SshAddressEvent::Save(save));
     }
 
@@ -85,6 +167,13 @@ impl Focusable for SshAddressForm {
 impl Render for SshAddressForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = TerminalTheme::default_dark();
+        let hint = match self.kind {
+            FormKind::NodeAddress { .. } => {
+                "Enter saves, Esc cancels. Empty uses the cluster's address."
+            }
+            FormKind::GuestUser => "Enter saves, Esc cancels. Empty logs in as root.",
+            FormKind::GuestAddress => "Enter saves, Esc cancels. Empty uses the guest's addresses.",
+        };
         div()
             .key_context(SSH_ADDRESS_CONTEXT)
             .track_focus(&self.focus_handle)
@@ -101,7 +190,7 @@ impl Render for SshAddressForm {
             .child(
                 div()
                     .font_weight(FontWeight::MEDIUM)
-                    .child(format!("SSH address for {}", self.node)),
+                    .child(self.title.clone()),
             )
             .child(
                 div()
@@ -113,11 +202,15 @@ impl Render for SshAddressForm {
                     .bg(theme.ansi[0].opacity(0.5))
                     .child(self.input.clone()),
             )
+            .children(
+                self.error
+                    .map(|e| div().text_size(px(12.)).text_color(theme.ansi[1]).child(e)),
+            )
             .child(
                 div()
                     .text_size(px(12.))
                     .text_color(theme.ansi[8])
-                    .child("Enter saves, Esc cancels. Empty uses the cluster's address."),
+                    .child(hint),
             )
     }
 }
@@ -159,6 +252,62 @@ mod tests {
                 SshAddressEvent::Cancel
             ]
         );
+    }
+
+    /// The guest forms: a user (blank: none, so root) and an address
+    /// override, which refuses a user prefix with the copy table's text and
+    /// stays open.
+    #[test]
+    fn guest_forms_save_user_and_checked_address() {
+        let mut cx = TestAppContext::single();
+        cx.update(crate::keymap::bind_keys);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let form = |make: fn(&mut Window, &mut Context<SshAddressForm>) -> SshAddressForm,
+                    cx: &mut TestAppContext| {
+            let window = cx.add_window(make);
+            let view = window.root(cx).unwrap();
+            let seen = events.clone();
+            cx.update(|cx| {
+                cx.subscribe(&view, move |_, e: &SshAddressEvent, _| {
+                    seen.borrow_mut().push(e.clone())
+                })
+                .detach()
+            });
+            (view, VisualTestContext::from_window(window.into(), cx))
+        };
+        let (_, mut user) = form(
+            |w, cx| SshAddressForm::guest_user("web", Some("ubuntu"), w, cx),
+            &mut cx,
+        );
+        user.simulate_keystrokes("enter");
+        user.simulate_keystrokes("cmd-a backspace enter");
+        assert_eq!(
+            events.borrow_mut().drain(..).collect::<Vec<_>>(),
+            vec![
+                SshAddressEvent::Save(Some("ubuntu".into())),
+                SshAddressEvent::Save(None)
+            ]
+        );
+
+        let (view, mut address) = form(
+            |w, cx| SshAddressForm::guest_address("web", None, w, cx),
+            &mut cx,
+        );
+        address.simulate_input("root@10.0.0.5");
+        address.simulate_keystrokes("enter");
+        assert!(events.borrow().is_empty(), "refused: nothing saved");
+        assert_eq!(
+            view.read_with(&address, |f, _| f.error()),
+            Some("Set the user with \"Log in as…\", not here.")
+        );
+        address.simulate_keystrokes("cmd-a backspace");
+        address.simulate_input("10.0.0.5:2222");
+        address.simulate_keystrokes("enter");
+        assert_eq!(
+            *events.borrow(),
+            vec![SshAddressEvent::Save(Some("10.0.0.5:2222".into()))]
+        );
+        assert_eq!(view.read_with(&address, |f, _| f.error()), None);
     }
 
     /// Deferred minor (d): the field holds only an existing override; the

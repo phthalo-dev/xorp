@@ -6,12 +6,13 @@
 //! session resumption skips the certificate check, so a config (and its
 //! session cache) must never outlive the trust it was built for.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use rustls::ClientConfig;
 use rustls::client::Resumption;
@@ -19,9 +20,11 @@ use rustls::client::danger::ServerCertVerifier;
 
 use crate::error::ApiError;
 use crate::model::{
-    ClusterNode, GuestKind, ParseError, Resource, TaskStatus, TaskSummary, Version,
-    parse_cluster_status, parse_cluster_tasks, parse_resources, parse_task_log, parse_task_status,
-    parse_upid_response, parse_version,
+    ClusterNode, ConfigApplied, ConfigEdit, GuestConfig, GuestInterface, GuestKind, GuestStatus,
+    ParseError, PendingEntry, Resource, Snapshot, TaskStatus, TaskSummary, Version,
+    parse_agent_interfaces, parse_cluster_status, parse_cluster_tasks, parse_guest_config,
+    parse_guest_pending, parse_guest_status, parse_lxc_interfaces, parse_resources,
+    parse_snapshots, parse_task_log, parse_task_status, parse_upid_response, parse_version,
 };
 use crate::tls::{CertTrust, ObservedTrust, TrustObserver, client_config, client_config_with_base};
 use crate::upid::Upid;
@@ -343,6 +346,178 @@ impl ApiClient {
         self.parse(parse_task_log(&body))
     }
 
+    /// `GET /nodes/{node}/{qemu|lxc}/{vmid}/status/current`.
+    pub async fn guest_status(
+        &self,
+        node: &str,
+        kind: GuestKind,
+        vmid: u32,
+    ) -> Result<GuestStatus, ApiError> {
+        let vmid = vmid.to_string();
+        let path = ["nodes", node, kind.path(), &vmid, "status", "current"];
+        let body = self.call(Method::GET, &path, None).await?;
+        self.parse(parse_guest_status(&body))
+    }
+
+    /// The guest's live addresses: QEMU through the guest agent
+    /// (`agent/network-get-interfaces`), LXC through `interfaces`.
+    pub async fn guest_interfaces(
+        &self,
+        node: &str,
+        kind: GuestKind,
+        vmid: u32,
+    ) -> Result<Vec<GuestInterface>, ApiError> {
+        let vmid = vmid.to_string();
+        let base = ["nodes", node, kind.path(), &vmid];
+        match kind {
+            GuestKind::Qemu => {
+                let path = [
+                    base[0],
+                    base[1],
+                    base[2],
+                    base[3],
+                    "agent",
+                    "network-get-interfaces",
+                ];
+                let body = self.call(Method::GET, &path, None).await?;
+                self.parse(parse_agent_interfaces(&body))
+            }
+            GuestKind::Lxc => {
+                let path = [base[0], base[1], base[2], base[3], "interfaces"];
+                let body = self.call(Method::GET, &path, None).await?;
+                self.parse(parse_lxc_interfaces(&body))
+            }
+        }
+    }
+
+    /// `GET /nodes/{node}/{qemu|lxc}/{vmid}/config`.
+    pub async fn guest_config(
+        &self,
+        node: &str,
+        kind: GuestKind,
+        vmid: u32,
+    ) -> Result<GuestConfig, ApiError> {
+        let vmid = vmid.to_string();
+        let path = ["nodes", node, kind.path(), &vmid, "config"];
+        let body = self.call(Method::GET, &path, None).await?;
+        self.parse(parse_guest_config(&body))
+    }
+
+    /// `GET /nodes/{node}/{qemu|lxc}/{vmid}/pending`.
+    pub async fn guest_pending(
+        &self,
+        node: &str,
+        kind: GuestKind,
+        vmid: u32,
+    ) -> Result<Vec<PendingEntry>, ApiError> {
+        let vmid = vmid.to_string();
+        let path = ["nodes", node, kind.path(), &vmid, "pending"];
+        let body = self.call(Method::GET, &path, None).await?;
+        self.parse(parse_guest_pending(&body))
+    }
+
+    /// Applies a config edit, form-encoded: `POST config` for QEMU (answers
+    /// with a task), `PUT config` for LXC (applied at once).
+    pub async fn set_guest_config(
+        &self,
+        node: &str,
+        kind: GuestKind,
+        vmid: u32,
+        edit: &ConfigEdit,
+    ) -> Result<ConfigApplied, ApiError> {
+        let vmid = vmid.to_string();
+        let path = ["nodes", node, kind.path(), &vmid, "config"];
+        let delete = edit.delete.join(",");
+        let mut form: Vec<(&str, &str)> = vec![("digest", &edit.digest)];
+        form.extend(edit.set.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        if !delete.is_empty() {
+            form.push(("delete", &delete));
+        }
+        match kind {
+            GuestKind::Qemu => {
+                let body = self.call_form(Method::POST, &path, &form).await?;
+                Ok(ConfigApplied::Task(self.parse(parse_upid_response(&body))?))
+            }
+            GuestKind::Lxc => {
+                self.call_form(Method::PUT, &path, &form).await?;
+                Ok(ConfigApplied::Done)
+            }
+        }
+    }
+
+    /// `GET /nodes/{node}/{qemu|lxc}/{vmid}/snapshot`: the snapshots and
+    /// the parent of the `current` marker (what the guest runs on).
+    pub async fn snapshots(
+        &self,
+        node: &str,
+        kind: GuestKind,
+        vmid: u32,
+    ) -> Result<(Vec<Snapshot>, Option<String>), ApiError> {
+        let vmid = vmid.to_string();
+        let path = ["nodes", node, kind.path(), &vmid, "snapshot"];
+        let body = self.call(Method::GET, &path, None).await?;
+        self.parse(parse_snapshots(&body))
+    }
+
+    /// `POST .../snapshot`. `vmstate` (RAM) is sent only for QEMU.
+    pub async fn create_snapshot(
+        &self,
+        node: &str,
+        kind: GuestKind,
+        vmid: u32,
+        name: &str,
+        description: &str,
+        vmstate: bool,
+    ) -> Result<Upid, ApiError> {
+        let vmid = vmid.to_string();
+        let path = ["nodes", node, kind.path(), &vmid, "snapshot"];
+        let mut form = vec![("snapname", name)];
+        if !description.is_empty() {
+            form.push(("description", description));
+        }
+        if vmstate && kind == GuestKind::Qemu {
+            form.push(("vmstate", "1"));
+        }
+        let body = self.call_form(Method::POST, &path, &form).await?;
+        self.parse(parse_upid_response(&body))
+    }
+
+    /// `POST .../snapshot/{name}/rollback`.
+    pub async fn rollback_snapshot(
+        &self,
+        node: &str,
+        kind: GuestKind,
+        vmid: u32,
+        name: &str,
+    ) -> Result<Upid, ApiError> {
+        let vmid = vmid.to_string();
+        let path = [
+            "nodes",
+            node,
+            kind.path(),
+            &vmid,
+            "snapshot",
+            name,
+            "rollback",
+        ];
+        let body = self.call(Method::POST, &path, None).await?;
+        self.parse(parse_upid_response(&body))
+    }
+
+    /// `DELETE .../snapshot/{name}`.
+    pub async fn delete_snapshot(
+        &self,
+        node: &str,
+        kind: GuestKind,
+        vmid: u32,
+        name: &str,
+    ) -> Result<Upid, ApiError> {
+        let vmid = vmid.to_string();
+        let path = ["nodes", node, kind.path(), &vmid, "snapshot", name];
+        let body = self.call(Method::DELETE, &path, None).await?;
+        self.parse(parse_upid_response(&body))
+    }
+
     fn url(&self, path: &[&str], query: Option<(&str, &str)>) -> Url {
         let mut url = self.base.clone();
         url.path_segments_mut()
@@ -370,6 +545,26 @@ impl ApiClient {
     ) -> Result<String, ApiError> {
         self.call_with(&self.http, &self.observer, method, path, query)
             .await
+    }
+
+    /// As [`call`](Self::call) with a form-encoded body.
+    async fn call_form(
+        &self,
+        method: Method,
+        path: &[&str],
+        form: &[(&str, &str)],
+    ) -> Result<String, ApiError> {
+        // Built with the `url` form serializer, so no reqwest feature is needed.
+        let mut encoder = Url::parse("http://form.invalid/").expect("constant URL");
+        encoder.query_pairs_mut().extend_pairs(form);
+        let body = encoder.query().unwrap_or_default().to_string();
+        let request = self
+            .http
+            .request(method, self.url(path, None))
+            .header(AUTHORIZATION, self.auth.clone())
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body);
+        self.send(request, &self.observer).await
     }
 
     async fn call_with(
@@ -414,18 +609,27 @@ impl ApiClient {
             StatusCode::UNAUTHORIZED => Err(ApiError::Unauthorized { host }),
             _ => {
                 // Proxmox puts its error text in the reason phrase; fall back
-                // to the body, then to the standard phrase.
+                // to the body, then to the standard phrase. A 400 body is
+                // always read, for its per-field errors.
+                let body = if phrase.is_none() || status == StatusCode::BAD_REQUEST {
+                    response.text().await.unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 let reason = match phrase {
                     Some(phrase) => phrase,
-                    None => {
-                        let body = response.text().await.unwrap_or_default();
-                        body_reason(&body)
-                            .or_else(|| status.canonical_reason().map(str::to_string))
-                            .unwrap_or_default()
-                    }
+                    None => body_reason(&body)
+                        .or_else(|| status.canonical_reason().map(str::to_string))
+                        .unwrap_or_default(),
                 };
                 if status == StatusCode::FORBIDDEN {
                     Err(ApiError::Forbidden { host, reason })
+                } else if let Some(fields) = field_errors(status, &body) {
+                    Err(ApiError::Invalid {
+                        host,
+                        reason,
+                        fields,
+                    })
                 } else {
                     Err(ApiError::Http {
                         host,
@@ -519,6 +723,27 @@ fn detail(err: &(dyn std::error::Error + 'static)) -> String {
         inner = source;
     }
     inner.to_string()
+}
+
+/// The per-field `errors` of a 400 body, if it has any.
+fn field_errors(status: StatusCode, body: &str) -> Option<BTreeMap<String, String>> {
+    if status != StatusCode::BAD_REQUEST {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let fields: BTreeMap<String, String> = value
+        .get("errors")?
+        .as_object()?
+        .iter()
+        .map(|(field, text)| {
+            let text = text
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| text.to_string());
+            (field.clone(), text.trim().to_string())
+        })
+        .collect();
+    (!fields.is_empty()).then_some(fields)
 }
 
 /// Proxmox's error text from a JSON body: `message`, else the per-field

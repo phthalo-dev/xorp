@@ -82,6 +82,11 @@ impl TextInput {
         &self.content
     }
 
+    /// An IME composition (marked text) is in progress.
+    pub fn composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.content = text.to_owned();
         self.marked_range = None;

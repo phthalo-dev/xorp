@@ -14,14 +14,20 @@ reqwest.workspace = true
 # Only for `hyper::ext::ReasonPhrase` (Proxmox puts error text in the HTTP
 # reason phrase); the same hyper 1.x reqwest uses.
 hyper.workspace = true
+# Only for `test-util`: the canned TLS/HTTP test server.
+rcgen = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt", "net", "io-util"] }
+
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework.workspace = true
 security-framework-sys = "2"
 
 [features]
-# Test-only hooks (a short-timeout constructor); enabled by this crate's own tests.
-test-util = []
+# Test-only hooks (a short-timeout constructor, the canned server in
+# `test_support`); enabled by this crate's own tests and xorp's.
+test-util = ["dep:rcgen", "dep:tokio-rustls", "dep:tokio"]
 
 [dev-dependencies]
 proxmox-api = { path = ".", features = ["test-util"] }

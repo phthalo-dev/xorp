@@ -81,9 +81,11 @@ pub struct TaskRow {
     pub server_label: Option<String>,
     pub node: String,
     pub upid: Upid,
-    /// The task type, shortened for power actions (`qmstart` is `start`).
+    /// The task type, shortened for power actions (`qmstart` is `start`)
+    /// and worded for snapshot tasks (`Roll back`); see [`title_parts`].
     pub kind: String,
-    /// `{vmid} {name}`, the worker id, or the node.
+    /// `{vmid} {name}`, the worker id, or the node; a snapshot task's
+    /// guest name (else VMID).
     pub target: String,
     pub user: String,
     /// Unix seconds.
@@ -132,6 +134,33 @@ pub fn kind_label(kind: &str) -> &str {
     }
 }
 
+/// A task's kind and target columns, which read as its title together
+/// (`{kind} {target}`): the power actions' short kinds with `{vmid}
+/// {name}`; the snapshot tasks as `Snapshot web01`, `Roll back web01` and
+/// `Delete snapshot of web01` (the guest's name, else its VMID); other
+/// types as they are.
+pub fn title_parts(
+    server: &str,
+    node: &str,
+    kind: &str,
+    id: Option<&str>,
+    names: &dyn Fn(&str, u32) -> Option<String>,
+) -> (String, String) {
+    let snapshot = match kind {
+        "qmsnapshot" | "vzsnapshot" => Some("Snapshot"),
+        "qmrollback" | "vzrollback" => Some("Roll back"),
+        "qmdelsnapshot" | "vzdelsnapshot" => Some("Delete snapshot of"),
+        _ => None,
+    };
+    match (snapshot, id) {
+        (Some(title), Some(id)) => {
+            let name = id.parse::<u32>().ok().and_then(|vmid| names(server, vmid));
+            (title.to_owned(), name.unwrap_or_else(|| id.to_owned()))
+        }
+        _ => (kind_label(kind).to_owned(), target(server, node, id, names)),
+    }
+}
+
 /// `{vmid} {name}` for a guest id with a known name, the id as it is
 /// otherwise, and the node when there is no id.
 pub fn target(
@@ -155,13 +184,14 @@ fn summary_row(
     t: &TaskSummary,
     names: &dyn Fn(&str, u32) -> Option<String>,
 ) -> TaskRow {
+    let (kind, target) = title_parts(server.id, &t.node, &t.kind, t.id.as_deref(), names);
     TaskRow {
         server: server.id.to_owned(),
         server_label: None,
         node: t.node.clone(),
         upid: t.upid.clone(),
-        kind: kind_label(&t.kind).to_owned(),
-        target: target(server.id, &t.node, t.id.as_deref(), names),
+        kind,
+        target,
         user: t.user.clone(),
         start: t.starttime,
         duration: t.endtime.map(|end| (end - t.starttime).max(0)),
@@ -185,18 +215,20 @@ fn tracked_row(
     let mut row = listed.unwrap_or_else(|| {
         let vmid = t.vmid.map(|v| v.to_string());
         let start = t.upid.starttime().unwrap_or_else(|| unix(t.started));
+        let (kind, target) = title_parts(
+            server.id,
+            &t.node,
+            t.upid.kind().unwrap_or("task"),
+            vmid.as_deref().or_else(|| t.upid.id()),
+            names,
+        );
         TaskRow {
             server: server.id.to_owned(),
             server_label: None,
             node: t.node.clone(),
             upid: t.upid.clone(),
-            kind: kind_label(t.upid.kind().unwrap_or("task")).to_owned(),
-            target: target(
-                server.id,
-                &t.node,
-                vmid.as_deref().or_else(|| t.upid.id()),
-                names,
-            ),
+            kind,
+            target,
             user: t.upid.user().unwrap_or_default().to_owned(),
             start,
             duration: None,
@@ -459,6 +491,45 @@ mod tests {
             tracked,
             logs,
         }
+    }
+
+    /// The snapshot tasks read as titles: the guest's name, else its VMID;
+    /// in the list's rows, a tracked row and the strip alike.
+    #[test]
+    fn snapshot_task_titles() {
+        let title = |kind: &str, id: &str| {
+            let (kind, target) = title_parts("s1", "pve1", kind, Some(id), &names);
+            format!("{kind} {target}")
+        };
+        assert_eq!(title("qmsnapshot", "102"), "Snapshot db");
+        assert_eq!(title("vzsnapshot", "104"), "Snapshot 104");
+        assert_eq!(title("qmrollback", "102"), "Roll back db");
+        assert_eq!(title("vzrollback", "104"), "Roll back 104");
+        assert_eq!(title("qmdelsnapshot", "102"), "Delete snapshot of db");
+        assert_eq!(title("vzdelsnapshot", "104"), "Delete snapshot of 104");
+        // The others are unchanged.
+        assert_eq!(title("qmstart", "102"), "start 102 db");
+        assert_eq!(title("vzdump", "104"), "vzdump 104");
+        assert_eq!(
+            title_parts("s1", "pve1", "aptupdate", None, &names),
+            ("aptupdate".to_owned(), "pve1".to_owned())
+        );
+
+        let listed = upid("pve1", 100, "qmdelsnapshot", "102");
+        let ours = upid("pve1", 200, "vzrollback", "104");
+        let tasks = vec![summary(&listed, Some(110), Some("OK"))];
+        let tracked = vec![tracked(&ours, Some(104), TaskOutcome::Running)];
+        let logs = HashMap::new();
+        let rows = merge_tasks(&[one(&tasks, &tracked, &logs)], &names, LIMIT);
+        let titles: Vec<(&str, &str)> = rows
+            .iter()
+            .map(|r| (r.kind.as_str(), r.target.as_str()))
+            .collect();
+        assert_eq!(
+            titles,
+            vec![("Roll back", "104"), ("Delete snapshot of", "db")]
+        );
+        assert_eq!(strip_text(&rows, 205), "Roll back 104 · 5s");
     }
 
     #[test]

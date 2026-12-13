@@ -1,9 +1,20 @@
 //! Opening SSH sessions for the UI, and turning their errors into text.
+//!
+//! Every session reaches SSH through an [`SshEnv`]: the known_hosts file it
+//! checks and writes, the ssh_config it resolves hosts against, and the
+//! connector that opens a connection. The app installs [`SshEnv::system`]
+//! as a GPUI global (see `Workspace::with_env`); tests install one over a
+//! temporary known_hosts and a fake connector, so they never read or write
+//! the user's `~/.ssh` and never reach the network.
 
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
 
+use gpui::App;
 use xorp_ssh::{
-    ExecOutput, HostSpec, PtyChannel, PublicKey, SshConnection, SshError, resolve_host,
+    ExecOutput, HostSpec, PtyChannel, PublicKey, SshConnection, SshError, replace_host_key,
+    resolve_host, trust_host_key,
 };
 use xorp_terminal::TermSize;
 
@@ -12,37 +23,170 @@ use crate::runtime;
 /// `SshConnection::connect_with`'s timeout error.
 const TIMED_OUT: &str = "connection timed out";
 
-fn home() -> Result<PathBuf, SshError> {
-    dirs::home_dir().ok_or_else(|| SshError::Config("no home directory".into()))
+/// A connect attempt, as a [`Connector`] returns it.
+pub type ConnectFuture = Pin<Box<dyn Future<Output = Result<SshConnection, SshError>> + Send>>;
+
+/// Opens an authenticated connection to a spec, checking its host key
+/// against the known_hosts file given. Runs on the tokio runtime.
+pub type Connector = Arc<dyn Fn(HostSpec, PathBuf) -> ConnectFuture + Send + Sync>;
+
+/// How the app's SSH sessions reach SSH: see the module docs. Cheap to
+/// clone.
+#[derive(Clone)]
+pub struct SshEnv {
+    /// `None` without a home directory: every connect then fails.
+    known_hosts: Option<PathBuf>,
+    ssh_config: Option<PathBuf>,
+    connector: Connector,
 }
 
-pub fn known_hosts_path() -> Result<PathBuf, SshError> {
-    Ok(home()?.join(".ssh").join("known_hosts"))
+impl gpui::Global for SshEnv {}
+
+impl SshEnv {
+    /// The user's `~/.ssh/known_hosts` and `~/.ssh/config`, and real
+    /// connections.
+    pub fn system() -> Self {
+        let ssh = dirs::home_dir().map(|home| home.join(".ssh"));
+        Self {
+            known_hosts: ssh.as_ref().map(|ssh| ssh.join("known_hosts")),
+            ssh_config: ssh.map(|ssh| ssh.join("config")),
+            connector: Arc::new(|spec, known_hosts| {
+                Box::pin(async move { SshConnection::connect(&spec, &known_hosts).await })
+            }),
+        }
+    }
+
+    /// Over `known_hosts`, resolving against `ssh_config` (`None`: no
+    /// config), connecting through `connector`.
+    pub fn new(known_hosts: PathBuf, ssh_config: Option<PathBuf>, connector: Connector) -> Self {
+        Self {
+            known_hosts: Some(known_hosts),
+            ssh_config,
+            connector,
+        }
+    }
+
+    /// The installed environment. Off tests, the system one if none was
+    /// installed; a test that forgot to install one panics rather than
+    /// touch the user's `~/.ssh`.
+    pub fn global(cx: &App) -> Self {
+        match cx.try_global::<Self>() {
+            Some(env) => env.clone(),
+            None if cfg!(test) => panic!("install an SshEnv: tests never use the user's ~/.ssh"),
+            None => Self::system(),
+        }
+    }
+
+    pub fn known_hosts(&self) -> Result<PathBuf, SshError> {
+        self.known_hosts
+            .clone()
+            .ok_or_else(|| SshError::Config("no home directory".into()))
+    }
+
+    /// Resolve `input` against the ssh_config.
+    pub fn resolve(&self, input: &str) -> Result<HostSpec, SshError> {
+        resolve_host(input, self.ssh_config.as_deref())
+    }
+
+    /// Connect to `spec` through the connector. Must run on tokio.
+    pub fn connect(&self, spec: &HostSpec) -> ConnectFuture {
+        match self.known_hosts() {
+            Ok(path) => (self.connector)(spec.clone(), path),
+            Err(e) => Box::pin(async move { Err(e) }),
+        }
+    }
 }
 
-/// Resolve `input` against `~/.ssh/config`.
-pub fn resolve(input: &str) -> Result<HostSpec, SshError> {
-    resolve_host(input, Some(&home()?.join(".ssh").join("config")))
-}
-
-async fn open(spec: HostSpec, size: TermSize) -> Result<PtyChannel, SshError> {
-    let connection = SshConnection::connect(&spec, &known_hosts_path()?).await?;
+async fn open(env: SshEnv, spec: HostSpec, size: TermSize) -> Result<PtyChannel, SshError> {
+    let connection = env.connect(&spec).await?;
     connection.open_pty(size, None).await
 }
 
 /// Connect and open a login shell PTY on the tokio runtime. Await the
 /// result from a GPUI task.
 pub fn spawn_open(
+    env: SshEnv,
     spec: HostSpec,
     size: TermSize,
 ) -> impl Future<Output = Result<PtyChannel, SshError>> {
-    on_tokio(open(spec, size))
+    on_tokio(open(env, spec, size))
+}
+
+/// Opens a login shell PTY on `connection`, on the tokio runtime.
+pub fn spawn_open_pty(
+    connection: SshConnection,
+    size: TermSize,
+) -> impl Future<Output = Result<PtyChannel, SshError>> {
+    on_tokio(async move { connection.open_pty(size, None).await })
 }
 
 /// Connect and authenticate on the tokio runtime, without opening a channel:
 /// the node probes tmux and opens its own. Await from a GPUI task.
-pub fn spawn_connect(spec: HostSpec) -> impl Future<Output = Result<SshConnection, SshError>> {
-    on_tokio(async move { SshConnection::connect(&spec, &known_hosts_path()?).await })
+pub fn spawn_connect(
+    env: SshEnv,
+    spec: HostSpec,
+) -> impl Future<Output = Result<SshConnection, SshError>> {
+    on_tokio(async move { env.connect(&spec).await })
+}
+
+/// A host key the user was asked about, and what accepting it writes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewHostKey {
+    /// Not in known_hosts: accepting appends it (`trust_host_key`).
+    Unknown(Box<PublicKey>),
+    /// Different from known_hosts' key, whose fingerprint the user was
+    /// shown as `old`: accepting replaces that entry (`replace_host_key`).
+    Changed { old: String, key: Box<PublicKey> },
+}
+
+/// Writes the accepted key to known_hosts on a blocking thread (both
+/// writers wait on a process lock and a file lock), then connects. A file
+/// changed underneath since the prompt comes back as the error the prompt
+/// needs again (`HostKeyChanged` with the new values, `UnknownHostKey`).
+async fn accept_and_connect(
+    env: SshEnv,
+    spec: HostSpec,
+    new: NewHostKey,
+) -> Result<SshConnection, SshError> {
+    let path = env.known_hosts()?;
+    let write_spec = spec.clone();
+    tokio::task::spawn_blocking(move || match &new {
+        NewHostKey::Unknown(key) => trust_host_key(&path, &write_spec, key),
+        NewHostKey::Changed { old, key } => replace_host_key(&path, &write_spec, old, key),
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(SshError::Protocol(format!(
+            "known_hosts write stopped: {e}"
+        )))
+    })?;
+    env.connect(&spec).await
+}
+
+/// On the tokio runtime: appends `key` (unknown until now) to known_hosts,
+/// then connects. Await from a GPUI task.
+pub fn trust_and_connect(
+    env: SshEnv,
+    spec: HostSpec,
+    key: Box<PublicKey>,
+) -> impl Future<Output = Result<SshConnection, SshError>> {
+    on_tokio(accept_and_connect(env, spec, NewHostKey::Unknown(key)))
+}
+
+/// On the tokio runtime: replaces the known_hosts entry whose fingerprint
+/// is `old` with `key` (`replace_host_key`), then connects. Await from a
+/// GPUI task.
+pub fn replace_and_connect(
+    env: SshEnv,
+    spec: HostSpec,
+    old: String,
+    key: Box<PublicKey>,
+) -> impl Future<Output = Result<SshConnection, SshError>> {
+    on_tokio(accept_and_connect(
+        env,
+        spec,
+        NewHostKey::Changed { old, key },
+    ))
 }
 
 /// Runs `command` on `connection` on the tokio runtime (bounded by `exec`'s
@@ -140,13 +284,14 @@ pub enum NodeOpen {
 }
 
 async fn open_node(
+    env: SshEnv,
     connection: Option<SshConnection>,
     spec: HostSpec,
     size: TermSize,
 ) -> Result<(SshConnection, NodeOpen), SshError> {
     let connection = match connection {
         Some(connection) if !connection.is_closed() => connection,
-        _ => SshConnection::connect(&spec, &known_hosts_path()?).await?,
+        _ => env.connect(&spec).await?,
     };
     let probe = connection.exec("tmux -V").await?;
     let support = parse_tmux_version(&String::from_utf8_lossy(&probe.stdout));
@@ -180,13 +325,14 @@ async fn bounded<T>(
 /// the control stream, or a login shell PTY of `size` when tmux is missing
 /// or too old. Returns the connection used.
 pub fn spawn_open_node(
+    env: SshEnv,
     connection: Option<SshConnection>,
     spec: HostSpec,
     size: TermSize,
 ) -> impl Future<Output = Result<(SshConnection, NodeOpen), SshError>> {
     on_tokio(bounded(
         OPEN_NODE_TIMEOUT,
-        open_node(connection, spec, size),
+        open_node(env, connection, spec, size),
     ))
 }
 
@@ -194,9 +340,18 @@ pub fn spawn_open_node(
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpenFailure {
     /// The host key is not in known_hosts: ask, with exactly this key. Only
-    /// `UnknownHostKey` lands here; a changed or revoked key never does.
+    /// `UnknownHostKey` lands here; a revoked key never asks.
     NeedsTrust {
         fingerprint: String,
+        key: Box<PublicKey>,
+    },
+    /// The host key differs from known_hosts': ask, showing the `old`
+    /// fingerprint on record and the `new` one presented; Trust replaces
+    /// the entry with exactly `key`.
+    NeedsReplace {
+        old: String,
+        new: String,
+        key_type: String,
         key: Box<PublicKey>,
     },
     /// Anything else, as text to show.
@@ -207,15 +362,27 @@ impl OpenFailure {
     pub fn from_error(e: SshError, host: &str) -> Self {
         match e {
             SshError::UnknownHostKey { fingerprint, key } => Self::NeedsTrust { fingerprint, key },
+            SshError::HostKeyChanged {
+                known_fingerprint,
+                presented_fingerprint,
+                key,
+                key_type,
+                ..
+            } => Self::NeedsReplace {
+                old: known_fingerprint,
+                new: presented_fingerprint,
+                key_type,
+                key,
+            },
             e => Self::Failed(error_message(&e, host)),
         }
     }
 }
 
 /// Why a node's own (re)connect failed, as its status text, and whether the
-/// host key needs the connect view: the node never prompts. An unknown key
-/// is only named here; a changed key keeps its full explanation, and the
-/// connect view refuses it again rather than accepting it.
+/// host key needs the connect view: the node never prompts. An unknown or
+/// changed key is only named here; Reconnect takes it to the connect view,
+/// whose prompt shows the fingerprints.
 pub fn node_failure(e: &SshError, host: &str) -> (String, bool) {
     match e {
         SshError::UnknownHostKey { .. } => (
@@ -232,20 +399,18 @@ pub fn node_failure(e: &SshError, host: &str) -> (String, bool) {
 pub fn error_message(e: &SshError, host: &str) -> String {
     match e {
         SshError::UnknownHostKey { fingerprint, .. } => host_key_prompt_message(host, fingerprint),
-        SshError::HostKeyChanged {
-            known_fingerprint,
-            presented_fingerprint,
-            line,
-        } => format!(
-            "The host key for {host} has changed and does not match known_hosts line {line}.\n\
-             Known key fingerprint: {known_fingerprint}\n\
-             Presented key fingerprint: {presented_fingerprint}\n\
-             If the change is expected, remove line {line} from ~/.ssh/known_hosts manually \
-             and connect again."
-        ),
+        // Only a user's connect shows the prompt with both fingerprints;
+        // anywhere else (a restored node) this says how to get there.
+        SshError::HostKeyChanged { .. } => {
+            format!("The host key for {host} has changed. Reconnect to review the new key.")
+        }
         SshError::HostKeyRevoked { fingerprint, line } => format!(
             "The host key for {host} ({fingerprint}) is marked @revoked at known_hosts \
              line {line}. Refusing to connect."
+        ),
+        SshError::HostKeyNotReplaceable { line } => format!(
+            "The old key for {host} comes from a wildcard or negated (!) entry in \
+             ~/.ssh/known_hosts (line {line}). Edit that line by hand."
         ),
         SshError::AuthFailed {
             user,
@@ -352,8 +517,14 @@ mod tests {
             known_fingerprint: "SHA256:old".into(),
             presented_fingerprint: "SHA256:new".into(),
             line: 3,
+            key: test_key(),
+            key_type: "ssh-ed25519".into(),
         };
         let (text, trust) = node_failure(&changed, "pve1");
+        assert_eq!(
+            text,
+            "The host key for pve1 has changed. Reconnect to review the new key."
+        );
         assert_eq!(text, error_message(&changed, "pve1"));
         assert!(
             trust,
@@ -446,28 +617,42 @@ mod tests {
                 assert_eq!(fingerprint, FP);
                 assert_eq!(presented, key);
             }
-            OpenFailure::Failed(msg) => panic!("expected a prompt, got {msg:?}"),
+            other => panic!("expected the unknown-key prompt, got {other:?}"),
         }
     }
 
     #[test]
-    fn changed_and_revoked_keys_never_reach_the_prompt() {
+    fn changed_key_needs_replace() {
+        let key = test_key();
         let changed = SshError::HostKeyChanged {
             known_fingerprint: FP.into(),
             presented_fingerprint: OTHER.into(),
             line: 7,
+            key: key.clone(),
+            key_type: "ssh-ed25519".into(),
         };
+        assert_eq!(
+            OpenFailure::from_error(changed, "pve1"),
+            OpenFailure::NeedsReplace {
+                old: FP.into(),
+                new: OTHER.into(),
+                key_type: "ssh-ed25519".into(),
+                key,
+            }
+        );
+    }
+
+    #[test]
+    fn revoked_keys_never_reach_the_prompt() {
         let revoked = SshError::HostKeyRevoked {
             fingerprint: FP.into(),
             line: 3,
         };
-        for e in [changed, revoked] {
-            let expected = error_message(&e, "pve1");
-            assert_eq!(
-                OpenFailure::from_error(e, "pve1"),
-                OpenFailure::Failed(expected)
-            );
-        }
+        let expected = error_message(&revoked, "pve1");
+        assert_eq!(
+            OpenFailure::from_error(revoked, "pve1"),
+            OpenFailure::Failed(expected)
+        );
     }
 
     #[test]
@@ -485,17 +670,30 @@ mod tests {
     }
 
     #[test]
-    fn changed_names_both_fingerprints_and_line() {
+    fn not_replaceable_uses_cannot_rewrite_copy() {
+        let e = SshError::HostKeyNotReplaceable { line: 4 };
+        assert_eq!(
+            error_message(&e, "pve1"),
+            "The old key for pve1 comes from a wildcard or negated (!) entry in \
+             ~/.ssh/known_hosts (line 4). Edit that line by hand."
+        );
+    }
+
+    #[test]
+    fn changed_says_reconnect_to_review_without_manual_edit() {
         let e = SshError::HostKeyChanged {
             known_fingerprint: FP.into(),
             presented_fingerprint: OTHER.into(),
             line: 7,
+            key: test_key(),
+            key_type: "ssh-ed25519".into(),
         };
         let msg = error_message(&e, "pve1");
-        assert!(msg.contains(FP) && msg.contains(OTHER), "{msg}");
-        assert!(msg.contains("line 7"), "{msg}");
-        assert!(msg.contains("remove line 7"), "{msg}");
-        assert!(msg.contains("manually"), "{msg}");
+        assert_eq!(
+            msg,
+            "The host key for pve1 has changed. Reconnect to review the new key."
+        );
+        assert!(!msg.contains("manually") && !msg.contains("remove line"));
     }
 
     #[test]
@@ -602,5 +800,72 @@ mod tests {
             error_message(&config, "pve1"),
             "SSH config error for pve1: bad port"
         );
+    }
+
+    /// A known_hosts over a temp dir and a connector that only counts its
+    /// calls and fails: nothing here reaches the network or `~/.ssh`.
+    fn fake_env(
+        dir: &tempfile::TempDir,
+        contents: &str,
+    ) -> (SshEnv, PathBuf, Arc<std::sync::atomic::AtomicUsize>) {
+        let path = dir.path().join("known_hosts");
+        std::fs::write(&path, contents).unwrap();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = calls.clone();
+        let connector: Connector = Arc::new(move |_, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Err(SshError::Protocol("fake connector".into())) })
+        });
+        (SshEnv::new(path.clone(), None, connector), path, calls)
+    }
+
+    const OLD_LINE: &str = "# keep me\npve1 ssh-ed25519 \
+        AAAAC3NzaC1lZDI1NTE5AAAAICU6C8ZV+/jYFUTdXVoG7KBf4RB5jzH0apaw52DN3wC6\n\
+        other ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICU6C8ZV+/jYFUTdXVoG7KBf4RB5jzH0apaw52DN3wC6\n";
+
+    fn block_on<T>(work: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(work)
+    }
+
+    #[test]
+    fn replace_and_connect_rewrites_only_this_host_then_connects() {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, path, calls) = fake_env(&dir, OLD_LINE);
+        let spec = env.resolve("pve1").unwrap();
+        let old_key = PublicKey::from_openssh(
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICU6C8ZV+/jYFUTdXVoG7KBf4RB5jzH0apaw52DN3wC6",
+        )
+        .unwrap();
+        let old = xorp_ssh::fingerprint(&old_key);
+        let result = block_on(replace_and_connect(env, spec, old, test_key()));
+        assert!(
+            matches!(&result, Err(SshError::Protocol(m)) if m == "fake connector"),
+            "connects after the write"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let new = test_key().to_openssh().unwrap();
+        assert!(
+            text.starts_with("# keep me\nother ssh-ed25519 "),
+            "{text:?}"
+        );
+        assert!(text.ends_with(&format!("pve1 {new}\n")), "{text:?}");
+    }
+
+    #[test]
+    fn replace_against_a_stale_fingerprint_writes_nothing_and_asks_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (env, path, calls) = fake_env(&dir, OLD_LINE);
+        let spec = env.resolve("pve1").unwrap();
+        let result = block_on(replace_and_connect(env, spec, FP.into(), test_key()));
+        match OpenFailure::from_error(result.err().expect("refused"), "pve1") {
+            OpenFailure::NeedsReplace { old, .. } => assert_ne!(old, FP),
+            other => panic!("expected the prompt again, got {other:?}"),
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), OLD_LINE);
     }
 }

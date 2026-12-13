@@ -24,7 +24,7 @@
 //! Enter, the disclosure triangle opens and closes, and a right click
 //! selects and emits `Menu` at the pointer.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::time::SystemTime;
 
@@ -48,6 +48,8 @@ use crate::tree::{
 };
 
 pub const ROW_HEIGHT: f32 = 24.;
+/// By a guest's row while it has an SSH session open.
+const SESSION_GLYPH: &str = ">_";
 const INDENT: f32 = 14.;
 const FILTER_HEIGHT: f32 = 34.;
 
@@ -81,13 +83,18 @@ pub struct Sidebar {
     shown: bool,
     scroll: UniformListScrollHandle,
     theme: TerminalTheme,
+    /// Guests with an SSH session open, by server: their rows' glyph.
+    sessions: HashMap<String, HashSet<u32>>,
     _observe: Subscription,
 }
 
+/// No sessions, for a server with none.
+static NO_SESSIONS: std::sync::LazyLock<HashSet<u32>> = std::sync::LazyLock::new(HashSet::new);
+
 impl EventEmitter<SidebarEvent> for Sidebar {}
 
-/// The tree's view of a server.
-pub fn tree_server(state: &ServerState) -> TreeServer<'_> {
+/// The tree's view of a server, `sessions` its guests with an SSH session.
+pub fn tree_server<'a>(state: &'a ServerState, sessions: &'a HashSet<u32>) -> TreeServer<'a> {
     TreeServer {
         id: &state.config.id,
         label: &state.config.label,
@@ -98,6 +105,7 @@ pub fn tree_server(state: &ServerState) -> TreeServer<'_> {
         error: state.error().map(|e| e.message()),
         last_update: state.last_ok.map(local_hh_mm),
         pending: &state.pending,
+        sessions,
     }
 }
 
@@ -150,6 +158,7 @@ impl Sidebar {
             shown: true,
             scroll: UniformListScrollHandle::new(),
             theme: TerminalTheme::default_dark(),
+            sessions: HashMap::new(),
             _observe: observe,
         };
         sidebar.refresh(cx);
@@ -192,10 +201,31 @@ impl Sidebar {
         }
     }
 
+    /// The guests with an SSH session open, by server: their rows show a
+    /// terminal glyph. Rebuilds the rows only if it changed.
+    pub fn set_sessions(
+        &mut self,
+        sessions: HashMap<String, HashSet<u32>>,
+        cx: &mut Context<Self>,
+    ) {
+        if sessions != self.sessions {
+            self.sessions = sessions;
+            if self.shown {
+                self.refresh(cx);
+            }
+        }
+    }
+
     /// Rebuilds the rows from the servers, keeping the selection by key.
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let servers = self.servers.read(cx);
-        let trees: Vec<TreeServer<'_>> = servers.iter().map(tree_server).collect();
+        let trees: Vec<TreeServer<'_>> = servers
+            .iter()
+            .map(|s| {
+                let sessions = self.sessions.get(&s.config.id).unwrap_or(&NO_SESSIONS);
+                tree_server(s, sessions)
+            })
+            .collect();
         seed_expanded(&trees, &mut self.expanded, &mut self.seen);
         let rows = flatten(&trees, &self.expanded, &self.filter);
         let old_selected = self.selected.clone();
@@ -480,6 +510,15 @@ impl Sidebar {
                             .when(row.depth == 0, |d| d.font_weight(FontWeight::MEDIUM))
                             .child(row.label.clone()),
                     )
+                    .when(row.session, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(10.))
+                                .text_color(detail_fg)
+                                .child(SESSION_GLYPH),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -515,7 +554,7 @@ impl Sidebar {
 }
 
 /// A plain text tooltip.
-struct Tooltip(SharedString);
+pub(crate) struct Tooltip(pub(crate) SharedString);
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -648,6 +687,7 @@ mod view_tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: Default::default(),
+            guests: Default::default(),
         };
         servers.update(&mut cx, |s, cx| s.add(config, Secret::new("s3cret"), cx));
         let rows = sidebar.read_with(&cx, |s, _| s.rows().to_vec());
@@ -695,6 +735,7 @@ mod view_tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: Default::default(),
+            guests: Default::default(),
         });
         settings.save(&path).unwrap();
         let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
@@ -756,6 +797,7 @@ mod view_tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: Default::default(),
+            guests: Default::default(),
         });
         settings.save(&path).unwrap();
         // No secret stored: it never connects anywhere.

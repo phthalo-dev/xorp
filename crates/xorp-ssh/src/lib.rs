@@ -9,7 +9,9 @@ pub mod known_hosts;
 pub use channel::{ExecOutput, PtyChannel, PtyEvent};
 pub use connection::{ConnectOptions, SshConnection};
 pub use error::SshError;
-pub use host::{AgentSource, HostSpec, resolve_host};
-pub use known_hosts::{HostKeyStatus, check_host_key, fingerprint, trust_host_key};
-/// The host key type carried by `SshError::UnknownHostKey`.
+pub use host::{AgentSource, HostSpec, parse_input, resolve_host};
+pub use known_hosts::{
+    HostKeyStatus, check_host_key, fingerprint, replace_host_key, trust_host_key,
+};
+/// The host key type carried by `SshError::UnknownHostKey` and `HostKeyChanged`.
 pub use russh::keys::PublicKey;

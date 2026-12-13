@@ -32,6 +32,13 @@
 //! [`NodeSession::waiting`] for its SSH address, which its server's data
 //! gives; [`NodeSession::set_address`] then opens it like a restored node
 //! (and later points it at a new address, reconnecting).
+//!
+//! A guest's session ([`NodeOrigin::Guest`]) is labelled with the guest's
+//! name and opens at a list of addresses ([`NodeSession::set_guest_hosts`]):
+//! when one can't be reached (refused, timed out, unreachable:
+//! [`falls_through`]) the next is tried, once each, with the failover text
+//! as its status. An auth or host-key failure never moves on; a refused
+//! login offers "Change user…" ([`NodeSession::change_user_offered`]).
 
 use std::collections::{HashMap, HashSet};
 
@@ -44,12 +51,13 @@ use xorp_tmux::{
     resize_pane, select_pane, split_window,
 };
 
+use crate::guest_addr::falls_through;
 use crate::plain_shell::PlainShell;
-use crate::session::{self, NodeOpen, error_message, node_failure, plain_hint};
+use crate::session::{self, NodeOpen, SshEnv, error_message, node_failure, plain_hint};
 use crate::terminal::pump::{Batch, run_pump, yield_to_ui};
 use crate::terminal::{INITIAL_SIZE, PaneIo, TerminalPane, TmuxSink};
-use crate::tree_shell::NodeOrigin;
 use crate::tree_shell::host_key;
+use crate::tree_shell::{GuestHost, NodeOrigin, failover_text};
 
 pub use crate::session::{TmuxSupport, parse_tmux_version};
 
@@ -519,6 +527,17 @@ pub struct NodeSession {
     /// The last open failed on the host key: only the connect view may
     /// confirm it.
     needs_trust: bool,
+    /// A guest's name, its label (see [`NodeSession::set_name`]).
+    name: Option<String>,
+    /// A guest's address being tried now, as the status names it.
+    addr: String,
+    /// A guest's addresses still to try should this one be unreachable.
+    fallbacks: Vec<GuestHost>,
+    /// What the status says while connecting instead of "Connecting to …":
+    /// the failover text.
+    note: Option<String>,
+    /// The last open was refused at login.
+    auth_failed: bool,
     mirror: Mirror,
     panes: HashMap<PaneId, Entity<TerminalPane>>,
     plain: Option<Entity<PlainShell>>,
@@ -563,9 +582,95 @@ impl NodeSession {
         node
     }
 
-    /// The tab label: a tree node's Proxmox name, else the host as typed.
-    pub fn label(&self) -> &str {
-        self.origin.label()
+    /// A guest's session with no address to try yet: [`NodeState::Waiting`]
+    /// with `reason`, labelled `name`, until
+    /// [`NodeSession::set_guest_hosts`].
+    pub fn guest_waiting(origin: NodeOrigin, name: String, reason: String) -> Self {
+        let mut node = Self::waiting(origin, reason);
+        node.name = Some(name);
+        node
+    }
+
+    /// The tab label: a guest's name, a tree node's Proxmox name, else the
+    /// host as typed.
+    pub fn label(&self) -> String {
+        match &self.name {
+            Some(name) => name.clone(),
+            None => self.origin.label().into_owned(),
+        }
+    }
+
+    /// A guest's name changed (a rename): its new label.
+    pub fn set_name(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.name.as_ref() != Some(&name) {
+            self.name = Some(name);
+            cx.notify();
+        }
+    }
+
+    /// Its server was removed with a shell open: an SSH-only node at its
+    /// current address from now on, labelled by it.
+    pub fn become_ssh(&mut self, host: String) {
+        self.origin = NodeOrigin::Ssh { host };
+        self.name = None;
+        self.fallbacks.clear();
+    }
+
+    /// A guest's session with nothing to connect to now (its addresses
+    /// are unknown): [`NodeState::Waiting`] with `reason`. Not while it is
+    /// connecting or has a shell.
+    pub fn wait_for_address(&mut self, reason: String, cx: &mut Context<Self>) {
+        if matches!(self.state, NodeState::Waiting { .. }) {
+            self.set_waiting_reason(reason, cx);
+        } else if self.state.can_reconnect() {
+            self.fallbacks.clear();
+            self.note = None;
+            self.needs_trust = false;
+            self.set_state(NodeState::Waiting { reason }, cx);
+        }
+    }
+
+    /// The status text while connecting, if not the plain "Connecting to
+    /// …": the failover text.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
+    }
+
+    /// The last open was refused at login: the status offers "Change
+    /// user…".
+    pub fn change_user_offered(&self) -> bool {
+        self.auth_failed && self.state.can_reconnect()
+    }
+
+    /// Opens a guest's session at `hosts[0]`, moving on to the next one
+    /// only while each can't be reached (see the module docs). As
+    /// [`NodeSession::set_address`] otherwise: never prompts for a host key,
+    /// and the same address only reconnects a dead attach. Nothing for an
+    /// empty list.
+    pub fn set_guest_hosts(
+        &mut self,
+        mut hosts: Vec<GuestHost>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if hosts.is_empty() {
+            return;
+        }
+        let first = hosts.remove(0);
+        self.fallbacks = hosts;
+        self.addr = first.addr;
+        self.note = None;
+        self.auth_failed = false;
+        self.set_address(first.host, window, cx);
+    }
+
+    /// A waiting guest session that can't get an address (its query was
+    /// refused): it stops waiting, [`NodeState::Disconnected`] with
+    /// `reason`. Reconnect waits and asks again. Nothing unless waiting.
+    pub fn stop_waiting(&mut self, reason: String, cx: &mut Context<Self>) {
+        if matches!(self.state, NodeState::Waiting { .. }) {
+            self.set_state(NodeState::Disconnected { reason }, cx);
+        }
     }
 
     /// A waiting node's new status text.
@@ -599,7 +704,7 @@ impl NodeSession {
     fn new(origin: NodeOrigin, spec: Option<HostSpec>, connection: Option<SshConnection>) -> Self {
         let host = match &origin {
             NodeOrigin::Ssh { host } => host.clone(),
-            NodeOrigin::Tree { .. } => String::new(),
+            NodeOrigin::Tree { .. } | NodeOrigin::Guest { .. } => String::new(),
         };
         Self {
             origin,
@@ -608,6 +713,11 @@ impl NodeSession {
             spec,
             connection,
             needs_trust: false,
+            name: None,
+            addr: String::new(),
+            fallbacks: Vec::new(),
+            note: None,
+            auth_failed: false,
             mirror: Mirror::default(),
             panes: HashMap::new(),
             plain: None,
@@ -739,7 +849,8 @@ impl NodeSession {
         // host is resolved again: a fixed ~/.ssh/config takes effect on
         // Reconnect. If it no longer resolves, the last good spec is used.
         let live = self.connection.as_ref().is_some_and(|c| !c.is_closed());
-        let spec = match spec_for_open(live, self.spec.as_ref(), || session::resolve(&self.host)) {
+        let env = SshEnv::global(cx);
+        let spec = match spec_for_open(live, self.spec.as_ref(), || env.resolve(&self.host)) {
             Ok(spec) => {
                 self.spec = Some(spec.clone());
                 spec
@@ -751,11 +862,22 @@ impl NodeSession {
             }
         };
         self.set_state(NodeState::Connecting, cx);
-        let opening = session::spawn_open_node(self.connection.clone(), spec.clone(), INITIAL_SIZE);
+        let opening =
+            session::spawn_open_node(env, self.connection.clone(), spec.clone(), INITIAL_SIZE);
         self._opening = Some(cx.spawn_in(window, async move |this, cx| {
             let result = opening.await;
             let _ = this.update_in(cx, |node, window, cx| {
                 node._opening = None;
+                if let Err(e) = &result
+                    && falls_through(e)
+                    && !node.fallbacks.is_empty()
+                {
+                    node.fall_through(window, cx);
+                    return;
+                }
+                node.note = None;
+                node.fallbacks.clear();
+                node.auth_failed = matches!(&result, Err(xorp_ssh::SshError::AuthFailed { .. }));
                 match result {
                     Ok((connection, open)) => {
                         node.connection = Some(connection);
@@ -774,6 +896,18 @@ impl NodeSession {
                 }
             });
         }));
+    }
+
+    /// The address being tried couldn't be reached: the next one, saying
+    /// so.
+    fn fall_through(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = self.fallbacks.remove(0);
+        self.note = Some(failover_text(&self.addr, &next.addr));
+        self.addr = next.addr;
+        self.host = next.host;
+        self.spec = None;
+        self.connection = None;
+        self.open(window, cx);
     }
 
     fn open_plain(

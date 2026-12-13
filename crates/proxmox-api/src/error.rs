@@ -1,4 +1,5 @@
 //! Errors from the API client, with the exact text the UI shows.
+use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::model::ParseError;
@@ -25,6 +26,14 @@ pub enum ApiError {
         status: u16,
         reason: String,
     },
+    /// HTTP 400 whose JSON body has per-field `errors`. `reason` is
+    /// Proxmox's summary (e.g. `Parameter verification failed.`); `fields`
+    /// maps a parameter name to what is wrong with it.
+    Invalid {
+        host: String,
+        reason: String,
+        fields: BTreeMap<String, String>,
+    },
     /// A success status whose body could not be parsed.
     Parse { host: String, error: ParseError },
 }
@@ -38,6 +47,7 @@ impl ApiError {
             | ApiError::Timeout { host }
             | ApiError::Connect { host, .. }
             | ApiError::Http { host, .. }
+            | ApiError::Invalid { host, .. }
             | ApiError::Parse { host, .. } => host,
         }
     }
@@ -82,6 +92,7 @@ impl ApiError {
                     format!("{host} answered HTTP {status}: {reason}")
                 }
             }
+            ApiError::Invalid { reason, .. } => reason.clone(),
             // Not in the copy table.
             ApiError::Parse { host, error } => {
                 format!("Couldn't read the answer from {host}: {error}")

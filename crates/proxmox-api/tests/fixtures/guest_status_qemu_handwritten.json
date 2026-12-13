@@ -1,0 +1,1 @@
+{"data":{"status":"running","qmpstatus":"running","name":"web01","vmid":101,"uptime":86412,"cpu":0.0213,"cpus":4,"mem":2147483648,"maxmem":4294967296,"disk":0,"maxdisk":34359738368,"netin":123456789,"netout":98765432,"agent":1,"pid":2345,"ha":{"managed":0}}}

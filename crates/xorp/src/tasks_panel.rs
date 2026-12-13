@@ -342,7 +342,8 @@ impl TasksPanel {
                             .clone()
                             .map(|l| cell(90.).text_color(muted).child(l)),
                     )
-                    .child(cell(90.).child(row.kind.clone()))
+                    // Wide enough for "Delete snapshot of".
+                    .child(cell(120.).child(row.kind.clone()))
                     .child(
                         div()
                             .flex_1()
@@ -509,6 +510,7 @@ mod view_tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: Default::default(),
+            guests: Default::default(),
         });
         settings.save(&path).unwrap();
         let mut cx = TestAppContext::single();

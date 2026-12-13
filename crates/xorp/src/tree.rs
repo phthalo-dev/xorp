@@ -67,6 +67,8 @@ pub struct Row {
     pub expandable: bool,
     pub expanded: bool,
     pub dimmed: bool,
+    /// A guest with an SSH session open: the row shows a terminal glyph.
+    pub session: bool,
 }
 
 /// One server as the tree needs it.
@@ -88,6 +90,8 @@ pub struct TreeServer<'a> {
     pub last_update: Option<String>,
     /// VMIDs with a power action in flight (`ServerState.pending`).
     pub pending: &'a HashSet<u32>,
+    /// VMIDs with an SSH session open (the workspace's guest sessions).
+    pub sessions: &'a HashSet<u32>,
 }
 
 pub const CONNECTING_TEXT: &str = "Connecting…";
@@ -204,6 +208,7 @@ fn row(
         expandable: false,
         expanded: false,
         dimmed,
+        session: false,
     }
 }
 
@@ -238,7 +243,7 @@ fn node_items(server: &TreeServer<'_>, dimmed: bool) -> Vec<Item> {
             let mut children: Vec<Item> = parts
                 .guests
                 .iter()
-                .filter_map(|g| guest_item(sid, g, server.pending, dimmed))
+                .filter_map(|g| guest_item(sid, g, server, dimmed))
                 .collect();
             let storage: Vec<Item> = parts
                 .storage
@@ -325,7 +330,7 @@ pub fn guest_label(vmid: u32, name: Option<&str>) -> String {
     }
 }
 
-fn guest_item(server: &str, r: &Resource, pending: &HashSet<u32>, dimmed: bool) -> Option<Item> {
+fn guest_item(server: &str, r: &Resource, tree: &TreeServer<'_>, dimmed: bool) -> Option<Item> {
     let Resource::Guest {
         kind,
         vmid,
@@ -338,7 +343,7 @@ fn guest_item(server: &str, r: &Resource, pending: &HashSet<u32>, dimmed: bool) 
         return None;
     };
     let label = guest_label(*vmid, name.as_deref());
-    let status = if pending.contains(vmid) {
+    let status = if tree.pending.contains(vmid) {
         RowStatus::Pending
     } else {
         match status.as_str() {
@@ -361,8 +366,10 @@ fn guest_item(server: &str, r: &Resource, pending: &HashSet<u32>, dimmed: bool) 
         server: server.to_owned(),
         vmid: *vmid,
     };
+    let mut row = row(key, 2, &label, detail, status, dimmed || *template);
+    row.session = tree.sessions.contains(vmid);
     Some(Item {
-        row: row(key, 2, &label, detail, status, dimmed || *template),
+        row,
         text: label,
         children: Vec::new(),
     })
@@ -606,7 +613,33 @@ mod tests {
             error: None,
             last_update: Some("09:41".into()),
             pending,
+            sessions: Box::leak(Box::default()),
         }
+    }
+
+    #[test]
+    fn guest_row_shows_session_glyph() {
+        let res = lab();
+        let none = HashSet::new();
+        let open = HashSet::from([101]);
+        let servers = [TreeServer {
+            sessions: &open,
+            ..server(&res, &none)
+        }];
+        let rows = flatten(&servers, &all_expanded(&servers), "");
+        let with: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.session)
+            .map(|r| r.label.as_str())
+            .collect();
+        assert_eq!(with, ["101 mail"], "only that guest's row");
+        // Another server's sessions don't mark this one's rows.
+        let plain = [server(&res, &none)];
+        assert!(
+            flatten(&plain, &all_expanded(&plain), "")
+                .iter()
+                .all(|r| !r.session)
+        );
     }
 
     fn all_expanded(servers: &[TreeServer<'_>]) -> HashSet<RowKey> {

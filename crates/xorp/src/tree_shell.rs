@@ -1,8 +1,8 @@
 //! Opening shells from the resource tree, pure: which SSH address a node is
 //! reached at ([`ssh_address`]), what a node session is ([`NodeOrigin`]),
 //! what Enter on a row does ([`primary_action`]), when a restored node that
-//! waits for its server opens ([`wait_step`]), which saved nodes come back
-//! ([`restore_list`]), what a node's queued containers do as its connect
+//! waits for its server opens ([`wait_step`]), which saved nodes and detail
+//! tabs come back ([`restore_list`]), what a node's queued containers do as its connect
 //! ends ([`queued_step`]), what removing a server does to the open nodes
 //! ([`removal_plan`]) and when "Start and enter" enters ([`start_finished`]).
 
@@ -47,14 +47,21 @@ pub enum NodeOrigin {
     Ssh { host: String },
     /// A node of a configured server: its id and the Proxmox node name.
     Tree { server: String, node: String },
+    /// An SSH session to a guest of a configured server, reached at an
+    /// address resolved as it connects ([`guest_hosts`]).
+    Guest { server: String, vmid: u32 },
 }
 
 impl NodeOrigin {
-    /// The tab label: the Proxmox node name, or the host as typed.
-    pub fn label(&self) -> &str {
+    /// The tab label: the Proxmox node name, or the host as typed. A
+    /// guest's label is its name, which only the server's data knows: the
+    /// session holds it ([`crate::node::NodeSession::label`]); here it is
+    /// [`guest_name`]'s fallback, the VMID's text, so never empty.
+    pub fn label(&self) -> std::borrow::Cow<'_, str> {
         match self {
-            NodeOrigin::Ssh { host } => host,
-            NodeOrigin::Tree { node, .. } => node,
+            NodeOrigin::Ssh { host } => host.as_str().into(),
+            NodeOrigin::Tree { node, .. } => node.as_str().into(),
+            NodeOrigin::Guest { vmid, .. } => guest_name(None, *vmid).into(),
         }
     }
 
@@ -66,8 +73,14 @@ impl NodeOrigin {
                 host_key(a) == host_key(b)
             }
             (NodeOrigin::Tree { server, node }, other) => other.is_tree(server, node),
+            (NodeOrigin::Guest { server, vmid }, other) => other.is_guest(server, *vmid),
             _ => false,
         }
+    }
+
+    /// The SSH session to guest `vmid` of server `server`.
+    pub fn is_guest(&self, server: &str, vmid: u32) -> bool {
+        matches!(self, NodeOrigin::Guest { server: s, vmid: v } if s == server && *v == vmid)
     }
 
     /// The tree node `node` of server `server`.
@@ -82,18 +95,77 @@ impl NodeOrigin {
                 server: server.clone(),
                 node: node.clone(),
             },
-        }
-    }
-
-    pub fn from_open_node(entry: &OpenNode) -> NodeOrigin {
-        match entry {
-            OpenNode::Ssh(host) => NodeOrigin::Ssh { host: host.clone() },
-            OpenNode::Tree { server, node } => NodeOrigin::Tree {
+            NodeOrigin::Guest { server, vmid } => OpenNode::Guest {
                 server: server.clone(),
-                node: node.clone(),
+                guest: *vmid,
             },
         }
     }
+
+    /// The origin a saved entry reopens as. A detail tab is no node
+    /// session: see [`Restored`].
+    pub fn from_open_node(entry: &OpenNode) -> Option<NodeOrigin> {
+        match entry {
+            OpenNode::Ssh(host) => Some(NodeOrigin::Ssh { host: host.clone() }),
+            OpenNode::Tree { server, node } => Some(NodeOrigin::Tree {
+                server: server.clone(),
+                node: node.clone(),
+            }),
+            OpenNode::Guest { server, guest } => Some(NodeOrigin::Guest {
+                server: server.clone(),
+                vmid: *guest,
+            }),
+            OpenNode::Detail { .. } => None,
+        }
+    }
+}
+
+/// A guest's name as a session is labelled: its name, else its VMID.
+pub fn guest_name(name: Option<&str>, vmid: u32) -> String {
+    match name.map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => vmid.to_string(),
+    }
+}
+
+/// A guest session's status text while it has no address to try.
+pub fn guest_waiting_text(name: &str) -> String {
+    format!("Waiting for an address for {name}…")
+}
+
+/// A guest session's status as it moves on from an address it couldn't
+/// reach.
+pub fn failover_text(addr: &str, next: &str) -> String {
+    format!("Couldn't reach {addr}, trying {next}…")
+}
+
+/// The status action a guest session offers once its login was refused.
+pub const CHANGE_USER: &str = "Change user…";
+
+/// The button and refusal text for SSH to a guest that isn't running.
+pub const START_GUEST_FIRST: &str = "Start the guest first.";
+
+/// One address to try for a guest session, and the SSH host input that
+/// reaches it there as the guest's user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestHost {
+    /// As the status shows it: the address, or the override as typed.
+    pub addr: String,
+    /// `{user}@{addr}`: the user given in the input wins over ssh_config's
+    /// `User`, as `ssh user@host` does.
+    pub host: String,
+}
+
+/// The host inputs for `candidates` ([`crate::guest_addr::ssh_candidates`]'s
+/// answer), in order, logging in as `user`.
+pub fn guest_hosts(user: &str, candidates: &[String]) -> Vec<GuestHost> {
+    candidates
+        .iter()
+        .map(|addr| GuestHost {
+            addr: addr.clone(),
+            host: format!("{user}@{addr}"),
+        })
+        .collect()
 }
 
 /// A restored tree node's status text until its address is known.
@@ -189,15 +261,10 @@ impl<'a> GuestInfo<'a> {
 pub enum Primary {
     /// Open or focus the node's shell.
     Shell { server: String, node: String },
-    /// A new tmux window running `pct enter` on the container's node.
-    Enter {
-        server: String,
-        node: String,
-        container: Container,
-    },
-    /// The row's action menu (a VM, a template, a container that isn't
-    /// running: its menu has "Start and enter" first when stopped).
-    Menu,
+    /// Open or focus the guest's detail tab: any guest, VM or container,
+    /// running or not, templates too. (A running container's `pct enter`
+    /// is its menu's Shell (pct enter) now.)
+    Detail { server: String, vmid: u32 },
     /// Nothing here (a server toggles in the sidebar; storage; a guest
     /// that is gone).
     Nothing,
@@ -210,47 +277,68 @@ pub fn primary_action(key: &RowKey, guest: Option<GuestInfo<'_>>) -> Primary {
             server: server.clone(),
             node: node.clone(),
         },
-        (RowKey::Guest { server, .. }, Some(g))
-            if g.kind == GuestKind::Lxc && !g.template && g.status == "running" =>
-        {
-            Primary::Enter {
-                server: server.clone(),
-                node: g.node.to_owned(),
-                container: g.container(),
-            }
-        }
-        (RowKey::Guest { .. }, Some(_)) => Primary::Menu,
+        (RowKey::Guest { server, vmid }, Some(_)) => Primary::Detail {
+            server: server.clone(),
+            vmid: *vmid,
+        },
         _ => Primary::Nothing,
     }
 }
 
-/// The saved open nodes that come back: tree nodes of a server that was
-/// removed are dropped.
-pub fn restorable(saved: &[OpenNode], server_exists: impl Fn(&str) -> bool) -> Vec<NodeOrigin> {
+/// A saved entry that comes back on launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Restored {
+    /// A node session.
+    Node(NodeOrigin),
+    /// A guest's detail tab; it waits for its server's data.
+    Detail { server: String, vmid: u32 },
+}
+
+impl Restored {
+    /// The entry it saves as.
+    pub fn open_node(&self) -> OpenNode {
+        match self {
+            Restored::Node(origin) => origin.open_node(),
+            Restored::Detail { server, vmid } => OpenNode::Detail {
+                server: server.clone(),
+                detail: *vmid,
+            },
+        }
+    }
+}
+
+/// The saved open nodes, guest sessions and detail tabs that come back, in
+/// order: those of a server that was removed are dropped.
+pub fn restorable(saved: &[OpenNode], server_exists: impl Fn(&str) -> bool) -> Vec<Restored> {
     saved
         .iter()
-        .filter(|entry| match entry {
-            OpenNode::Ssh(_) => true,
-            OpenNode::Tree { server, .. } => server_exists(server),
+        .filter_map(|entry| match entry {
+            OpenNode::Ssh(_) => NodeOrigin::from_open_node(entry).map(Restored::Node),
+            OpenNode::Tree { server, .. } | OpenNode::Guest { server, .. }
+                if server_exists(server) =>
+            {
+                NodeOrigin::from_open_node(entry).map(Restored::Node)
+            }
+            OpenNode::Detail { server, detail } if server_exists(server) => {
+                Some(Restored::Detail {
+                    server: server.clone(),
+                    vmid: *detail,
+                })
+            }
+            OpenNode::Tree { .. } | OpenNode::Detail { .. } | OpenNode::Guest { .. } => None,
         })
-        .map(NodeOrigin::from_open_node)
         .collect()
 }
 
-/// The open nodes to bring back on launch from `saved`, in order: a host
-/// listed twice (a hand-edited file) once, and tree nodes only of servers
-/// in that same file's `servers`.
-pub fn restore_list(saved: &Settings) -> Vec<NodeOrigin> {
+/// The open nodes and detail tabs to bring back on launch from `saved`, in
+/// order: a host listed twice (a hand-edited file) once, and tree nodes and
+/// detail tabs only of servers in that same file's `servers`.
+pub fn restore_list(saved: &Settings) -> Vec<Restored> {
     let mut deduped = Settings::default();
     deduped.set_open_nodes(&saved.open_nodes);
     restorable(&deduped.open_nodes, |id| {
         saved.servers.iter().any(|s| s.id == id)
     })
-}
-
-/// The open nodes to save, in tab order.
-pub fn open_nodes<'a>(origins: impl IntoIterator<Item = &'a NodeOrigin>) -> Vec<OpenNode> {
-    origins.into_iter().map(NodeOrigin::open_node).collect()
 }
 
 /// The running-or-not LXC containers of `node`, as the tree lists them
@@ -312,11 +400,12 @@ pub fn prompt_cancelled<'a>(
 pub enum Removal {
     /// Not one of the server's nodes.
     Keep,
-    /// One of its tree nodes with no shell yet (waiting for an address):
-    /// closed.
+    /// One of its tree nodes or guest sessions with no shell yet (waiting
+    /// for an address): closed.
     Close,
-    /// One of its tree nodes with a shell: stays open, as an SSH-only node
-    /// at this address (its current one), so no shell is killed.
+    /// One of its tree nodes or guest sessions with a shell: stays open, as
+    /// an SSH-only node at this address (its current one), so no shell is
+    /// killed.
     Ssh(String),
 }
 
@@ -329,7 +418,9 @@ pub fn removal_plan<'a>(
     nodes
         .into_iter()
         .map(|(origin, state, host)| match origin {
-            NodeOrigin::Tree { server: s, .. } if s == server => {
+            NodeOrigin::Tree { server: s, .. } | NodeOrigin::Guest { server: s, .. }
+                if s == server =>
+            {
                 if matches!(state, NodeState::Waiting { .. }) || host.trim().is_empty() {
                     Removal::Close
                 } else {
@@ -413,6 +504,7 @@ mod tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: BTreeMap::new(),
+            guests: Default::default(),
         }
     }
 
@@ -492,7 +584,10 @@ mod tests {
         assert!(!ssh("pve1").is_tree("s1", "pve1"));
 
         for origin in [tree("s1", "pve1"), ssh("pve1")] {
-            assert_eq!(NodeOrigin::from_open_node(&origin.open_node()), origin);
+            assert_eq!(
+                NodeOrigin::from_open_node(&origin.open_node()),
+                Some(origin)
+            );
         }
         assert_eq!(
             tree("s1", "pve1").open_node(),
@@ -553,6 +648,8 @@ mod tests {
         }
     }
 
+    /// M3's Enter on a running container ran `pct enter`; in M4 Enter on
+    /// any guest opens its detail tab (`pct enter` is a menu item now).
     #[test]
     fn container_primary_action() {
         let key = RowKey::Guest {
@@ -560,38 +657,24 @@ mod tests {
             vmid: 101,
         };
         let primary = |g| primary_action(&key, Some(g));
-        assert_eq!(
-            primary(guest(GuestKind::Lxc, "running", false)),
-            Primary::Enter {
-                server: "s1".into(),
-                node: "pve2".into(),
-                container: Container {
-                    vmid: 101,
-                    status: "running".into(),
-                    name: "web".into()
-                }
-            }
-        );
-        assert_eq!(
-            primary(guest(GuestKind::Lxc, "stopped", false)),
-            Primary::Menu
-        );
-        assert_eq!(
-            primary(guest(GuestKind::Lxc, "paused", false)),
-            Primary::Menu
-        );
-        assert_eq!(
-            primary(guest(GuestKind::Lxc, "running", true)),
-            Primary::Menu
-        );
-        assert_eq!(
-            primary(guest(GuestKind::Qemu, "running", false)),
-            Primary::Menu
-        );
-        assert_eq!(
-            primary(guest(GuestKind::Qemu, "stopped", true)),
-            Primary::Menu
-        );
+        let detail = Primary::Detail {
+            server: "s1".into(),
+            vmid: 101,
+        };
+        for (kind, status, template) in [
+            (GuestKind::Lxc, "running", false),
+            (GuestKind::Lxc, "stopped", false),
+            (GuestKind::Lxc, "paused", false),
+            (GuestKind::Lxc, "running", true),
+            (GuestKind::Qemu, "running", false),
+            (GuestKind::Qemu, "stopped", true),
+        ] {
+            assert_eq!(
+                primary(guest(kind, status, template)),
+                detail,
+                "{kind:?} {status} {template}"
+            );
+        }
         assert_eq!(primary_action(&key, None), Primary::Nothing, "gone");
 
         let node = RowKey::Node {
@@ -622,6 +705,152 @@ mod tests {
         assert_eq!(primary_action(&group, None), Primary::Nothing);
     }
 
+    /// Enter opens the detail tab of a running container, a stopped VM and
+    /// a template alike.
+    #[test]
+    fn enter_on_any_guest_opens_detail() {
+        let key = RowKey::Guest {
+            server: "s1".into(),
+            vmid: 101,
+        };
+        let detail = Primary::Detail {
+            server: "s1".into(),
+            vmid: 101,
+        };
+        let running_ct = guest(GuestKind::Lxc, "running", false);
+        let stopped_vm = guest(GuestKind::Qemu, "stopped", false);
+        let template = guest(GuestKind::Qemu, "stopped", true);
+        for g in [running_ct, stopped_vm, template] {
+            assert_eq!(primary_action(&key, Some(g)), detail, "{g:?}");
+        }
+    }
+
+    /// Detail entries come back in order with the nodes; one of a removed
+    /// server is dropped; guest sessions are skipped (Task 8).
+    #[test]
+    fn restorable_brings_detail_tabs_back() {
+        let saved = [
+            OpenNode::Ssh("pve1".into()),
+            OpenNode::Detail {
+                server: "s1".into(),
+                detail: 101,
+            },
+            OpenNode::Detail {
+                server: "gone".into(),
+                detail: 102,
+            },
+            OpenNode::Guest {
+                server: "s1".into(),
+                guest: 103,
+            },
+            tree("s1", "pve1").open_node(),
+        ];
+        let restored = restorable(&saved, |id| id == "s1");
+        assert_eq!(
+            restored,
+            vec![
+                Restored::Node(ssh("pve1")),
+                Restored::Detail {
+                    server: "s1".into(),
+                    vmid: 101
+                },
+                Restored::Node(guest_origin("s1", 103)),
+                Restored::Node(tree("s1", "pve1")),
+            ]
+        );
+        assert_eq!(restored[1].open_node(), saved[1]);
+        assert_eq!(restored[2].open_node(), saved[3]);
+    }
+
+    fn guest_origin(server: &str, vmid: u32) -> NodeOrigin {
+        NodeOrigin::Guest {
+            server: server.into(),
+            vmid,
+        }
+    }
+
+    /// A guest session is its own kind: never the same as a tree node or
+    /// an SSH host, saved as a guest entry, restored only while its server
+    /// exists, and closed or kept as an SSH node when the server goes.
+    #[test]
+    fn guest_origin_identity_and_restore() {
+        let g = guest_origin("s1", 101);
+        assert_eq!(g.label(), "101", "the name lives in the session");
+        assert!(g.same_session(&guest_origin("s1", 101)));
+        assert!(!g.same_session(&guest_origin("s1", 102)));
+        assert!(!g.same_session(&guest_origin("s2", 101)));
+        for other in [tree("s1", "pve1"), tree("s1", "101"), ssh("101"), ssh("s1")] {
+            assert!(!g.same_session(&other), "{other:?}");
+            assert!(!other.same_session(&g), "{other:?}");
+        }
+        assert!(g.is_guest("s1", 101));
+        assert!(!tree("s1", "pve1").is_guest("s1", 101));
+        assert_eq!(
+            g.open_node(),
+            OpenNode::Guest {
+                server: "s1".into(),
+                guest: 101
+            }
+        );
+        assert_eq!(NodeOrigin::from_open_node(&g.open_node()), Some(g.clone()));
+        let saved = [g.open_node(), guest_origin("gone", 7).open_node()];
+        assert_eq!(
+            restorable(&saved, |id| id == "s1"),
+            vec![Restored::Node(g.clone())]
+        );
+
+        let waiting = NodeState::Waiting {
+            reason: guest_waiting_text("web"),
+        };
+        let attached = NodeState::Attached;
+        let other = guest_origin("s2", 101);
+        let nodes = [
+            (&g, &attached, "root@10.0.0.5"),
+            (&g, &waiting, ""),
+            (&other, &attached, "root@10.0.0.6"),
+        ];
+        assert_eq!(
+            removal_plan(nodes, "s1"),
+            vec![
+                Removal::Ssh("root@10.0.0.5".into()),
+                Removal::Close,
+                Removal::Keep
+            ]
+        );
+    }
+
+    #[test]
+    fn guest_copy_and_hosts() {
+        assert_eq!(guest_name(Some("web"), 101), "web");
+        assert_eq!(guest_name(Some(" "), 101), "101");
+        assert_eq!(guest_name(None, 101), "101");
+        assert_eq!(guest_waiting_text("web"), "Waiting for an address for web…");
+        assert_eq!(
+            failover_text("100.101.2.3", "192.168.1.40"),
+            "Couldn't reach 100.101.2.3, trying 192.168.1.40…"
+        );
+        assert_eq!(CHANGE_USER, "Change user…");
+        assert_eq!(START_GUEST_FIRST, "Start the guest first.");
+        let hosts = guest_hosts(
+            "root",
+            &["100.101.2.3".into(), "2001:db8::40".into(), "h:2222".into()],
+        );
+        assert_eq!(
+            hosts.iter().map(|h| h.host.as_str()).collect::<Vec<_>>(),
+            ["root@100.101.2.3", "root@2001:db8::40", "root@h:2222"]
+        );
+        assert_eq!(hosts[1].addr, "2001:db8::40");
+        // The input's user wins; a bare IPv6 address parses as a host.
+        for (h, (user, host, port)) in hosts.iter().zip([
+            ("root", "100.101.2.3", None),
+            ("root", "2001:db8::40", None),
+            ("root", "h", Some(2222)),
+        ]) {
+            let (u, parsed, p) = xorp_ssh::parse_input(&h.host).unwrap();
+            assert_eq!((u.as_deref(), parsed.as_str(), p), (Some(user), host, port));
+        }
+    }
+
     #[test]
     fn open_nodes_save_tree_entries() {
         let dir = tempfile::tempdir().unwrap();
@@ -632,7 +861,7 @@ mod tests {
             tree("gone", "pve9"),
             ssh("pve2"),
         ];
-        let saved = open_nodes(&origins);
+        let saved: Vec<OpenNode> = origins.iter().map(NodeOrigin::open_node).collect();
         assert_eq!(
             saved,
             vec![
@@ -656,9 +885,16 @@ mod tests {
 
         // Restore: the removed server's node is dropped, the rest in order.
         let restored = restorable(&loaded.open_nodes, |id| id == "s1");
-        assert_eq!(restored, vec![ssh("pve1"), tree("s1", "pve1"), ssh("pve2")]);
+        assert_eq!(
+            restored,
+            vec![
+                Restored::Node(ssh("pve1")),
+                Restored::Node(tree("s1", "pve1")),
+                Restored::Node(ssh("pve2"))
+            ]
+        );
         // Saving what was restored keeps the tree entry.
-        assert_eq!(open_nodes(&restored)[1], tree("s1", "pve1").open_node());
+        assert_eq!(restored[1].open_node(), tree("s1", "pve1").open_node());
     }
 
     fn lxc(vmid: u32, node: &str, status: &str, template: bool) -> Resource {
@@ -952,11 +1188,14 @@ mod tests {
         ];
         assert_eq!(
             restore_list(&saved),
-            vec![ssh("pve1"), tree("s1", "pve1")],
+            vec![
+                Restored::Node(ssh("pve1")),
+                Restored::Node(tree("s1", "pve1"))
+            ],
             "the removed server's node and the repeated host are dropped"
         );
         saved.servers.clear();
-        assert_eq!(restore_list(&saved), vec![ssh("pve1")]);
+        assert_eq!(restore_list(&saved), vec![Restored::Node(ssh("pve1"))]);
     }
 
     /// Deferred minor (f): the tree's containers are read straight from
