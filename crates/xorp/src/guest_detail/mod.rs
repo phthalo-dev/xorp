@@ -1,7 +1,8 @@
 //! A guest's detail tab: its data layer ([`data`]) and its view ([`view`]).
 
 pub mod data;
+pub mod summary;
 pub mod view;
 
 pub use data::{DetailClock, DetailData, DetailEvent, DetailKind};
-pub use view::{GuestDetail, Section};
+pub use view::{GuestDetail, GuestDetailEvent, Section};

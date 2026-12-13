@@ -38,6 +38,7 @@ use crate::tree_shell::host_key;
 pub const TOKEN_HELP: &str = "\
 Create an API token in Proxmox under Datacenter → Permissions → API Tokens.
 Viewing needs PVEAuditor on /. Power actions need PVEVMUser (or VM.PowerMgmt) on /vms.
+For config and snapshots: PVEVMAdmin on /vms (or VM.Config.*, VM.Snapshot, VM.Snapshot.Rollback).
 With Privilege Separation on, the token needs its own ACL entries: it doesn't get the user's.";
 
 pub const DEFAULT_PORT: u16 = 8006;
@@ -817,6 +818,13 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+
+    #[test]
+    fn help_names_config_and_snapshot_permissions() {
+        assert!(TOKEN_HELP.lines().any(|l| l
+            == "For config and snapshots: PVEVMAdmin on /vms (or VM.Config.*, VM.Snapshot, \
+                VM.Snapshot.Rollback)."));
+    }
 
     fn fields() -> FormFields {
         FormFields {

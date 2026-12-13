@@ -335,7 +335,6 @@ impl Settings {
                 OpenNode::Tree { server, node } => seen_tree
                     .insert((server.clone(), node.clone()))
                     .then(|| n.clone()),
-                // Restored by Tasks 7 and 8; kept as saved until then.
                 OpenNode::Guest { server, guest } => seen_guest
                     .insert((server.clone(), *guest))
                     .then(|| n.clone()),

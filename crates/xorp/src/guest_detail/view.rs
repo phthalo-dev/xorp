@@ -13,12 +13,13 @@
 //! The view re-renders when its [`DetailData`] notifies, or when its
 //! server's data changes (a rename).
 
+use std::net::IpAddr;
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, Window,
-    div, prelude::FluentBuilder, px,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, prelude::FluentBuilder, px,
 };
 use proxmox_api::GuestKind;
 
@@ -93,15 +94,30 @@ pub fn updated_text(at: SystemTime) -> String {
     format!("Updated {}", local_hh_mm(at))
 }
 
+/// What the tab asks of the workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuestDetailEvent {
+    /// SSH to the guest; at this address first, if one was clicked.
+    Ssh(Option<IpAddr>),
+    /// "Log in as {user}…".
+    LoginAs,
+    /// "Set SSH address…".
+    SetAddress,
+}
+
 /// One guest's detail tab.
 pub struct GuestDetail {
-    data: Entity<DetailData>,
-    servers: Entity<Servers>,
+    pub(super) data: Entity<DetailData>,
+    pub(super) servers: Entity<Servers>,
     section: Section,
     /// Each section has been shown since the tab opened.
     shown: [bool; 3],
     focus_handle: FocusHandle,
-    theme: TerminalTheme,
+    pub(super) theme: TerminalTheme,
+    /// Summary lists every address, hidden ones too.
+    pub(super) show_all: bool,
+    /// The address just copied, said so until the task clears it.
+    pub(super) copied: Option<(IpAddr, Task<()>)>,
     _data_observe: Subscription,
     _servers_events: Subscription,
 }
@@ -120,6 +136,9 @@ impl GuestDetail {
         });
         let mut shown = [false; 3];
         shown[Section::Summary.index()] = true;
+        // Summary, shown first, lists the config's static addresses when
+        // there are no live ones.
+        data.update(cx, |d, cx| d.want(DetailKind::Config, cx));
         GuestDetail {
             data,
             servers,
@@ -127,6 +146,8 @@ impl GuestDetail {
             shown,
             focus_handle: cx.focus_handle(),
             theme: TerminalTheme::default_dark(),
+            show_all: false,
+            copied: None,
             _data_observe: data_observe,
             _servers_events: servers_events,
         }
@@ -234,11 +255,11 @@ impl GuestDetail {
             .into_any_element()
     }
 
-    /// The shown section's body. Tasks 8–10 replace these placeholders with
-    /// the Summary, Config and Snapshots sections.
-    pub fn section_body(&self, _window: &mut Window, _cx: &mut Context<Self>) -> AnyElement {
+    /// The shown section's body. Tasks 9 and 10 replace the Config and
+    /// Snapshots placeholders.
+    pub fn section_body(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let text = match self.section {
-            Section::Summary => "Summary",
+            Section::Summary => return self.summary_body(cx),
             Section::Config => "Config",
             Section::Snapshots => "Snapshots",
         };
@@ -266,6 +287,8 @@ impl GuestDetail {
             .into_any_element()
     }
 }
+
+impl EventEmitter<GuestDetailEvent> for GuestDetail {}
 
 impl Focusable for GuestDetail {
     fn focus_handle(&self, _: &App) -> FocusHandle {

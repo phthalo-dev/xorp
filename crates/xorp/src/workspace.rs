@@ -44,6 +44,16 @@
 //! the active one's data polls, and none while the window is hidden. They
 //! have no panes: ⌘D, ⌘⇧D, ⌘⌥arrows, ⌘T and ⌘R do nothing there.
 //!
+//! SSH to a guest (its menu item, its Summary's button or an address's
+//! SSH) opens or focuses the guest's own session ([`NodeOrigin::Guest`],
+//! labelled with its name, its tree row marked while open). Its address is
+//! resolved as it connects: the override, else the address clicked (this
+//! connect only, never saved), else the detail tab's ranked addresses, or
+//! one status, addresses and config fetch when there is no tab; with none
+//! it waits. A network failure moves on to the next address; an auth
+//! failure offers "Change user…". It logs in as the guest's user (root by
+//! default), and is saved and restored like a tree node.
+//!
 //! The open nodes' host inputs are saved (`Settings::open_nodes`, in tab
 //! order) whenever a node is added or closed, never on quit, and reopened
 //! on launch: each restored node shows its status tab ("Connecting to …")
@@ -68,7 +78,8 @@
 //! and dragging a divider sends `resize-pane`; the picture changes only when
 //! tmux reports the new layout.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -94,8 +105,9 @@ use crate::connect_view::{
     AlreadyOpen, ConnectView, OnConnected, SwitchToAddServer, TrustCancelled,
 };
 use crate::container_picker::{Container, ContainerPicker, PickerEvent};
+use crate::guest_addr::{AddrState, GuestAddr, addr_state, config_addrs, ssh_candidates};
 use crate::guest_detail::view::detail_label;
-use crate::guest_detail::{DetailData, GuestDetail};
+use crate::guest_detail::{DetailData, GuestDetail, GuestDetailEvent};
 use crate::host_key_prompt::{HostKeyPrompt, PromptEvent};
 use crate::keymap::{
     AddServer as AddServerAction, CancelConnect, ClosePane, ContainerShell, FocusDown, FocusLeft,
@@ -124,9 +136,11 @@ use crate::terminal::{CellMetrics, TerminalPane, cell_metrics, size_for_bounds};
 use crate::theme::TerminalTheme;
 use crate::tree::RowKey;
 use crate::tree_shell::{
-    GuestInfo, NodeOrigin, Primary, QueueStep, Removal, Restored, StartWait, WaitStep,
-    forget_waits, no_address_text, primary_action, prompt_cancelled, queued_step, removal_plan,
-    restore_list, start_begun, start_finished, tree_containers, wait_step, waiting_text,
+    CHANGE_USER, GuestHost, GuestInfo, NodeOrigin, Primary, QueueStep, Removal, Restored,
+    START_GUEST_FIRST, StartWait, WaitStep, forget_waits, guest_hosts, guest_name,
+    guest_waiting_text, no_address_text, primary_action, prompt_cancelled, queued_step,
+    removal_plan, restore_list, start_begun, start_finished, tree_containers, wait_step,
+    waiting_text,
 };
 use crate::window_view::{
     Direction, ResizeThrottle, cell_bounds, closest_pane, divider_rect, drag_to_cells, neighbor,
@@ -149,6 +163,9 @@ const INACTIVE_VEIL_ALPHA: f32 = 0.25;
 const SIDEBAR_HANDLE_WIDTH: f32 = 6.;
 /// How long a notice (a failed ⌘T or ⌘D, a failed power action) stays up.
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
+/// A waiting guest session without its detail tab's addresses asks the
+/// server for them at most this often (a user's SSH asks at once).
+const GUEST_FETCH_EVERY: Duration = Duration::from_secs(10);
 
 pub use crate::tree_shell::host_key;
 
@@ -185,6 +202,8 @@ struct DetailEntry {
     view: Entity<GuestDetail>,
     /// Its dot and staleness dim the tab: re-render on its changes.
     _observe: Subscription,
+    /// Its SSH, "Log in as…" and "Set SSH address…".
+    _events: Subscription,
 }
 
 impl DetailEntry {
@@ -236,6 +255,14 @@ enum Overlay {
         node: String,
         _events: Subscription,
     },
+    /// Guest `vmid`'s "Log in as…" (`user`) or "Set SSH address…".
+    GuestSsh {
+        view: Entity<SshAddressForm>,
+        server: String,
+        vmid: u32,
+        user: bool,
+        _events: Subscription,
+    },
 }
 
 impl Overlay {
@@ -243,7 +270,9 @@ impl Overlay {
         match self {
             Overlay::Connect { view, .. } => view.clone().into(),
             Overlay::AddServer { view, .. } => view.clone().into(),
-            Overlay::SshAddress { view, .. } => view.clone().into(),
+            Overlay::SshAddress { view, .. } | Overlay::GuestSsh { view, .. } => {
+                view.clone().into()
+            }
         }
     }
 
@@ -252,6 +281,8 @@ impl Overlay {
             Overlay::Connect { .. } => OVERLAY_HEIGHT,
             Overlay::AddServer { .. } => ADD_SERVER_HEIGHT,
             Overlay::SshAddress { .. } => SSH_ADDRESS_HEIGHT,
+            // Room for a refused address's line.
+            Overlay::GuestSsh { .. } => SSH_ADDRESS_HEIGHT + 24.,
         }
     }
 }
@@ -326,6 +357,43 @@ pub struct Workspace {
     /// one again (each retry hits it) isn't told twice. Forgotten once the
     /// server polls fine.
     cert_notified: HashMap<String, CertProblem>,
+    /// Each guest's one-shot address fetch (its SSH session has no detail
+    /// tab's addresses to go by): when it was sent, and the request while
+    /// in flight.
+    guest_fetches: HashMap<(String, u32), GuestFetch>,
+}
+
+/// A guest's one-shot status, addresses and config fetch.
+struct GuestFetch {
+    sent: Instant,
+    task: Option<Task<()>>,
+}
+
+/// What a one-shot fetch found: the guest's kind, status, live addresses
+/// and config entries.
+type Fetched = (
+    proxmox_api::GuestKind,
+    Option<proxmox_api::GuestStatus>,
+    Option<Result<Vec<proxmox_api::GuestInterface>, ()>>,
+    Option<proxmox_api::GuestConfig>,
+);
+
+/// The addresses SSH may try, ranked, from what a fetch found: none for a
+/// guest that isn't running (its config's addresses can't answer).
+fn fetched_ranked(fetched: &Fetched) -> Vec<GuestAddr> {
+    let (kind, status, live, config) = fetched;
+    if status.as_ref().is_none_or(|s| s.status != "running") {
+        return Vec::new();
+    }
+    let config = config
+        .as_ref()
+        .map(|c| config_addrs(*kind, &c.entries))
+        .unwrap_or_default();
+    let agent = status.as_ref().is_some_and(|s| s.agent);
+    match addr_state(*kind, true, agent, live.as_ref(), &config) {
+        AddrState::Addrs(addrs) => addrs,
+        _ => Vec::new(),
+    }
 }
 
 /// The window notice for server `label` refusing its certificate, saying
@@ -486,6 +554,7 @@ impl Workspace {
             settings_path,
             sidebar_drag: None,
             cert_notified: HashMap::new(),
+            guest_fetches: HashMap::new(),
         };
         ws.sync_sidebar(cx);
         // A hidden window (minimised, fully covered) polls no detail tab.
@@ -549,6 +618,14 @@ impl Workspace {
                     }
                     // Waits for its server's data; opens without a
                     // host key prompt, like an SSH node restored.
+                    // Waits for its addresses; opens without a host key
+                    // prompt.
+                    NodeOrigin::Guest { server, vmid } => {
+                        let name = servers.read(cx).guest_name(server, *vmid);
+                        let name = guest_name(name.as_deref(), *vmid);
+                        let reason = guest_waiting_text(&name);
+                        cx.new(|_| NodeSession::guest_waiting(origin, name, reason))
+                    }
                     NodeOrigin::Tree { server, .. } => {
                         let label = servers
                             .read(cx)
@@ -829,17 +906,418 @@ impl Workspace {
         self.focus_active(true, window, cx);
     }
 
-    /// SSH to guest (its menu item). For now it opens or focuses the
-    /// guest's detail tab; Task 8 replaces this with the guest SSH session.
-    fn ssh_to_guest(
+    // ---- guest sessions ----
+
+    /// The SSH session to guest `vmid` of server `server`.
+    fn guest_index(&self, server: &str, vmid: u32, cx: &App) -> Option<usize> {
+        self.nodes
+            .iter()
+            .position(|e| e.node.read(cx).origin.is_guest(server, vmid))
+    }
+
+    /// SSH to the guest (its menu item, its Summary): focuses its session,
+    /// opening it first if it isn't open. The address: its override, else
+    /// `clicked` (for this connect only: never saved), else its ranked
+    /// addresses, falling through to the next on a network failure. The
+    /// user: its "Log in as…", else root. A guest that isn't running is
+    /// refused.
+    pub fn ssh_to_guest(
         &mut self,
         server: &str,
         vmid: u32,
+        clicked: Option<IpAddr>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // TODO(Task 8): open the guest SSH session instead of this stub.
-        self.open_detail(server, vmid, window, cx);
+        let (running, name) = {
+            let servers = self.servers.read(cx);
+            let Some(state) = servers.state(server) else {
+                self.show_window_notice("That server was removed.".to_owned(), cx);
+                return;
+            };
+            let info = GuestInfo::find(&state.resources, vmid);
+            let tab = self.details.iter().find(|d| d.is(server, vmid));
+            let running = match tab {
+                Some(d) => d.data.read(cx).running(),
+                None => info.is_some_and(|g| g.status == "running"),
+            };
+            (running, guest_name(info.and_then(|g| g.name), vmid))
+        };
+        if !running {
+            self.show_window_notice(START_GUEST_FIRST.to_owned(), cx);
+            return;
+        }
+        if let Some(index) = self.guest_index(server, vmid, cx) {
+            let session = self.nodes[index].node.read(cx);
+            let idle =
+                session.state.can_reconnect() || matches!(session.state, NodeState::Waiting { .. });
+            if session.needs_trust() {
+                self.reconnect_node(index, window, cx);
+            } else if idle {
+                self.nodes[index].prompt_trust = true;
+                self.connect_guest(index, clicked, true, window, cx);
+            }
+            self.show_node(index, window, cx);
+            return;
+        }
+        let origin = NodeOrigin::Guest {
+            server: server.to_owned(),
+            vmid,
+        };
+        let reason = guest_waiting_text(&name);
+        let session = cx.new(|_| NodeSession::guest_waiting(origin, name, reason));
+        self.push_node(session, true, window, cx);
+        let index = self.nodes.len() - 1;
+        self.rebuild(Some, window, cx);
+        self.show_node(index, window, cx);
+        self.save_open_nodes(cx);
+        self.connect_guest(index, clicked, true, window, cx);
+    }
+
+    /// The hosts to try for guest `vmid` now, from its override or its
+    /// detail tab's addresses, as its user; empty when neither gives one.
+    fn guest_hosts_now(
+        &self,
+        server: &str,
+        vmid: u32,
+        clicked: Option<IpAddr>,
+        ranked: Option<&[GuestAddr]>,
+        cx: &App,
+    ) -> Vec<GuestHost> {
+        let Some(state) = self.servers.read(cx).state(server) else {
+            return Vec::new();
+        };
+        let address = state
+            .config
+            .guests
+            .get(&vmid)
+            .and_then(|g| g.address.as_deref());
+        let tab = || {
+            self.details
+                .iter()
+                .find(|d| d.is(server, vmid))
+                .map(|d| match d.data.read(cx).addrs() {
+                    AddrState::Addrs(addrs) => addrs,
+                    _ => Vec::new(),
+                })
+                .unwrap_or_default()
+        };
+        let ranked = ranked.map_or_else(tab, <[GuestAddr]>::to_vec);
+        // A clicked address with nothing else known is still somewhere to
+        // go.
+        let candidates = ssh_candidates(address, clicked, &ranked);
+        guest_hosts(state.config.guest_user(vmid), &candidates)
+    }
+
+    /// Opens guest session `index` at its addresses known now; with none,
+    /// it waits and the server is asked for them (at once if `now`, else
+    /// at most every [`GUEST_FETCH_EVERY`]).
+    fn connect_guest(
+        &mut self,
+        index: usize,
+        clicked: Option<IpAddr>,
+        now: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = self.nodes[index].node.clone();
+        let NodeOrigin::Guest { server, vmid } = session.read(cx).origin.clone() else {
+            return;
+        };
+        let hosts = self.guest_hosts_now(&server, vmid, clicked, None, cx);
+        if hosts.is_empty() {
+            let name = session.read(cx).label();
+            session.update(cx, |n, cx| {
+                n.wait_for_address(guest_waiting_text(&name), cx)
+            });
+            self.fetch_guest(&server, vmid, clicked, now, window, cx);
+        } else {
+            session.update(cx, |n, cx| n.set_guest_hosts(hosts, window, cx));
+        }
+    }
+
+    /// One status, addresses and config request for guest `vmid`, on
+    /// tokio, for its waiting session; none while one is in flight, or
+    /// (unless `now`) one was sent in the last [`GUEST_FETCH_EVERY`]. Needs
+    /// the server's client and the guest's node.
+    fn fetch_guest(
+        &mut self,
+        server: &str,
+        vmid: u32,
+        clicked: Option<IpAddr>,
+        now: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (server.to_owned(), vmid);
+        let at = cx.background_executor().now();
+        if let Some(fetch) = self.guest_fetches.get(&key)
+            && (fetch.task.is_some() || (!now && at < fetch.sent + GUEST_FETCH_EVERY))
+        {
+            return;
+        }
+        let target = {
+            let servers = self.servers.read(cx);
+            let guest = servers
+                .state(server)
+                .and_then(|s| GuestInfo::find(&s.resources, vmid))
+                .map(|g| (g.kind, g.node.to_owned()));
+            servers.client_for(server).zip(guest)
+        };
+        let Some(((client, _), (kind, node))) = target else {
+            return;
+        };
+        let work = servers::on_tokio(async move {
+            let status = client.guest_status(&node, kind, vmid).await.ok();
+            let running = status.as_ref().is_some_and(|s| s.status == "running");
+            let agent = status.as_ref().is_some_and(|s| s.agent);
+            let live = if running && (kind == proxmox_api::GuestKind::Lxc || agent) {
+                Some(
+                    client
+                        .guest_interfaces(&node, kind, vmid)
+                        .await
+                        .map_err(|_| ()),
+                )
+            } else {
+                None
+            };
+            let config = client.guest_config(&node, kind, vmid).await.ok();
+            (kind, status, live, config)
+        });
+        let server_id = server.to_owned();
+        let task = cx.spawn_in(window, async move |ws, cx| {
+            let fetched = work.await;
+            let _ = ws.update_in(cx, |ws, window, cx| {
+                ws.guest_fetched(&server_id, vmid, clicked, fetched, window, cx)
+            });
+        });
+        self.guest_fetches.insert(
+            key,
+            GuestFetch {
+                sent: at,
+                task: Some(task),
+            },
+        );
+    }
+
+    /// A one-shot fetch answered: guest `vmid`'s session, if it still
+    /// waits, opens at what it found.
+    fn guest_fetched(
+        &mut self,
+        server: &str,
+        vmid: u32,
+        clicked: Option<IpAddr>,
+        fetched: Option<Fetched>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(fetch) = self.guest_fetches.get_mut(&(server.to_owned(), vmid)) {
+            fetch.task = None;
+        }
+        let Some(index) = self.guest_index(server, vmid, cx) else {
+            return;
+        };
+        let session = self.nodes[index].node.clone();
+        if !matches!(session.read(cx).state, NodeState::Waiting { .. }) {
+            return;
+        }
+        let ranked = fetched.as_ref().map(fetched_ranked).unwrap_or_default();
+        let hosts = self.guest_hosts_now(server, vmid, clicked, Some(&ranked), cx);
+        if !hosts.is_empty() {
+            session.update(cx, |n, cx| n.set_guest_hosts(hosts, window, cx));
+        }
+    }
+
+    /// Opens the waiting guest sessions (of server `server`, or all) whose
+    /// addresses are known now, asking the server for them otherwise; each
+    /// is labelled with its guest's current name. One whose server was
+    /// removed is closed.
+    fn resolve_waiting_guests(
+        &mut self,
+        server: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut removed = Vec::new();
+        for index in 0..self.nodes.len() {
+            let session = self.nodes[index].node.clone();
+            let (origin, waiting) = {
+                let n = session.read(cx);
+                (
+                    n.origin.clone(),
+                    matches!(n.state, NodeState::Waiting { .. }),
+                )
+            };
+            let NodeOrigin::Guest { server: id, vmid } = &origin else {
+                continue;
+            };
+            if server.is_some_and(|s| s != id) {
+                continue;
+            }
+            let Some((name, listed_running)) = self.servers.read(cx).state(id).map(|s| {
+                let guest = GuestInfo::find(&s.resources, *vmid);
+                let running = guest.is_some_and(|g| g.status == "running");
+                (guest_name(guest.and_then(|g| g.name), *vmid), running)
+            }) else {
+                if waiting {
+                    removed.push(index);
+                }
+                continue;
+            };
+            session.update(cx, |n, cx| n.set_name(name.clone(), cx));
+            if !waiting {
+                continue;
+            }
+            session.update(cx, |n, cx| {
+                n.set_waiting_reason(guest_waiting_text(&name), cx)
+            });
+            // A stopped guest is waited for until it runs.
+            let running = match self.details.iter().find(|d| d.is(id, *vmid)) {
+                Some(d) => d.data.read(cx).running(),
+                None => listed_running,
+            };
+            if running {
+                self.connect_guest(index, None, false, window, cx);
+            }
+        }
+        for index in removed.into_iter().rev() {
+            self.remove_node(index, window, cx);
+        }
+    }
+
+    /// The tree's session glyphs: the guests with an SSH session open.
+    fn sync_guest_sessions(&self, cx: &mut Context<Self>) {
+        let mut sessions: HashMap<String, HashSet<u32>> = HashMap::new();
+        for entry in &self.nodes {
+            if let NodeOrigin::Guest { server, vmid } = &entry.node.read(cx).origin {
+                sessions.entry(server.clone()).or_default().insert(*vmid);
+            }
+        }
+        self.sidebar
+            .update(cx, |s, cx| s.set_sessions(sessions, cx));
+    }
+
+    /// A guest detail tab's request.
+    fn on_detail_event(
+        &mut self,
+        view: &Entity<GuestDetail>,
+        event: &GuestDetailEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((server, vmid)) = self
+            .details
+            .iter()
+            .find(|d| d.view == *view)
+            .map(|d| (d.server.clone(), d.vmid))
+        else {
+            return;
+        };
+        match event {
+            GuestDetailEvent::Ssh(clicked) => {
+                self.ssh_to_guest(&server, vmid, *clicked, window, cx)
+            }
+            GuestDetailEvent::LoginAs => self.open_guest_form(&server, vmid, true, window, cx),
+            GuestDetailEvent::SetAddress => self.open_guest_form(&server, vmid, false, window, cx),
+        }
+    }
+
+    /// "Change user…" on guest session `index`: its "Log in as…" form.
+    fn change_user(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let origin = match self.nodes.get(index) {
+            Some(entry) => entry.node.read(cx).origin.clone(),
+            None => return,
+        };
+        if let NodeOrigin::Guest { server, vmid } = origin {
+            self.open_guest_form(&server, vmid, true, window, cx);
+        }
+    }
+
+    /// Guest `vmid`'s "Log in as…" (`user`) or "Set SSH address…" form.
+    fn open_guest_form(
+        &mut self,
+        server: &str,
+        vmid: u32,
+        user: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        let (name, current) = {
+            let servers = self.servers.read(cx);
+            let Some(state) = servers.state(server) else {
+                return;
+            };
+            let guest = state.config.guests.get(&vmid);
+            let current = match user {
+                true => guest.and_then(|g| g.user.clone()),
+                false => guest.and_then(|g| g.address.clone()),
+            };
+            let name = GuestInfo::find(&state.resources, vmid).and_then(|g| g.name);
+            (guest_name(name, vmid), current)
+        };
+        let view = cx.new(|cx| match user {
+            true => SshAddressForm::guest_user(&name, current.as_deref(), window, cx),
+            false => SshAddressForm::guest_address(&name, current.as_deref(), window, cx),
+        });
+        let events = cx.subscribe_in(&view, window, Self::on_guest_form_event);
+        self.picker = None;
+        self.menu = None;
+        self.overlay = Some(Overlay::GuestSsh {
+            view,
+            server: server.to_owned(),
+            vmid,
+            user,
+            _events: events,
+        });
+        self.last_target = None;
+        cx.notify();
+    }
+
+    /// Saves the guest's user or address; its session, if open and not
+    /// live, connects again with it.
+    fn on_guest_form_event(
+        &mut self,
+        _: &Entity<SshAddressForm>,
+        event: &SshAddressEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Overlay::GuestSsh {
+            server, vmid, user, ..
+        }) = &self.overlay
+        else {
+            return;
+        };
+        let (server, vmid, user) = (server.clone(), *vmid, *user);
+        self.close_overlay(window, cx);
+        let SshAddressEvent::Save(value) = event else {
+            return;
+        };
+        let Some(mut settings) = self
+            .servers
+            .read(cx)
+            .state(&server)
+            .map(|s| s.config.guests.get(&vmid).cloned().unwrap_or_default())
+        else {
+            return;
+        };
+        match user {
+            true => settings.user = value.clone(),
+            false => settings.address = value.clone(),
+        }
+        self.servers.update(cx, |s, cx| {
+            s.set_guest_settings(&server, vmid, settings, cx)
+        });
+        if let Some(index) = self.guest_index(&server, vmid, cx) {
+            let state = self.nodes[index].node.read(cx).state.clone();
+            if state.can_reconnect() || matches!(state, NodeState::Waiting { .. }) {
+                self.nodes[index].prompt_trust = true;
+                self.connect_guest(index, None, true, window, cx);
+            }
+        }
     }
 
     /// Adds guest `vmid`'s detail tab after the others, hidden. Its kind
@@ -863,13 +1341,20 @@ impl Workspace {
         let data =
             cx.new(|cx| DetailData::new(servers.clone(), server.clone(), vmid, kind, node, cx));
         let view = cx.new(|cx| GuestDetail::new(servers, data.clone(), cx));
-        let observe = cx.observe_in(&data, window, |_, _, _, cx| cx.notify());
+        // Its addresses may be what a waiting guest session waits for.
+        let id = server.clone();
+        let observe = cx.observe_in(&data, window, move |ws, _, window, cx| {
+            ws.resolve_waiting_guests(Some(&id), window, cx);
+            cx.notify();
+        });
+        let events = cx.subscribe_in(&view, window, Self::on_detail_event);
         self.details.push(DetailEntry {
             server,
             vmid,
             data,
             view,
             _observe: observe,
+            _events: events,
         });
         self.slots.push(Slot::Detail);
     }
@@ -947,6 +1432,7 @@ impl Workspace {
         for index in removed.into_iter().rev() {
             self.remove_node(index, window, cx);
         }
+        self.resolve_waiting_guests(server, window, cx);
     }
 
     /// "Set SSH address…" for tree node `node` of server `server`.
@@ -1188,7 +1674,7 @@ impl Workspace {
                 self.open_detail(server, *vmid, window, cx)
             }
             (MenuItem::SshToGuest, RowKey::Guest { server, vmid }) => {
-                self.ssh_to_guest(server, *vmid, window, cx)
+                self.ssh_to_guest(server, *vmid, None, window, cx)
             }
             // M3's Enter on a running container.
             (MenuItem::PctEnter, RowKey::Guest { server, vmid }) => {
@@ -1506,7 +1992,7 @@ impl Workspace {
             if let Removal::Ssh(host) = step {
                 let host = host.clone();
                 entry.node.update(cx, |n, cx| {
-                    n.origin = NodeOrigin::Ssh { host };
+                    n.become_ssh(host);
                     cx.notify();
                 });
             }
@@ -1518,6 +2004,7 @@ impl Workspace {
         for index in closed.into_iter().rev() {
             self.remove_node(index, window, cx);
         }
+        self.sync_guest_sessions(cx);
         // Its guests' detail tabs close with it.
         let details: Vec<usize> = (0..self.details.len())
             .filter(|&i| self.details[i].server == server)
@@ -1713,6 +2200,7 @@ impl Workspace {
             _observe: observe,
             _plain_events: None,
         });
+        self.sync_guest_sessions(cx);
     }
 
     /// The server registry, for the views that show or act on servers.
@@ -1777,6 +2265,7 @@ impl Workspace {
         if let Some(at) = slot_position(&self.slots, Slot::Node, index) {
             self.slots.remove(at);
         }
+        self.sync_guest_sessions(cx);
         self.save_open_nodes(cx);
         self.drag = None;
         // Its node numbers may have shifted.
@@ -2285,7 +2774,7 @@ impl Workspace {
                     .map(|s| tree_containers(&s.resources, node))
                     .unwrap_or_default(),
             ),
-            NodeOrigin::Ssh { .. } => None,
+            NodeOrigin::Ssh { .. } | NodeOrigin::Guest { .. } => None,
         };
         let message = self.picker_blocked(node, cx);
         let view = cx.new(|cx| match (message, tree, connection) {
@@ -2576,6 +3065,13 @@ impl Workspace {
         if session.needs_trust() {
             let host = session.host.clone();
             self.open_connect(Some(&host), window, cx);
+        } else if matches!(session.origin, NodeOrigin::Guest { .. }) {
+            // Its addresses again: they may have changed (DHCP), and the
+            // user's reconnect may prompt for a host key.
+            if session.state.can_reconnect() {
+                self.nodes[node].prompt_trust = true;
+                self.connect_guest(node, None, true, window, cx);
+            }
         } else {
             entry.node.update(cx, |node, cx| node.reconnect(window, cx));
         }
@@ -2752,9 +3248,14 @@ impl Workspace {
 
     /// M1's banner over a disconnected (or reconnecting) node's windows.
     fn banner(&self, node: usize, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let (text, can_reconnect) = match &self.nodes[node].node.read(cx).state {
+        let session = self.nodes[node].node.read(cx);
+        let change_user = session.change_user_offered().then(|| {
+            self.button("change-user", CHANGE_USER)
+                .on_click(cx.listener(move |ws, _, window, cx| ws.change_user(node, window, cx)))
+        });
+        let (text, can_reconnect) = match &session.state {
             NodeState::Disconnected { reason } => (format!("Disconnected: {reason}"), true),
-            NodeState::Connecting => ("Reconnecting…".to_owned(), false),
+            NodeState::Connecting => (session.note().unwrap_or("Reconnecting…").to_owned(), false),
             _ => return None,
         };
         let button = can_reconnect.then(|| {
@@ -2780,6 +3281,7 @@ impl Workspace {
                         .flex_1()
                         .children(text.lines().map(|l| div().child(l.to_owned()))),
                 )
+                .children(change_user)
                 .children(button)
                 .into_any_element(),
         )
@@ -2816,8 +3318,12 @@ impl Workspace {
         let session = self.nodes[node].node.read(cx);
         let host = session.host.clone();
         let title = session.label().to_owned();
+        let change_user = session.change_user_offered();
         let (text, can_reconnect) = match &session.state {
-            NodeState::Connecting => (format!("Connecting to {host}…"), false),
+            NodeState::Connecting => match session.note() {
+                Some(note) => (note.to_owned(), false),
+                None => (format!("Connecting to {host}…"), false),
+            },
             NodeState::Waiting { reason } => (reason.clone(), false),
             NodeState::Disconnected { reason } => (reason.clone(), true),
             state @ NodeState::Ended { .. } => (state.ended_text().unwrap_or_default(), true),
@@ -2853,6 +3359,11 @@ impl Workspace {
                     .child(self.button("status-reconnect", "Reconnect ⌘R").on_click(
                         cx.listener(move |ws, _, window, cx| ws.reconnect_node(node, window, cx)),
                     ))
+                    .when(change_user, |d| {
+                        d.child(self.button("status-change-user", CHANGE_USER).on_click(
+                            cx.listener(move |ws, _, window, cx| ws.change_user(node, window, cx)),
+                        ))
+                    })
                     .child(self.button("status-remove", "Remove").on_click(
                         cx.listener(move |ws, _, window, cx| ws.remove_node(node, window, cx)),
                     ))
@@ -3269,16 +3780,7 @@ fn save_open_nodes(path: &std::path::Path, hosts: &[settings::OpenNode]) {
             return;
         }
     };
-    // Guest sessions aren't restored yet, so none is open: keep the saved
-    // ones as they were, after the rest. Task 8 restores them and saves
-    // its live ones in tab order instead.
-    let guests = settings
-        .open_nodes
-        .iter()
-        .filter(|n| matches!(n, settings::OpenNode::Guest { .. }))
-        .cloned();
-    let hosts: Vec<_> = hosts.iter().cloned().chain(guests).collect();
-    settings.set_open_nodes(&hosts);
+    settings.set_open_nodes(hosts);
     if let Err(e) = settings.save(path) {
         eprintln!("xorp: could not save {}: {e}", path.display());
     }
@@ -4090,24 +4592,35 @@ mod workspace_tests {
                 detail: 101,
             },
             kept.clone(),
+            OpenNode::Guest {
+                server: "gone".into(),
+                guest: 104,
+            },
             guest.clone(),
         ]);
         let mut cx = TestAppContext::single();
         let env = open(settings, &mut cx);
-        assert_eq!(order(&env, &mut cx), (vec![detail_key("s1", 102)], Some(0)));
+        // The guest session comes back too, as its own (status) tab.
+        assert_eq!(
+            order(&env, &mut cx),
+            (
+                vec![detail_key("s1", 102), TabKey::Status { node: 0 }],
+                Some(0)
+            )
+        );
         assert_eq!(saved_details(&env), vec![kept.clone(), guest.clone()]);
-        // A later save keeps the guest entry too.
+        // A later save keeps the guest entry, in tab order.
         set_guests(&env, "s1", &mut cx);
         open_detail(&env, 101, &mut cx);
         assert_eq!(
             saved_details(&env),
             vec![
                 kept,
+                guest,
                 OpenNode::Detail {
                     server: "s1".into(),
                     detail: 101
                 },
-                guest
             ]
         );
     }
@@ -4196,7 +4709,8 @@ mod workspace_tests {
             data(&env, 101, vcx).read_with(vcx, |d, _| d.wanted(kind))
         };
         assert_eq!(section(&mut vcx), Section::Summary);
-        assert!(!wanted(DetailKind::Config, &mut vcx));
+        // Summary lists the config's static addresses: it wants the config.
+        assert!(wanted(DetailKind::Config, &mut vcx));
         assert!(!wanted(DetailKind::Snapshots, &mut vcx));
 
         vcx.simulate_keystrokes("alt-2");
@@ -4250,5 +4764,521 @@ mod workspace_tests {
         vcx.simulate_keystrokes("cmd-w");
         assert!(!closed.read_with(&vcx, |d, _| d.visible));
         assert!(data(&env, 102, &mut vcx).read_with(&vcx, |d, _| d.visible));
+    }
+
+    // ---- guest sessions ----
+
+    /// Each connect's `user@host:port`, in order.
+    type Calls = Arc<std::sync::Mutex<Vec<String>>>;
+
+    fn refused() -> xorp_ssh::SshError {
+        xorp_ssh::SshError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused))
+    }
+
+    fn auth_failed() -> xorp_ssh::SshError {
+        xorp_ssh::SshError::AuthFailed {
+            user: "root".into(),
+            port: 22,
+            tried: Vec::new(),
+            server_methods: vec!["publickey".into()],
+        }
+    }
+
+    /// A workspace over `settings` whose connector records each call and
+    /// fails it with `answer(hostname)`; `None` never answers.
+    fn open_recording(
+        settings: Settings,
+        answer: fn(&str) -> Option<xorp_ssh::SshError>,
+        cx: &mut TestAppContext,
+    ) -> (Env, Calls) {
+        let dir = tempfile::tempdir().unwrap();
+        let calls: Calls = Arc::default();
+        let seen = calls.clone();
+        let connector: Connector = Arc::new(move |spec, _| {
+            seen.lock()
+                .unwrap()
+                .push(format!("{}@{}:{}", spec.user, spec.hostname, spec.port));
+            let error = answer(&spec.hostname);
+            Box::pin(async move {
+                match error {
+                    Some(e) => Err(e),
+                    None => std::future::pending().await,
+                }
+            })
+        });
+        let ssh = SshEnv::new(dir.path().join("known_hosts"), None, connector);
+        (open_with(settings, dir, ssh, cx), calls)
+    }
+
+    /// Runs GPUI (and the connects on tokio) until `done`.
+    fn wait_until(
+        cx: &mut TestAppContext,
+        what: &str,
+        mut done: impl FnMut(&mut TestAppContext) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if done(cx) {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    fn calls_now(calls: &Calls) -> Vec<String> {
+        calls.lock().unwrap().clone()
+    }
+
+    fn guest(vmid: u32) -> NodeOrigin {
+        NodeOrigin::Guest {
+            server: "s1".into(),
+            vmid,
+        }
+    }
+
+    /// Review Focus #5's Docker host: VM 101 "docker", running, its agent
+    /// answering with loopback, a LAN address, docker0 and Tailscale; and
+    /// a stopped VM 102 "off".
+    fn docker_resources(env: &Env, cx: &mut TestAppContext) {
+        use proxmox_api::GuestKind::Qemu;
+        let resources = vec![
+            guest_row(Qemu, 101, "docker", "running"),
+            guest_row(Qemu, 102, "off", "stopped"),
+        ];
+        servers(env, cx).update(cx, |s, cx| {
+            s.set_resources_for_test("s1", resources, cx);
+            s.emit_for_test(ServersEvent::Changed("s1".into()), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn docker_ifaces() -> Vec<proxmox_api::GuestInterface> {
+        let ifc = |name: &str, addrs: &[&str]| proxmox_api::GuestInterface {
+            name: name.into(),
+            addrs: addrs.iter().map(|a| a.parse().unwrap()).collect(),
+        };
+        vec![
+            ifc("lo", &["127.0.0.1"]),
+            ifc("eth0", &["192.168.1.40", "fe80::1", "2001:db8::40"]),
+            ifc("docker0", &["172.17.0.1"]),
+            ifc("tailscale0", &["100.101.2.3"]),
+        ]
+    }
+
+    /// Opens guest 101's detail tab with the Docker host's status and
+    /// addresses in it (as a poll would have left them).
+    fn docker_tab(env: &Env, cx: &mut TestAppContext) {
+        open_detail(env, 101, cx);
+        let status = proxmox_api::GuestStatus {
+            status: "running".into(),
+            uptime: Some(3600),
+            cpu: Some(0.1),
+            cpus: Some(2),
+            mem: Some(1 << 30),
+            maxmem: Some(4 << 30),
+            agent: true,
+        };
+        data(env, 101, cx).update(cx, |d, cx| {
+            d.set_for_test(Some(status), Some(Ok(docker_ifaces())), cx)
+        });
+        cx.run_until_parked();
+    }
+
+    fn ssh_to(env: &Env, vmid: u32, clicked: Option<&str>, cx: &mut TestAppContext) {
+        let clicked = clicked.map(|ip| ip.parse().unwrap());
+        env.window
+            .update(cx, |ws, window, cx| {
+                ws.ssh_to_guest("s1", vmid, clicked, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn node_entity(env: &Env, i: usize, cx: &mut TestAppContext) -> Entity<NodeSession> {
+        env.ws.read_with(cx, |ws, _| ws.nodes[i].node.clone())
+    }
+
+    fn state_of(env: &Env, i: usize, cx: &mut TestAppContext) -> NodeState {
+        node_entity(env, i, cx).read_with(cx, |n, _| n.state.clone())
+    }
+
+    #[test]
+    fn ssh_opens_guest_session_labelled_by_name() {
+        let mut cx = TestAppContext::single();
+        let (env, calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
+        docker_resources(&env, &mut cx);
+        docker_tab(&env, &mut cx);
+        ssh_to(&env, 101, None, &mut cx);
+
+        let opened = nodes(&env, &mut cx);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].0, guest(101));
+        let (label, active_label) = env.ws.read_with(&cx, |ws, cx| {
+            let key = ws.active_key().unwrap();
+            (ws.nodes[0].node.read(cx).label(), ws.label(&key, cx))
+        });
+        assert_eq!(label, "docker");
+        assert_eq!(active_label, "docker", "its tab is shown");
+        // The Tailscale address first, as root.
+        wait_until(&mut cx, "the first connect", |_| {
+            !calls_now(&calls).is_empty()
+        });
+        assert_eq!(calls_now(&calls)[0], "root@100.101.2.3:22");
+        // Saved as a guest session, in tab order after the detail tab.
+        assert_eq!(
+            saved_details(&env),
+            vec![
+                OpenNode::Detail {
+                    server: "s1".into(),
+                    detail: 101
+                },
+                OpenNode::Guest {
+                    server: "s1".into(),
+                    guest: 101
+                },
+            ]
+        );
+        // Its tree row shows the session glyph.
+        let sidebar = env.ws.read_with(&cx, |ws, _| ws.sidebar.clone());
+        let marked: Vec<RowKey> = sidebar.read_with(&cx, |s, _| {
+            s.rows()
+                .iter()
+                .filter(|r| r.session)
+                .map(|r| r.key.clone())
+                .collect()
+        });
+        assert_eq!(
+            marked,
+            vec![RowKey::Guest {
+                server: "s1".into(),
+                vmid: 101
+            }]
+        );
+    }
+
+    /// The Summary draws: the Docker host's addresses, SSH and figures;
+    /// a stopped guest's why-line and disabled SSH.
+    #[test]
+    fn summary_draws() {
+        let mut cx = TestAppContext::single();
+        let (env, _calls) = open_recording(with_lab(&[]), |_| None, &mut cx);
+        docker_resources(&env, &mut cx);
+        docker_tab(&env, &mut cx);
+        let draw = |cx: &mut TestAppContext| {
+            cx.update_window(env.window.into(), |_, window, cx| {
+                window.draw(cx).clear(cx);
+            })
+            .unwrap()
+        };
+        draw(&mut cx);
+        view(&env, 101, &mut cx).update(&mut cx, |v, cx| v.toggle_show_all(cx));
+        draw(&mut cx);
+        open_detail(&env, 102, &mut cx);
+        draw(&mut cx);
+    }
+
+    #[test]
+    fn second_ssh_focuses() {
+        let mut cx = TestAppContext::single();
+        let (env, _calls) = open_recording(with_lab(&[]), |_| None, &mut cx);
+        docker_resources(&env, &mut cx);
+        docker_tab(&env, &mut cx);
+        ssh_to(&env, 101, None, &mut cx);
+        // Back to the detail tab, then SSH again: the session is focused,
+        // not opened twice.
+        open_detail(&env, 101, &mut cx);
+        assert!(matches!(
+            env.ws.read_with(&cx, |ws, _| ws.active_key()),
+            Some(TabKey::Detail { .. })
+        ));
+        ssh_to(&env, 101, None, &mut cx);
+        assert_eq!(nodes(&env, &mut cx).len(), 1);
+        let active = env
+            .ws
+            .read_with(&cx, |ws, _| ws.active_key().and_then(|k| k.node()));
+        assert_eq!(active, Some(0));
+    }
+
+    #[test]
+    fn guest_and_node_sessions_distinct() {
+        let mut cx = TestAppContext::single();
+        let (env, _calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_nodes_for_test("s1", vec![cluster_node("pve1", NO_SUCH_ADDRESS)], cx)
+        });
+        docker_resources(&env, &mut cx);
+        docker_tab(&env, &mut cx);
+        env.window
+            .update(&mut cx, |ws, window, cx| {
+                ws.open_tree_node("s1", "pve1", window, cx);
+            })
+            .unwrap();
+        ssh_to(&env, 101, None, &mut cx);
+        let origins: Vec<NodeOrigin> = nodes(&env, &mut cx).into_iter().map(|n| n.0).collect();
+        assert_eq!(origins, vec![tree_origin("pve1"), guest(101)]);
+        // Each opens its own again.
+        env.window
+            .update(&mut cx, |ws, window, cx| {
+                ws.open_tree_node("s1", "pve1", window, cx);
+            })
+            .unwrap();
+        ssh_to(&env, 101, None, &mut cx);
+        assert_eq!(nodes(&env, &mut cx).len(), 2);
+    }
+
+    /// Review Focus #5: refused at the Tailscale address, it tries the LAN
+    /// address next and says so; refused at login there, it stops and
+    /// offers another user. Every address refusing ends on the last error.
+    #[test]
+    fn failover_tries_next_on_refused_not_on_auth() {
+        // Refused, then the LAN address is being tried.
+        let mut cx = TestAppContext::single();
+        let (env, calls) = open_recording(
+            with_lab(&[]),
+            |host| (host == "100.101.2.3").then(refused),
+            &mut cx,
+        );
+        docker_resources(&env, &mut cx);
+        docker_tab(&env, &mut cx);
+        ssh_to(&env, 101, None, &mut cx);
+        wait_until(&mut cx, "the second address", |_| {
+            calls_now(&calls).len() == 2
+        });
+        assert_eq!(
+            calls_now(&calls),
+            ["root@100.101.2.3:22", "root@192.168.1.40:22"]
+        );
+        let session = node_entity(&env, 0, &mut cx);
+        session.read_with(&cx, |n, _| {
+            assert_eq!(n.state, NodeState::Connecting);
+            assert_eq!(
+                n.note(),
+                Some("Couldn't reach 100.101.2.3, trying 192.168.1.40…")
+            );
+        });
+
+        // Refused at login: one call, no fall-through, "Change user…".
+        let mut cx = TestAppContext::single();
+        let (env, calls) = open_recording(with_lab(&[]), |_| Some(auth_failed()), &mut cx);
+        docker_resources(&env, &mut cx);
+        docker_tab(&env, &mut cx);
+        ssh_to(&env, 101, None, &mut cx);
+        wait_until(&mut cx, "the login refused", |cx| {
+            matches!(state_of(&env, 0, cx), NodeState::Disconnected { .. })
+        });
+        cx.run_until_parked();
+        assert_eq!(calls_now(&calls), ["root@100.101.2.3:22"]);
+        let session = node_entity(&env, 0, &mut cx);
+        assert!(session.read_with(&cx, |n, _| n.change_user_offered()));
+        assert_eq!(CHANGE_USER, "Change user…");
+        // It opens the user form.
+        env.window
+            .update(&mut cx, |ws, window, cx| ws.change_user(0, window, cx))
+            .unwrap();
+        let form = env.ws.read_with(&cx, |ws, _| match &ws.overlay {
+            Some(Overlay::GuestSsh { user, vmid, .. }) => Some((*user, *vmid)),
+            _ => None,
+        });
+        assert_eq!(form, Some((true, 101)));
+
+        // Everything refused: each once, then the last error.
+        let mut cx = TestAppContext::single();
+        let (env, calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
+        docker_resources(&env, &mut cx);
+        docker_tab(&env, &mut cx);
+        ssh_to(&env, 101, None, &mut cx);
+        wait_until(&mut cx, "every address refused", |cx| {
+            matches!(state_of(&env, 0, cx), NodeState::Disconnected { .. })
+        });
+        assert_eq!(
+            calls_now(&calls),
+            [
+                "root@100.101.2.3:22",
+                "root@192.168.1.40:22",
+                "root@2001:db8::40:22"
+            ]
+        );
+        let NodeState::Disconnected { reason } = state_of(&env, 0, &mut cx) else {
+            unreachable!()
+        };
+        assert!(reason.contains("2001:db8::40"), "{reason}");
+        let session = node_entity(&env, 0, &mut cx);
+        assert!(!session.read_with(&cx, |n, _| n.change_user_offered()));
+        assert_eq!(
+            session.read_with(&cx, |n, _| n.note().map(str::to_owned)),
+            None
+        );
+    }
+
+    #[test]
+    fn override_has_no_failover() {
+        let mut cx = TestAppContext::single();
+        let (env, calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
+        docker_resources(&env, &mut cx);
+        docker_tab(&env, &mut cx);
+        let settings = crate::settings::GuestSettings {
+            user: Some("ubuntu".into()),
+            address: Some("10.9.9.9:2222".into()),
+        };
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_guest_settings("s1", 101, settings, cx)
+        });
+        // Even with an address clicked, the override is the only one.
+        ssh_to(&env, 101, Some("192.168.1.40"), &mut cx);
+        wait_until(&mut cx, "the override refused", |cx| {
+            matches!(state_of(&env, 0, cx), NodeState::Disconnected { .. })
+        });
+        assert_eq!(calls_now(&calls), ["ubuntu@10.9.9.9:2222"]);
+    }
+
+    #[test]
+    fn clicked_address_not_saved() {
+        let mut cx = TestAppContext::single();
+        let (env, calls) = open_recording(with_lab(&[]), |_| None, &mut cx);
+        docker_resources(&env, &mut cx);
+        docker_tab(&env, &mut cx);
+        let before = Settings::load(&env.path).unwrap();
+        ssh_to(&env, 101, Some("192.168.1.40"), &mut cx);
+        wait_until(&mut cx, "the connect", |_| !calls_now(&calls).is_empty());
+        assert_eq!(calls_now(&calls), ["root@192.168.1.40:22"], "clicked first");
+        let after = Settings::load(&env.path).unwrap();
+        assert_eq!(
+            after.servers, before.servers,
+            "nothing about the guest saved"
+        );
+        assert!(after.servers[0].guests.is_empty());
+    }
+
+    /// A guest session saved open comes back waiting for an address, under
+    /// the guest's name once known, then connects once its addresses are,
+    /// without prompting.
+    #[test]
+    fn restored_guest_session_waits_then_resolves() {
+        let mut cx = TestAppContext::single();
+        let saved = with_lab(&[OpenNode::Guest {
+            server: "s1".into(),
+            guest: 101,
+        }]);
+        let (env, calls) = open_recording(saved, |_| Some(refused()), &mut cx);
+        let restored = nodes(&env, &mut cx);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].0, guest(101));
+        assert_eq!(
+            restored[0].1,
+            NodeState::Waiting {
+                reason: "Waiting for an address for 101…".into()
+            }
+        );
+        // The launch rewrote nothing.
+        assert_eq!(
+            saved_details(&env),
+            vec![OpenNode::Guest {
+                server: "s1".into(),
+                guest: 101
+            }]
+        );
+        docker_resources(&env, &mut cx);
+        assert_eq!(
+            state_of(&env, 0, &mut cx),
+            NodeState::Waiting {
+                reason: "Waiting for an address for docker…".into()
+            }
+        );
+        assert!(calls_now(&calls).is_empty());
+        docker_tab(&env, &mut cx);
+        wait_until(&mut cx, "every address refused", |cx| {
+            matches!(state_of(&env, 0, cx), NodeState::Disconnected { .. })
+        });
+        assert_eq!(calls_now(&calls)[0], "root@100.101.2.3:22");
+        assert!(
+            env.ws.read_with(&cx, |ws, _| ws.overlay.is_none()),
+            "a restored session never prompts"
+        );
+    }
+
+    #[test]
+    fn stopped_guest_ssh_disabled() {
+        let mut cx = TestAppContext::single();
+        let (env, calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
+        docker_resources(&env, &mut cx);
+        open_detail(&env, 102, &mut cx);
+        let running = data(&env, 102, &mut cx).read_with(&cx, |d, _| d.running());
+        assert_eq!(
+            crate::guest_detail::summary::ssh_disabled_reason(running),
+            Some("Start the guest first.")
+        );
+        ssh_to(&env, 102, None, &mut cx);
+        assert!(nodes(&env, &mut cx).is_empty(), "no session");
+        assert_eq!(
+            env.ws.read_with(&cx, |ws, _| ws.notice.clone()).as_deref(),
+            Some("Start the guest first.")
+        );
+        assert!(calls_now(&calls).is_empty());
+    }
+
+    /// SSH to a guest without its detail tab (the menu): one status,
+    /// addresses and config fetch finds the addresses; no tab opens.
+    #[test]
+    fn ssh_without_tab_fetches_once() {
+        use proxmox_api::test_support::{ok, reply, self_signed, serve_http};
+
+        let leaf = self_signed(&["pve.test"]);
+        let server = crate::runtime::tokio().block_on(serve_http(&leaf, |r| {
+            let path = r.target.split('?').next().unwrap_or_default().to_owned();
+            if path.ends_with("/status/current") {
+                ok(r#"{"data":{"status":"running","uptime":60,"cpus":2}}"#)
+            } else if path.ends_with("/interfaces") {
+                ok(r#"{"data":[{"name":"eth0","inet":"192.168.1.40/24"}]}"#)
+            } else if path.ends_with("/config") {
+                ok(r#"{"data":{"digest":"abc","net0":"name=eth0,ip=10.0.0.5/24"}}"#)
+            } else {
+                reply("404 Not Found", r#"{"data":null}"#)
+            }
+        }));
+        let mut config = lab();
+        config.host = "127.0.0.1".into();
+        config.port = server.addr.port();
+        config.record_trust(proxmox_api::tls::Fingerprint::of_der(&leaf.cert), false);
+        let mut settings = Settings::default();
+        settings.upsert_server(config);
+        let mut cx = TestAppContext::single();
+        let (env, calls) = open_recording(settings, |_| Some(refused()), &mut cx);
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_client_for_test("s1", cx);
+            s.set_resources_for_test(
+                "s1",
+                vec![guest_row(
+                    proxmox_api::GuestKind::Lxc,
+                    101,
+                    "web",
+                    "running",
+                )],
+                cx,
+            );
+        });
+        ssh_to(&env, 101, None, &mut cx);
+        wait_until(&mut cx, "both addresses refused", |cx| {
+            matches!(state_of(&env, 0, cx), NodeState::Disconnected { .. })
+        });
+        assert_eq!(
+            calls_now(&calls),
+            ["root@192.168.1.40:22", "root@10.0.0.5:22"]
+        );
+        assert!(
+            env.ws.read_with(&cx, |ws, _| ws.details.is_empty()),
+            "no tab"
+        );
+        let asked: Vec<String> = server
+            .requests()
+            .iter()
+            .filter(|r| r.target.contains("/lxc/101/"))
+            .map(|r| r.target.rsplit('/').next().unwrap().to_owned())
+            .collect();
+        assert_eq!(asked, ["current", "interfaces", "config"]);
+        servers(&env, &mut cx).update(&mut cx, |s, cx| s.remove("s1", cx));
+        cx.run_until_parked();
+        crate::runtime::tokio().block_on(server.stop());
     }
 }

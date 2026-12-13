@@ -47,14 +47,21 @@ pub enum NodeOrigin {
     Ssh { host: String },
     /// A node of a configured server: its id and the Proxmox node name.
     Tree { server: String, node: String },
+    /// An SSH session to a guest of a configured server, reached at an
+    /// address resolved as it connects ([`guest_hosts`]).
+    Guest { server: String, vmid: u32 },
 }
 
 impl NodeOrigin {
-    /// The tab label: the Proxmox node name, or the host as typed.
-    pub fn label(&self) -> &str {
+    /// The tab label: the Proxmox node name, or the host as typed. A
+    /// guest's label is its name, which only the server's data knows: the
+    /// session holds it ([`crate::node::NodeSession::label`]); here it is
+    /// [`guest_name`]'s fallback, the VMID's text, so never empty.
+    pub fn label(&self) -> std::borrow::Cow<'_, str> {
         match self {
-            NodeOrigin::Ssh { host } => host,
-            NodeOrigin::Tree { node, .. } => node,
+            NodeOrigin::Ssh { host } => host.as_str().into(),
+            NodeOrigin::Tree { node, .. } => node.as_str().into(),
+            NodeOrigin::Guest { vmid, .. } => guest_name(None, *vmid).into(),
         }
     }
 
@@ -66,8 +73,14 @@ impl NodeOrigin {
                 host_key(a) == host_key(b)
             }
             (NodeOrigin::Tree { server, node }, other) => other.is_tree(server, node),
+            (NodeOrigin::Guest { server, vmid }, other) => other.is_guest(server, *vmid),
             _ => false,
         }
+    }
+
+    /// The SSH session to guest `vmid` of server `server`.
+    pub fn is_guest(&self, server: &str, vmid: u32) -> bool {
+        matches!(self, NodeOrigin::Guest { server: s, vmid: v } if s == server && *v == vmid)
     }
 
     /// The tree node `node` of server `server`.
@@ -82,12 +95,15 @@ impl NodeOrigin {
                 server: server.clone(),
                 node: node.clone(),
             },
+            NodeOrigin::Guest { server, vmid } => OpenNode::Guest {
+                server: server.clone(),
+                guest: *vmid,
+            },
         }
     }
 
-    /// The origin a saved entry reopens as. Guest sessions and detail tabs
-    /// are no node session: see [`Restored`] (Task 8 restores guest
-    /// sessions).
+    /// The origin a saved entry reopens as. A detail tab is no node
+    /// session: see [`Restored`].
     pub fn from_open_node(entry: &OpenNode) -> Option<NodeOrigin> {
         match entry {
             OpenNode::Ssh(host) => Some(NodeOrigin::Ssh { host: host.clone() }),
@@ -95,9 +111,61 @@ impl NodeOrigin {
                 server: server.clone(),
                 node: node.clone(),
             }),
-            OpenNode::Guest { .. } | OpenNode::Detail { .. } => None,
+            OpenNode::Guest { server, guest } => Some(NodeOrigin::Guest {
+                server: server.clone(),
+                vmid: *guest,
+            }),
+            OpenNode::Detail { .. } => None,
         }
     }
+}
+
+/// A guest's name as a session is labelled: its name, else its VMID.
+pub fn guest_name(name: Option<&str>, vmid: u32) -> String {
+    match name.map(str::trim) {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => vmid.to_string(),
+    }
+}
+
+/// A guest session's status text while it has no address to try.
+pub fn guest_waiting_text(name: &str) -> String {
+    format!("Waiting for an address for {name}…")
+}
+
+/// A guest session's status as it moves on from an address it couldn't
+/// reach.
+pub fn failover_text(addr: &str, next: &str) -> String {
+    format!("Couldn't reach {addr}, trying {next}…")
+}
+
+/// The status action a guest session offers once its login was refused.
+pub const CHANGE_USER: &str = "Change user…";
+
+/// The button and refusal text for SSH to a guest that isn't running.
+pub const START_GUEST_FIRST: &str = "Start the guest first.";
+
+/// One address to try for a guest session, and the SSH host input that
+/// reaches it there as the guest's user.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuestHost {
+    /// As the status shows it: the address, or the override as typed.
+    pub addr: String,
+    /// `{user}@{addr}`: the user given in the input wins over ssh_config's
+    /// `User`, as `ssh user@host` does.
+    pub host: String,
+}
+
+/// The host inputs for `candidates` ([`crate::guest_addr::ssh_candidates`]'s
+/// answer), in order, logging in as `user`.
+pub fn guest_hosts(user: &str, candidates: &[String]) -> Vec<GuestHost> {
+    candidates
+        .iter()
+        .map(|addr| GuestHost {
+            addr: addr.clone(),
+            host: format!("{user}@{addr}"),
+        })
+        .collect()
 }
 
 /// A restored tree node's status text until its address is known.
@@ -239,15 +307,16 @@ impl Restored {
     }
 }
 
-/// The saved open nodes and detail tabs that come back, in order: tree
-/// nodes and detail tabs of a server that was removed are dropped. Guest
-/// sessions are skipped (Task 8 restores them).
+/// The saved open nodes, guest sessions and detail tabs that come back, in
+/// order: those of a server that was removed are dropped.
 pub fn restorable(saved: &[OpenNode], server_exists: impl Fn(&str) -> bool) -> Vec<Restored> {
     saved
         .iter()
         .filter_map(|entry| match entry {
             OpenNode::Ssh(_) => NodeOrigin::from_open_node(entry).map(Restored::Node),
-            OpenNode::Tree { server, .. } if server_exists(server) => {
+            OpenNode::Tree { server, .. } | OpenNode::Guest { server, .. }
+                if server_exists(server) =>
+            {
                 NodeOrigin::from_open_node(entry).map(Restored::Node)
             }
             OpenNode::Detail { server, detail } if server_exists(server) => {
@@ -256,7 +325,6 @@ pub fn restorable(saved: &[OpenNode], server_exists: impl Fn(&str) -> bool) -> V
                     vmid: *detail,
                 })
             }
-            // Task 8 restores guest sessions.
             OpenNode::Tree { .. } | OpenNode::Detail { .. } | OpenNode::Guest { .. } => None,
         })
         .collect()
@@ -332,11 +400,12 @@ pub fn prompt_cancelled<'a>(
 pub enum Removal {
     /// Not one of the server's nodes.
     Keep,
-    /// One of its tree nodes with no shell yet (waiting for an address):
-    /// closed.
+    /// One of its tree nodes or guest sessions with no shell yet (waiting
+    /// for an address): closed.
     Close,
-    /// One of its tree nodes with a shell: stays open, as an SSH-only node
-    /// at this address (its current one), so no shell is killed.
+    /// One of its tree nodes or guest sessions with a shell: stays open, as
+    /// an SSH-only node at this address (its current one), so no shell is
+    /// killed.
     Ssh(String),
 }
 
@@ -349,7 +418,9 @@ pub fn removal_plan<'a>(
     nodes
         .into_iter()
         .map(|(origin, state, host)| match origin {
-            NodeOrigin::Tree { server: s, .. } if s == server => {
+            NodeOrigin::Tree { server: s, .. } | NodeOrigin::Guest { server: s, .. }
+                if s == server =>
+            {
                 if matches!(state, NodeState::Waiting { .. }) || host.trim().is_empty() {
                     Removal::Close
                 } else {
@@ -683,10 +754,101 @@ mod tests {
                     server: "s1".into(),
                     vmid: 101
                 },
+                Restored::Node(guest_origin("s1", 103)),
                 Restored::Node(tree("s1", "pve1")),
             ]
         );
         assert_eq!(restored[1].open_node(), saved[1]);
+        assert_eq!(restored[2].open_node(), saved[3]);
+    }
+
+    fn guest_origin(server: &str, vmid: u32) -> NodeOrigin {
+        NodeOrigin::Guest {
+            server: server.into(),
+            vmid,
+        }
+    }
+
+    /// A guest session is its own kind: never the same as a tree node or
+    /// an SSH host, saved as a guest entry, restored only while its server
+    /// exists, and closed or kept as an SSH node when the server goes.
+    #[test]
+    fn guest_origin_identity_and_restore() {
+        let g = guest_origin("s1", 101);
+        assert_eq!(g.label(), "101", "the name lives in the session");
+        assert!(g.same_session(&guest_origin("s1", 101)));
+        assert!(!g.same_session(&guest_origin("s1", 102)));
+        assert!(!g.same_session(&guest_origin("s2", 101)));
+        for other in [tree("s1", "pve1"), tree("s1", "101"), ssh("101"), ssh("s1")] {
+            assert!(!g.same_session(&other), "{other:?}");
+            assert!(!other.same_session(&g), "{other:?}");
+        }
+        assert!(g.is_guest("s1", 101));
+        assert!(!tree("s1", "pve1").is_guest("s1", 101));
+        assert_eq!(
+            g.open_node(),
+            OpenNode::Guest {
+                server: "s1".into(),
+                guest: 101
+            }
+        );
+        assert_eq!(NodeOrigin::from_open_node(&g.open_node()), Some(g.clone()));
+        let saved = [g.open_node(), guest_origin("gone", 7).open_node()];
+        assert_eq!(
+            restorable(&saved, |id| id == "s1"),
+            vec![Restored::Node(g.clone())]
+        );
+
+        let waiting = NodeState::Waiting {
+            reason: guest_waiting_text("web"),
+        };
+        let attached = NodeState::Attached;
+        let other = guest_origin("s2", 101);
+        let nodes = [
+            (&g, &attached, "root@10.0.0.5"),
+            (&g, &waiting, ""),
+            (&other, &attached, "root@10.0.0.6"),
+        ];
+        assert_eq!(
+            removal_plan(nodes, "s1"),
+            vec![
+                Removal::Ssh("root@10.0.0.5".into()),
+                Removal::Close,
+                Removal::Keep
+            ]
+        );
+    }
+
+    #[test]
+    fn guest_copy_and_hosts() {
+        assert_eq!(guest_name(Some("web"), 101), "web");
+        assert_eq!(guest_name(Some(" "), 101), "101");
+        assert_eq!(guest_name(None, 101), "101");
+        assert_eq!(guest_waiting_text("web"), "Waiting for an address for web…");
+        assert_eq!(
+            failover_text("100.101.2.3", "192.168.1.40"),
+            "Couldn't reach 100.101.2.3, trying 192.168.1.40…"
+        );
+        assert_eq!(CHANGE_USER, "Change user…");
+        assert_eq!(START_GUEST_FIRST, "Start the guest first.");
+        let hosts = guest_hosts(
+            "root",
+            &["100.101.2.3".into(), "2001:db8::40".into(), "h:2222".into()],
+        );
+        assert_eq!(
+            hosts.iter().map(|h| h.host.as_str()).collect::<Vec<_>>(),
+            ["root@100.101.2.3", "root@2001:db8::40", "root@h:2222"]
+        );
+        assert_eq!(hosts[1].addr, "2001:db8::40");
+        // The input's user wins; a bare IPv6 address parses as a host.
+        for (h, (user, host, port)) in hosts.iter().zip([
+            ("root", "100.101.2.3", None),
+            ("root", "2001:db8::40", None),
+            ("root", "h", Some(2222)),
+        ]) {
+            let (u, parsed, p) = xorp_ssh::parse_input(&h.host).unwrap();
+            assert_eq!((u.as_deref(), parsed.as_str(), p), (Some(user), host, port));
+        }
     }
 
     #[test]

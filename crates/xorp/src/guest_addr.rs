@@ -1,6 +1,5 @@
 //! Which addresses of a guest to show, in what order, and which to try for
 //! SSH. Pure: no I/O.
-#![allow(dead_code)] // consumed by later tasks
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 

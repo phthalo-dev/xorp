@@ -337,6 +337,19 @@ impl DetailData {
         self.clock.wanted(kind)
     }
 
+    /// Tests: the status and live addresses as a poll would leave them.
+    #[cfg(test)]
+    pub(crate) fn set_for_test(
+        &mut self,
+        status: Option<GuestStatus>,
+        live: Option<Result<Vec<GuestInterface>, ()>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.status = status;
+        self.live = live;
+        self.changed(cx);
+    }
+
     /// `kind`'s request is in flight.
     pub fn loading(&self, kind: DetailKind) -> bool {
         self.clock.in_flight(kind)
