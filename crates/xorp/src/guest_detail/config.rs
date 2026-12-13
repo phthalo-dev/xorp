@@ -40,6 +40,10 @@ pub const BUSY_TEXT: &str = "The guest is busy until its task ends.";
 pub const CORES_INVALID: &str = "Enter a whole number, 1 or more.";
 /// Local validation: memory.
 pub const MEMORY_INVALID: &str = "Enter a whole number of MiB, 16 or more.";
+/// Local validation: a field the config has can't be emptied here.
+pub const REQUIRED: &str = "Required.";
+/// Local validation: a raw row's value can't be emptied (Remove deletes).
+pub const RAW_EMPTY: &str = "Enter a value, or Remove the row.";
 
 /// A named field of the form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -193,13 +197,54 @@ impl ConfigForm {
         }
     }
 
-    /// Whether the user changed `field`.
+    /// Whether the user changed `field`. The description is compared as
+    /// its one-line field gives it back, so showing it never dirties it.
     pub fn changed(&self, field: Field) -> bool {
         let base = self.base_value(field.key(self.kind));
         match field {
             Field::OnBoot => (base == Some("1")) != self.onboot(),
+            Field::Description => {
+                let base = base.unwrap_or_default();
+                base != self.out(field)
+                    && description_from(&description_shown(base)) != self.out(field)
+            }
             field => base.unwrap_or_default() != self.out(field),
         }
+    }
+
+    /// The config as the form now says it would be: what a save of it
+    /// leaves on the server (digest kept from the base).
+    fn as_config(&self) -> GuestConfig {
+        let mut entries = Vec::new();
+        for field in Field::ALL {
+            let value = self.out(field);
+            let key = field.key(self.kind);
+            if !value.is_empty()
+                && (field != Field::OnBoot || self.base_value(key).is_some() || self.onboot())
+            {
+                entries.push((key.to_owned(), value.to_owned()));
+            }
+        }
+        entries.extend(self.raw.iter().map(|r| (r.key.clone(), r.value.clone())));
+        GuestConfig {
+            digest: self.base.digest.clone(),
+            entries,
+        }
+    }
+
+    /// After a save of `sent` went through: the form over `fresh`, with
+    /// only the changes made since `sent` was saved put back on top.
+    pub fn rebase_since(
+        &self,
+        sent: &ConfigForm,
+        fresh: &GuestConfig,
+        pending: &[PendingEntry],
+    ) -> ConfigForm {
+        let since = ConfigForm {
+            base: sent.as_config(),
+            ..self.clone()
+        };
+        since.rebase(fresh, pending)
     }
 
     /// The editable raw rows the user changed or added.
@@ -262,6 +307,9 @@ impl ConfigForm {
         if key.is_empty() {
             return Err("Enter a key.");
         }
+        if value.trim().is_empty() {
+            return Err("Enter a value.");
+        }
         if !key_shaped(key) {
             return Err("A key is a lowercase letter, then letters, digits, _ or -.");
         }
@@ -290,18 +338,17 @@ impl ConfigForm {
         for field in Field::ALL.into_iter().filter(|&f| self.changed(f)) {
             let key = field.key(self.kind).to_owned();
             match self.out(field) {
-                "" => delete.push(key),
+                // Only the description is deleted by emptying it; the other
+                // fields refuse it ([`Self::errors`]).
+                "" if field == Field::Description => delete.push(key),
+                "" => {}
                 value => set.push((key, value.to_owned())),
             }
         }
-        for row in self.changed_raw() {
-            if row.value.is_empty() {
-                if self.base_value(&row.key).is_some() {
-                    delete.push(row.key.clone());
-                }
-            } else {
-                set.push((row.key.clone(), row.value.clone()));
-            }
+        // An emptied row is refused ([`Self::raw_errors`]); only Remove
+        // deletes.
+        for row in self.changed_raw().filter(|r| !r.value.is_empty()) {
+            set.push((row.key.clone(), row.value.clone()));
         }
         delete.extend(self.removed_raw().map(str::to_owned));
         (!set.is_empty() || !delete.is_empty()).then(|| ConfigEdit {
@@ -316,16 +363,39 @@ impl ConfigForm {
     pub fn errors(&self) -> Vec<(Field, &'static str)> {
         let mut errors = Vec::new();
         let at_least = |text: &str, min: u64| text.parse::<u64>().is_ok_and(|n| n >= min);
-        for (field, min, why) in [
-            (Field::Cores, 1, CORES_INVALID),
-            (Field::Memory, 16, MEMORY_INVALID),
+        for (field, min) in [
+            (Field::Name, None),
+            (Field::Cores, Some(1)),
+            (Field::Memory, Some(16)),
         ] {
             let text = self.out(field);
-            if self.changed(field) && !text.is_empty() && !at_least(text, min) {
+            if !self.changed(field) {
+                continue;
+            }
+            if text.is_empty() {
+                // The config has it (else empty is unchanged): emptying
+                // would delete it.
+                errors.push((field, REQUIRED));
+            } else if let Some(min) = min
+                && !at_least(text, min)
+            {
+                let why = if field == Field::Cores {
+                    CORES_INVALID
+                } else {
+                    MEMORY_INVALID
+                };
                 errors.push((field, why));
             }
         }
         errors
+    }
+
+    /// The raw rows whose changed value is refused: an emptied one.
+    pub fn raw_errors(&self) -> Vec<(&str, &'static str)> {
+        self.changed_raw()
+            .filter(|r| r.value.trim().is_empty())
+            .map(|r| (r.key.as_str(), RAW_EMPTY))
+            .collect()
     }
 
     /// After a digest conflict: the form over `fresh`, with the user's
@@ -371,22 +441,27 @@ pub fn memory_text(mib: &str) -> Option<String> {
 
 /// Ruling D: Proxmox's text for a config that changed since it was read
 /// (`detected modified configuration - file changed by other user? Try
-/// again.`), or any mention of the digest.
+/// again.`), either phrase, any case.
 pub fn is_digest_conflict(reason: &str) -> bool {
     let reason = reason.to_lowercase();
     [
         "detected modified configuration",
         "file changed by other user",
-        "digest",
     ]
     .iter()
     .any(|needle| reason.contains(needle))
 }
 
-/// [`is_digest_conflict`] for a failed save.
+/// A failed save was refused for a stale digest: an HTTP 500 with
+/// [`is_digest_conflict`]'s text, or a 400 that refuses the `digest`
+/// parameter.
 pub fn conflict_error(e: &ApiError) -> bool {
     match e {
-        ApiError::Http { reason, .. } => is_digest_conflict(reason),
+        ApiError::Http {
+            status: 500,
+            reason,
+            ..
+        } => is_digest_conflict(reason),
         ApiError::Invalid { reason, fields, .. } => {
             is_digest_conflict(reason) || fields.contains_key("digest")
         }
@@ -435,9 +510,13 @@ pub struct ConfigSection {
     servers: Entity<Servers>,
     /// `None` until the config first loads.
     form: Option<ConfigForm>,
-    /// A save went through: the next config load replaces the form (the
-    /// edits are on the server now, or waiting in `pending`).
+    /// A save went through: the next config load after the write is
+    /// rebased with only the edits made since (see `sent`).
     applied: bool,
+    /// The form as the save in flight (or just applied) sent it.
+    sent: Option<ConfigForm>,
+    /// When the config shown was fetched: a later fetch is a new load.
+    seen_config: Option<std::time::SystemTime>,
     /// The save call in flight.
     saving: Option<Task<()>>,
     /// The QEMU task a save became, until it ends.
@@ -497,6 +576,8 @@ impl ConfigSection {
             servers,
             form: None,
             applied: false,
+            sent: None,
+            seen_config: None,
             saving: None,
             task: None,
             notice: None,
@@ -534,9 +615,14 @@ impl ConfigSection {
             .or_else(|| self.field_errors.get(field.key(form.kind)).cloned())
     }
 
-    /// The server's refusal of raw key `key`, shown under its row.
+    /// What shows under raw row `key`: its local refusal, else the
+    /// server's.
     pub fn raw_message(&self, key: &str) -> Option<&str> {
-        self.field_errors.get(key).map(String::as_str)
+        self.form
+            .as_ref()
+            .and_then(|f| f.raw_errors().into_iter().find(|(k, _)| *k == key))
+            .map(|(_, why)| why)
+            .or_else(|| self.field_errors.get(key).map(String::as_str))
     }
 
     /// Changes the form (the inputs follow on the next draw).
@@ -566,7 +652,7 @@ impl ConfigSection {
         if self.saving.is_some() || self.busy(cx) {
             return Err(Some(BUSY_TEXT));
         }
-        if !form.errors().is_empty() {
+        if !form.errors().is_empty() || !form.raw_errors().is_empty() {
             return Err(None);
         }
         if edit.digest.is_empty() {
@@ -592,6 +678,7 @@ impl ConfigSection {
             Ok(answer) => {
                 self.notice = None;
                 self.field_errors.clear();
+                self.sent = self.form.clone();
                 self.saving = Some(cx.spawn(async move |this, cx| {
                     let result = answer.await;
                     let _ = this.update(cx, |this, cx| this.on_saved(result, cx));
@@ -618,14 +705,19 @@ impl ConfigSection {
             Err(e) if conflict_error(&e) => {
                 // The edits stay; the fresh config is rebased under them
                 // when it arrives.
+                self.sent = None;
                 self.notice = Some(Notice::Conflict);
                 self.data.update(cx, |d, cx| d.want(DetailKind::Config, cx));
             }
             Err(ApiError::Invalid { reason, fields, .. }) => {
+                self.sent = None;
                 self.notice = Some(Notice::Failed(reason));
                 self.field_errors = fields;
             }
-            Err(e) => self.notice = Some(Notice::Failed(e.message())),
+            Err(e) => {
+                self.sent = None;
+                self.notice = Some(Notice::Failed(e.message()));
+            }
         }
         cx.notify();
     }
@@ -644,41 +736,74 @@ impl ConfigSection {
             // onto whatever the reload brings.
             TaskOutcome::Failed(why) => {
                 self.applied = false;
+                self.sent = None;
                 self.notice = Some(Notice::Failed(why.clone()));
             }
-            TaskOutcome::Unknown => self.applied = false,
+            TaskOutcome::Unknown => {
+                self.applied = false;
+                self.sent = None;
+            }
         }
         cx.notify();
     }
 
-    /// The tab's data changed: a new config (or pending list) rebuilds the
-    /// form, keeping the user's edits unless a save just went through.
+    /// The tab's data changed. A new config load rebuilds the form over
+    /// it, keeping the user's edits:
+    /// - after an applied save, only those made since it was sent;
+    /// - otherwise all of them; if the config changed on the server under
+    ///   unsaved edits, the conflict copy says so (nothing is forced: Save
+    ///   is still the user's).
     fn on_data(&mut self, cx: &mut Context<Self>) {
         let data = self.data.read(cx);
         let Some(config) = data.config.as_ref() else {
             return;
         };
+        let fetched = data.fetched_at[DetailKind::Config.index()];
+        if self.form.is_some() && fetched == self.seen_config {
+            return;
+        }
+        let sent = self.sent.as_ref().filter(|_| self.applied);
+        if let Some(sent) = sent
+            && config.digest == sent.base().digest
+            && self.form.as_ref().is_some_and(|f| f.kind == data.kind)
+        {
+            // Read before the save wrote: wait for the load after it.
+            self.seen_config = fetched;
+            return;
+        }
+        self.seen_config = fetched;
         let same = self.form.as_ref().is_some_and(|f| {
             f.base() == config && f.pending() == &data.pending[..] && f.kind == data.kind
         });
-        if same {
-            return;
-        }
-        let form = match &self.form {
-            Some(form) if !self.applied && form.kind == data.kind => {
-                form.rebase(config, &data.pending)
+        let (form, conflict) = match (&self.form, sent) {
+            _ if same => (None, false),
+            (Some(form), Some(sent)) if form.kind == data.kind => {
+                (Some(form.rebase_since(sent, config, &data.pending)), false)
             }
-            _ => ConfigForm::from(data.kind, config, &data.pending),
+            (Some(form), None) if form.kind == data.kind => {
+                let conflict = form.edit().is_some() && form.base().digest != config.digest;
+                (Some(form.rebase(config, &data.pending)), conflict)
+            }
+            _ => (
+                Some(ConfigForm::from(data.kind, config, &data.pending)),
+                false,
+            ),
         };
         if self.applied {
             self.applied = false;
+            self.sent = None;
             self.field_errors.clear();
             if self.notice != Some(Notice::Conflict) {
                 self.notice = None;
             }
         }
-        self.form = Some(form);
-        self.sync_inputs = true;
+        if conflict {
+            self.notice = Some(Notice::Conflict);
+        }
+        if let Some(form) = form {
+            self.form = Some(form);
+            self.sync_inputs = true;
+        }
         cx.notify();
     }
 
@@ -1340,10 +1465,23 @@ mod tests {
         assert_eq!(form.errors(), vec![(Field::Cores, CORES_INVALID)]);
         form.set_value(Field::Cores, " 4 ");
         assert_eq!(form.errors(), vec![]);
-        // Cleared: deletes the key (the server's default), not refused.
+        // Cleared: refused (only Remove or the description deletes), and
+        // nothing would be deleted.
         form.set_value(Field::Cores, "");
-        assert_eq!(form.errors(), vec![]);
-        assert_eq!(form.edit().unwrap().delete, vec!["cores".to_owned()]);
+        form.set_value(Field::Memory, " ");
+        form.set_value(Field::Name, "");
+        assert_eq!(
+            form.errors(),
+            vec![
+                (Field::Name, REQUIRED),
+                (Field::Cores, REQUIRED),
+                (Field::Memory, REQUIRED)
+            ]
+        );
+        assert_eq!(form.edit(), None);
+        // A field the config lacks may stay empty.
+        let bare = ConfigForm::from(GuestKind::Lxc, &config("d", &[]), &[]);
+        assert_eq!(bare.errors(), vec![]);
         // An unchanged odd value from the server is never refused.
         let odd = config("d", &[("memory", "current=4096")]);
         let form = ConfigForm::from(GuestKind::Qemu, &odd, &[]);
@@ -1410,6 +1548,82 @@ mod tests {
         assert_eq!(memory_text(""), None);
     }
 
+    /// Emptying a raw row's value is refused; only Remove deletes.
+    #[test]
+    fn emptied_raw_row_is_refused() {
+        let mut form = ConfigForm::from(GuestKind::Qemu, &qemu(), &[]);
+        form.set_raw("ostype", "");
+        assert_eq!(form.raw_errors(), vec![("ostype", RAW_EMPTY)]);
+        assert_eq!(form.edit(), None, "no delete for an emptied row");
+        form.set_raw("ostype", "  ");
+        assert_eq!(form.raw_errors(), vec![("ostype", RAW_EMPTY)]);
+        form.set_raw("ostype", "l26");
+        assert_eq!(form.raw_errors(), vec![]);
+        // An added row emptied later: refused too, nothing sent for it.
+        form.add_raw("agent", "1").unwrap();
+        form.set_raw("agent", "");
+        assert_eq!(form.raw_errors(), vec![("agent", RAW_EMPTY)]);
+        assert_eq!(form.edit(), None);
+        // A new row needs a value.
+        assert_eq!(form.add_raw("tags", ""), Err("Enter a value."));
+        assert_eq!(form.add_raw("tags", " "), Err("Enter a value."));
+    }
+
+    /// The description's one-line round trip (CRLF, a literal ⏎) leaves
+    /// an untouched form clean.
+    #[test]
+    fn description_round_trip_is_clean() {
+        for text in ["a\r\nb", "a\nb⏎c", "plain", ""] {
+            let cfg = config("d", &[("description", text)]);
+            let mut form = ConfigForm::from(GuestKind::Qemu, &cfg, &[]);
+            let back = description_from(&description_shown(form.value(Field::Description)));
+            form.set_value(Field::Description, &back);
+            assert!(!form.changed(Field::Description), "{text:?}");
+            assert_eq!(form.edit(), None, "{text:?}");
+            form.set_value(Field::Description, "new");
+            assert!(form.changed(Field::Description));
+        }
+    }
+
+    /// After an applied save: only what changed since it was sent goes
+    /// back on top of the fresh config.
+    #[test]
+    fn rebase_since_keeps_only_later_edits() {
+        let mut sent = ConfigForm::from(GuestKind::Qemu, &qemu(), &[]);
+        sent.set_value(Field::Memory, "8192");
+        sent.remove_raw("ostype");
+        let mut now = sent.clone();
+        now.set_value(Field::Cores, "6");
+        // The write: memory went to pending, the rest applied.
+        let mut fresh = qemu();
+        fresh.digest = "d2".into();
+        fresh.entries.retain(|(k, _)| k != "ostype");
+        let pending = vec![PendingEntry {
+            key: "memory".into(),
+            value: Some("4096".into()),
+            pending: Some("8192".into()),
+            delete: false,
+        }];
+        let form = now.rebase_since(&sent, &fresh, &pending);
+        assert_eq!(form.value(Field::Cores), "6");
+        assert_eq!(
+            form.value(Field::Memory),
+            "4096",
+            "the pending value isn't an edit"
+        );
+        assert_eq!(form.base().digest, "d2");
+        assert_eq!(
+            form.edit(),
+            Some(ConfigEdit {
+                digest: "d2".into(),
+                set: vec![("cores".into(), "6".into())],
+                delete: vec![],
+            })
+        );
+        // Nothing since: clean.
+        assert_eq!(sent.rebase_since(&sent, &fresh, &pending).edit(), None);
+    }
+
     #[test]
     fn digest_conflict_matcher() {
         // pve-common PVE::Tools::assert_if_modified dies with
@@ -1421,7 +1635,8 @@ mod tests {
         ));
         assert!(is_digest_conflict("File Changed By Other User"));
         assert!(is_digest_conflict("Detected Modified Configuration"));
-        assert!(is_digest_conflict("invalid DIGEST"));
+        // The bare word is only a conflict as the refused `digest` field.
+        assert!(!is_digest_conflict("invalid DIGEST"));
         assert!(!is_digest_conflict(
             "can't lock file '/var/lock/qemu-server/lock-101.conf'"
         ));
@@ -1437,6 +1652,11 @@ mod tests {
             "detected modified configuration - file changed by other user? Try again."
         )));
         assert!(!conflict_error(&http(500, "VM is locked (backup)")));
+        assert!(!conflict_error(&http(500, "digest mismatch")));
+        assert!(!conflict_error(&http(
+            400,
+            "detected modified configuration - file changed by other user? Try again."
+        )));
         let invalid = |field: &str, why: &str| ApiError::Invalid {
             host: "h".into(),
             reason: "Parameter verification failed.".into(),
@@ -1478,11 +1698,18 @@ mod tests {
             )
         }
 
+        fn config_with(digest: &str, cores: u32, memory: u32) -> String {
+            config_json(digest, memory).replace("\"cores\":2", &format!("\"cores\":{cores}"))
+        }
+
+        #[derive(Default)]
         struct Canned {
             /// GET config answers in turn; the last one repeats.
             configs: Vec<String>,
             /// POST config answers in turn; the last one repeats.
             posts: Vec<(String, String)>,
+            /// Tracked tasks answer stopped (OK), else running.
+            task_done: bool,
         }
 
         fn answer(canned: &Mutex<Canned>, r: &HttpRequest) -> Reply {
@@ -1513,7 +1740,15 @@ mod tests {
             } else if path.ends_with("/cluster/status") || path.ends_with("/cluster/tasks") {
                 ok(r#"{"data":[]}"#)
             } else if path.ends_with("/status") && path.contains("/tasks/") {
-                ok(r#"{"data":{"status":"running","upid":"x"}}"#)
+                if canned.task_done {
+                    ok(&format!(
+                        r#"{{"data":{{"status":"stopped","exitstatus":"OK","upid":"{UPID}"}}}}"#
+                    ))
+                } else {
+                    ok(&format!(
+                        r#"{{"data":{{"status":"running","upid":"{UPID}"}}}}"#
+                    ))
+                }
             } else {
                 reply("404 Not Found", r#"{"data":null}"#)
             }
@@ -1521,6 +1756,7 @@ mod tests {
 
         struct Env {
             _dir: tempfile::TempDir,
+            canned: Arc<Mutex<Canned>>,
             server: HttpServer,
             servers: Entity<Servers>,
             data: Entity<DetailData>,
@@ -1530,7 +1766,8 @@ mod tests {
             cx.update(crate::keymap::bind_keys);
             let leaf = self_signed(&["pve.test"]);
             let canned = Arc::new(Mutex::new(canned));
-            let server = runtime::tokio().block_on(serve_http(&leaf, move |r| answer(&canned, r)));
+            let handler = canned.clone();
+            let server = runtime::tokio().block_on(serve_http(&leaf, move |r| answer(&handler, r)));
             let mut config = ServerConfig {
                 id: "s1".into(),
                 label: "Lab".into(),
@@ -1579,6 +1816,7 @@ mod tests {
             data.update(cx, |d, cx| d.set_visible(true, cx));
             Env {
                 _dir: dir,
+                canned,
                 server,
                 servers,
                 data,
@@ -1682,6 +1920,7 @@ mod tests {
                         "400 Parameter verification failed.".into(),
                         r#"{"data":null,"errors":{"cores":"value must be >= 1"}}"#.into(),
                     )],
+                    ..Canned::default()
                 },
                 &mut cx,
             );
@@ -1740,6 +1979,7 @@ mod tests {
                         (MODIFIED.into(), r#"{"data":null}"#.into()),
                         ("200 OK".into(), format!(r#"{{"data":"{UPID}"}}"#)),
                     ],
+                    ..Canned::default()
                 },
                 &mut cx,
             );
@@ -1807,6 +2047,7 @@ mod tests {
                 Canned {
                     configs: vec![config_json("d1", 4096)],
                     posts: vec![("200 OK".into(), format!(r#"{{"data":"{UPID}"}}"#))],
+                    ..Canned::default()
                 },
                 &mut cx,
             );
@@ -1851,6 +2092,99 @@ mod tests {
             vcx.update(|window, cx| window.focus(&tab_focus, cx));
             vcx.simulate_keystrokes("escape");
             assert_eq!(value(&mut vcx), "6");
+            env.stop(&mut cx);
+        }
+
+        /// Edits made while a save's QEMU task runs survive its reload:
+        /// only they are put back on the post-write config.
+        #[test]
+        fn edits_during_the_task_survive_its_reload() {
+            let mut cx = TestAppContext::single();
+            let env = env(
+                Canned {
+                    configs: vec![config_with("d1", 2, 4096), config_with("d2", 4, 4096)],
+                    posts: vec![("200 OK".into(), format!(r#"{{"data":"{UPID}"}}"#))],
+                    ..Canned::default()
+                },
+                &mut cx,
+            );
+            let (window, section) = env.section(&mut cx);
+            section.update(&mut cx, |s, cx| {
+                s.edit_form(|f| f.set_value(Field::Cores, "4"), cx);
+                s.save(cx);
+            });
+            saved(&section, &mut cx);
+            assert!(env.busy(&cx));
+            section.update(&mut cx, |s, cx| {
+                s.edit_form(|f| f.set_value(Field::Memory, "2048"), cx);
+                assert_eq!(s.sendable(cx).unwrap_err(), Some(BUSY_TEXT));
+            });
+            draw(window, &mut cx);
+            env.canned.lock().unwrap().task_done = true;
+            wait(&mut cx, "the post-write reload", |cx| {
+                cx.executor().advance_clock(Duration::from_secs(1));
+                section.read_with(cx, |s, _| s.form().unwrap().base().digest == "d2")
+            });
+            section.read_with(&cx, |s, _| {
+                let form = s.form().unwrap();
+                assert_eq!(form.value(Field::Cores), "4");
+                assert_eq!(form.value(Field::Memory), "2048");
+                assert_eq!(
+                    form.edit(),
+                    Some(ConfigEdit {
+                        digest: "d2".into(),
+                        set: vec![("memory".into(), "2048".into())],
+                        delete: vec![],
+                    })
+                );
+                assert_eq!(s.notice(), None);
+                assert!(!s.applied && s.sent.is_none());
+            });
+            draw(window, &mut cx);
+            assert_eq!(input_text(&section, Field::Memory, &cx), "2048");
+            env.stop(&mut cx);
+        }
+
+        /// A reload (⌘⇧R) that brings another digest under unsaved edits
+        /// says so with the conflict copy; without edits it says nothing.
+        #[test]
+        fn reload_under_edits_shows_the_conflict() {
+            let mut cx = TestAppContext::single();
+            let env = env(
+                Canned {
+                    configs: vec![
+                        config_json("d1", 4096),
+                        config_json("d2", 8192),
+                        config_json("d3", 16384),
+                    ],
+                    posts: vec![("200 OK".into(), format!(r#"{{"data":"{UPID}"}}"#))],
+                    ..Canned::default()
+                },
+                &mut cx,
+            );
+            let (_window, section) = env.section(&mut cx);
+            let reload = |digest: &'static str, cx: &mut TestAppContext| {
+                env.data.update(cx, |d, cx| d.refresh_all(cx));
+                wait(cx, "the reload", |cx| {
+                    section.read_with(cx, |s, _| s.form().unwrap().base().digest == digest)
+                });
+            };
+            reload("d2", &mut cx);
+            section.read_with(&cx, |s, _| {
+                assert_eq!(s.notice(), None);
+                assert_eq!(s.form().unwrap().value(Field::Memory), "8192");
+            });
+            section.update(&mut cx, |s, cx| {
+                s.edit_form(|f| f.set_value(Field::Cores, "4"), cx)
+            });
+            reload("d3", &mut cx);
+            section.read_with(&cx, |s, _| {
+                assert_eq!(s.notice(), Some(&Notice::Conflict));
+                let form = s.form().unwrap();
+                assert_eq!(form.value(Field::Cores), "4");
+                assert_eq!(form.value(Field::Memory), "16384");
+            });
+            assert!(env.posts().is_empty(), "nothing is forced");
             env.stop(&mut cx);
         }
     }
