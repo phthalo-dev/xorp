@@ -79,7 +79,8 @@ pub struct TreeServer<'a> {
     pub connecting: bool,
     /// Some poll is failing: the data may be out of date.
     pub stale: bool,
-    /// The certificate was refused: the server shows `error` and no rows.
+    /// The certificate was refused: the server shows `error` over its last
+    /// rows, dimmed.
     pub cert_problem: bool,
     /// The error shown for the server, if any.
     pub error: Option<String>,
@@ -175,12 +176,10 @@ fn server_tree(server: &TreeServer<'_>) -> Item {
     } else {
         (RowStatus::Online, String::new())
     };
-    let dimmed = server.stale;
-    let children = if server.cert_problem {
-        Vec::new()
-    } else {
-        node_items(server, dimmed)
-    };
+    // A refused certificate keeps the last rows (fetched over a trusted
+    // connection), dimmed: node shells don't need the API.
+    let dimmed = server.stale || server.cert_problem;
+    let children = node_items(server, dimmed);
     Item {
         row: row(RowKey::Server(id), 0, server.label, detail, status, dimmed),
         text: server.label.to_owned(),
@@ -800,6 +799,32 @@ mod tests {
         );
     }
 
+    /// A refused certificate keeps the server's last rows, dimmed, under
+    /// the problem (fetched over a trusted connection): node shells and Set
+    /// SSH address… don't depend on the API certificate.
+    #[test]
+    fn rows_survive_a_refused_certificate() {
+        let res = lab();
+        let none = HashSet::new();
+        let fine = [server(&res, &none)];
+        let before = flatten(&fine, &all_expanded(&fine), "");
+        // Halted at once: not yet marked stale.
+        let cert = [TreeServer {
+            cert_problem: true,
+            error: Some("The certificate for pve.lan changed.".into()),
+            ..server(&res, &none)
+        }];
+        let rows = flatten(&cert, &all_expanded(&cert), "");
+        assert_eq!(labels(&rows), labels(&before), "same rows, never emptied");
+        assert!(rows.iter().all(|r| r.dimmed));
+        assert!(rows[0].expandable && rows[0].expanded);
+        assert_eq!(rows[0].detail, "The certificate for pve.lan changed.");
+        assert!(
+            rows.iter()
+                .any(|r| matches!(&r.key, RowKey::Node { node, .. } if node == "pve1"))
+        );
+    }
+
     #[test]
     fn server_states_show_on_the_server_row() {
         let res = lab();
@@ -825,9 +850,10 @@ mod tests {
             ..server(&res, &none)
         }];
         let rows = flatten(&cert, &all_expanded(&cert), "");
-        assert_eq!(rows.len(), 1, "no children past a refused certificate");
         assert_eq!(rows[0].detail, copy);
         assert_eq!(rows[0].status, RowStatus::Offline);
+        assert!(rows.len() > 1, "the last rows stay under the problem");
+        assert!(rows.iter().all(|r| r.dimmed));
 
         let no_secret = [TreeServer {
             error: Some("No API token in Keychain for Lab.".into()),
