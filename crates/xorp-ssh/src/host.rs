@@ -123,9 +123,10 @@ fn expand_tilde(path: PathBuf) -> PathBuf {
     path
 }
 
-type ParsedInput = (Option<String>, String, Option<u16>);
+/// Splits `[user@]host[:port]` (`[v6]:port` for IPv6) into its parts.
+pub type ParsedInput = (Option<String>, String, Option<u16>);
 
-fn parse_input(input: &str) -> Result<ParsedInput, SshError> {
+pub fn parse_input(input: &str) -> Result<ParsedInput, SshError> {
     let input = input.trim();
     let (user, rest) = match input.rsplit_once('@') {
         Some((u, r)) if !u.is_empty() => (Some(u.to_string()), r),

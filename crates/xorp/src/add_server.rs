@@ -176,6 +176,7 @@ pub fn config_for(editing: Option<&ServerConfig>, form: &ValidForm) -> ServerCon
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: Default::default(),
+            guests: Default::default(),
         },
     };
     config.label = form.label.clone();
@@ -235,7 +236,7 @@ enum State {
         _spinner: Task<()>,
     },
     Prompt {
-        attempt: Attempt,
+        attempt: Box<Attempt>,
         presented: Fingerprint,
         prompt: Entity<HostKeyPrompt>,
         _subscription: Subscription,
@@ -599,7 +600,7 @@ impl AddServer {
         });
         window.focus(&prompt.focus_handle(cx), cx);
         self.state = State::Prompt {
-            attempt,
+            attempt: Box::new(attempt),
             presented,
             prompt,
             _subscription: subscription,
@@ -618,7 +619,7 @@ impl AddServer {
         match event {
             PromptEvent::Cancel => cx.notify(),
             PromptEvent::Trust => self.probe(
-                attempt,
+                *attempt,
                 CertTrust::Pinned(presented),
                 Some(presented),
                 window,
@@ -1023,6 +1024,7 @@ mod tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: BTreeMap::new(),
+            guests: Default::default(),
         }
     }
 

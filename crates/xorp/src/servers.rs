@@ -30,7 +30,7 @@ use proxmox_api::{
 
 use crate::poll::{PollClock, PollKind};
 use crate::runtime;
-use crate::settings::{ServerConfig, Settings};
+use crate::settings::{GuestSettings, ServerConfig, Settings};
 use crate::tasks;
 
 /// How often each server's poll loop asks its clock what is due. Also how
@@ -983,6 +983,41 @@ impl Servers {
         cx.notify();
     }
 
+    /// Sets the SSH user and address override of guest `vmid` of server
+    /// `id`, and saves them. An empty `GuestSettings` removes the entry.
+    /// Polling goes on as it was: settings alone never reconnect.
+    pub fn set_guest_settings(
+        &mut self,
+        id: &str,
+        vmid: u32,
+        guest: GuestSettings,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.state_mut(id) else {
+            return;
+        };
+        if guest.is_empty() {
+            state.config.guests.remove(&vmid);
+        } else {
+            let trim = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+            state.config.guests.insert(
+                vmid,
+                GuestSettings {
+                    user: trim(guest.user),
+                    address: trim(guest.address),
+                },
+            );
+        }
+        let config = state.config.clone();
+        self.save_settings(|s| {
+            if let Some(server) = s.servers.iter_mut().find(|s| s.id == config.id) {
+                server.guests = config.guests;
+            }
+        });
+        cx.emit(ServersEvent::Changed(id.to_owned()));
+        cx.notify();
+    }
+
     /// Saves the config to settings, stores the secret in Keychain (off the
     /// UI thread) and starts polling. An existing id is an
     /// [`update`](Self::update).
@@ -1762,6 +1797,7 @@ mod tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: BTreeMap::new(),
+            guests: BTreeMap::new(),
         }
     }
 
@@ -2779,6 +2815,51 @@ mod tests {
             servers.read_with(&cx, |s, _| s.ssh_address("gone", "pve2")),
             None
         );
+    }
+
+    #[test]
+    fn empty_guest_settings_removed() {
+        let (_dir, path, servers) = {
+            let mut cx = gpui::TestAppContext::single();
+            let r = offline(config("x"), &mut cx);
+            (r.0, r.1, (r.2, cx))
+        };
+        let (servers, mut cx) = servers;
+        let seen = events(&servers, &mut cx);
+        let gen_before = servers.read_with(&cx, |s, _| s.state("x").unwrap().endpoint_gen);
+        let set = |cx: &mut gpui::TestAppContext, g: GuestSettings| {
+            servers.update(cx, |s, cx| s.set_guest_settings("x", 101, g, cx));
+        };
+        set(
+            &mut cx,
+            GuestSettings {
+                user: Some("ubuntu".into()),
+                address: Some("10.0.0.9:2222".into()),
+            },
+        );
+        let saved = Settings::load(&path).unwrap();
+        assert_eq!(saved.servers[0].guest_user(101), "ubuntu");
+        assert_eq!(
+            saved.servers[0].guests[&101].address.as_deref(),
+            Some("10.0.0.9:2222")
+        );
+        assert!(seen.borrow().contains(&ServersEvent::Changed("x".into())));
+        // Settings alone never reconnect.
+        let gen_after = servers.read_with(&cx, |s, _| s.state("x").unwrap().endpoint_gen);
+        assert_eq!(gen_before, gen_after);
+
+        // Blank strings count as unset; an empty entry is removed.
+        set(
+            &mut cx,
+            GuestSettings {
+                user: Some("  ".into()),
+                address: None,
+            },
+        );
+        assert!(Settings::load(&path).unwrap().servers[0].guests.is_empty());
+        servers.read_with(&cx, |s, _| {
+            assert!(s.state("x").unwrap().config.guests.is_empty())
+        });
     }
 
     fn fp(byte: u8) -> Fingerprint {

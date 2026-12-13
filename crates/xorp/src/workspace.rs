@@ -3091,6 +3091,7 @@ mod workspace_tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: BTreeMap::new(),
+            guests: Default::default(),
         }
     }
 

@@ -705,6 +705,7 @@ mod view_tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: Default::default(),
+            guests: Default::default(),
         });
         settings.save(&path).unwrap();
         let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());

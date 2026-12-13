@@ -35,9 +35,60 @@ pub struct ServerConfig {
     /// Proxmox node name -> SSH host input, where they differ.
     #[serde(default)]
     pub node_overrides: BTreeMap<String, String>,
+    /// Per-guest SSH settings by vmid. Files from before M4 load with none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guests: BTreeMap<u32, GuestSettings>,
+}
+
+/// What the user set for SSH to one guest.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestSettings {
+    /// The login user; none: root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// A `host[:port]` override of the guest's address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+}
+
+impl GuestSettings {
+    /// Whether nothing is set (blank strings count as unset).
+    pub fn is_empty(&self) -> bool {
+        let blank = |v: &Option<String>| v.as_deref().is_none_or(|s| s.trim().is_empty());
+        blank(&self.user) && blank(&self.address)
+    }
+}
+
+/// The copy for an address override that carries a user.
+const ADDRESS_HAS_USER: &str = "Set the user with \"Log in as…\", not here.";
+const ADDRESS_INVALID: &str = "Enter a host or host:port.";
+
+/// Checks a guest's SSH address override: blank clears it (`Ok(None)`), a
+/// `user@` prefix is rejected, and the rest must parse as `host[:port]`
+/// (the parse the SSH connection itself uses).
+pub fn validate_guest_address(input: &str) -> Result<Option<String>, &'static str> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    if input.contains('@') {
+        return Err(ADDRESS_HAS_USER);
+    }
+    xorp_ssh::parse_input(input).map_err(|_| ADDRESS_INVALID)?;
+    Ok(Some(input.to_owned()))
 }
 
 impl ServerConfig {
+    /// The user to log in to guest `vmid` as.
+    pub fn guest_user(&self, vmid: u32) -> &str {
+        self.guests
+            .get(&vmid)
+            .and_then(|g| g.user.as_deref())
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or("root")
+    }
+
     pub fn trust(&self) -> CertTrust {
         // An unparseable stored fingerprint can only come from hand-editing
         // the file; treat it as never having connected.
@@ -85,6 +136,11 @@ pub enum OpenNode {
     Ssh(String),
     /// A node of a configured Proxmox server.
     Tree { server: String, node: String },
+    /// An SSH session to a guest. Its fields are disjoint from `Tree`'s and
+    /// `Detail`'s, so untagged matching can't confuse them.
+    Guest { server: String, guest: u32 },
+    /// A guest's detail tab.
+    Detail { server: String, detail: u32 },
 }
 
 /// The sidebar's width and visibility. It shows only while a server is
@@ -266,6 +322,8 @@ impl Settings {
     pub fn set_open_nodes(&mut self, nodes: &[OpenNode]) {
         let mut seen_ssh = std::collections::HashSet::new();
         let mut seen_tree = std::collections::HashSet::new();
+        let mut seen_guest = std::collections::HashSet::new();
+        let mut seen_detail = std::collections::HashSet::new();
         self.open_nodes = nodes
             .iter()
             .filter_map(|n| match n {
@@ -276,6 +334,13 @@ impl Settings {
                 }
                 OpenNode::Tree { server, node } => seen_tree
                     .insert((server.clone(), node.clone()))
+                    .then(|| n.clone()),
+                // Restored by Tasks 7 and 8; kept as saved until then.
+                OpenNode::Guest { server, guest } => seen_guest
+                    .insert((server.clone(), *guest))
+                    .then(|| n.clone()),
+                OpenNode::Detail { server, detail } => seen_detail
+                    .insert((server.clone(), *detail))
                     .then(|| n.clone()),
             })
             .collect();
@@ -373,6 +438,7 @@ mod tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: BTreeMap::new(),
+            guests: BTreeMap::new(),
         }
     }
 
@@ -411,6 +477,136 @@ mod tests {
         // Not a list at all is still an error: the file is left alone.
         std::fs::write(&path, br#"{"open_nodes": "pve1"}"#).unwrap();
         assert!(Settings::load(&path).is_err());
+    }
+
+    #[test]
+    fn m3_settings_load_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let m3 = serde_json::json!({
+            "recent_hosts": ["pve1"],
+            "open_nodes": ["pve1", {"server": "a", "node": "pve1"}],
+            "servers": [{"id": "a", "label": "Lab", "host": "pve.lan", "port": 8006,
+                "token_id": "root@pam!xorp", "cert_sha256": null,
+                "cert_system_trusted": false,
+                "node_overrides": {"pve1": "10.0.0.1"}}],
+            "sidebar": {"visible": true, "width": 260},
+            "tasks_expanded": false
+        });
+        std::fs::write(&path, serde_json::to_vec(&m3).unwrap()).unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(
+            s.open_nodes[1],
+            OpenNode::Tree {
+                server: "a".into(),
+                node: "pve1".into()
+            }
+        );
+        s.save(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved, m3);
+    }
+
+    #[test]
+    fn guest_entries_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"open_nodes": [{"server":"a","guest":101},{"server":"a","detail":101},
+                {"server":"a","node":"pve1"}]}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(
+            s.open_nodes,
+            vec![
+                OpenNode::Guest {
+                    server: "a".into(),
+                    guest: 101
+                },
+                OpenNode::Detail {
+                    server: "a".into(),
+                    detail: 101
+                },
+                OpenNode::Tree {
+                    server: "a".into(),
+                    node: "pve1".into()
+                },
+            ]
+        );
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().open_nodes, s.open_nodes);
+        // Neither new shape is mistaken for the other, and a bare server
+        // entry is still dropped.
+        let v = serde_json::to_value(&s.open_nodes).unwrap();
+        assert_eq!(v[0], serde_json::json!({"server":"a","guest":101}));
+        assert_eq!(v[1], serde_json::json!({"server":"a","detail":101}));
+    }
+
+    #[test]
+    fn guests_default_root() {
+        let mut s = server("a");
+        assert_eq!(s.guest_user(999), "root");
+        s.guests.insert(
+            999,
+            GuestSettings {
+                user: Some("ubuntu".into()),
+                address: None,
+            },
+        );
+        assert_eq!(s.guest_user(999), "ubuntu");
+        assert_eq!(s.guest_user(1), "root");
+        // An entry with only an address keeps the default user.
+        s.guests.insert(
+            5,
+            GuestSettings {
+                user: None,
+                address: Some("10.0.0.5".into()),
+            },
+        );
+        assert_eq!(s.guest_user(5), "root");
+    }
+
+    #[test]
+    fn guests_serialize_only_when_set() {
+        let mut s = server("a");
+        let v = serde_json::to_value(&s).unwrap();
+        assert!(v.get("guests").is_none());
+        s.guests.insert(
+            7,
+            GuestSettings {
+                user: Some("u".into()),
+                address: None,
+            },
+        );
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["guests"], serde_json::json!({"7": {"user": "u"}}));
+        assert_eq!(serde_json::from_value::<ServerConfig>(v).unwrap(), s);
+    }
+
+    #[test]
+    fn address_rejects_user_prefix() {
+        let copy = r#"Set the user with "Log in as…", not here."#;
+        assert_eq!(validate_guest_address("root@10.0.0.5"), Err(copy));
+        assert_eq!(validate_guest_address("@host"), Err(copy));
+        assert_eq!(validate_guest_address("  "), Ok(None));
+        assert_eq!(validate_guest_address(""), Ok(None));
+        assert_eq!(
+            validate_guest_address(" 10.0.0.5:2222 "),
+            Ok(Some("10.0.0.5:2222".into()))
+        );
+        assert_eq!(
+            validate_guest_address("[fd00::1]:22"),
+            Ok(Some("[fd00::1]:22".into()))
+        );
+        assert_eq!(
+            validate_guest_address("fd00::1"),
+            Ok(Some("fd00::1".into()))
+        );
+        assert!(validate_guest_address("host:notaport").is_err());
+        assert!(validate_guest_address(":22").is_err());
     }
 
     #[test]
@@ -579,6 +775,7 @@ mod tests {
             cert_sha256: _,
             cert_system_trusted: _,
             node_overrides: _,
+            guests: _,
         } = server("a");
         let mut s = Settings::default();
         s.upsert_server(server("a"));

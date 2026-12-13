@@ -648,6 +648,7 @@ mod view_tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: Default::default(),
+            guests: Default::default(),
         };
         servers.update(&mut cx, |s, cx| s.add(config, Secret::new("s3cret"), cx));
         let rows = sidebar.read_with(&cx, |s, _| s.rows().to_vec());
@@ -695,6 +696,7 @@ mod view_tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: Default::default(),
+            guests: Default::default(),
         });
         settings.save(&path).unwrap();
         let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
@@ -756,6 +758,7 @@ mod view_tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: Default::default(),
+            guests: Default::default(),
         });
         settings.save(&path).unwrap();
         // No secret stored: it never connects anywhere.

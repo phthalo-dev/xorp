@@ -85,13 +85,16 @@ impl NodeOrigin {
         }
     }
 
-    pub fn from_open_node(entry: &OpenNode) -> NodeOrigin {
+    /// The origin a saved entry reopens as. Guest sessions and detail tabs
+    /// have none yet: Tasks 7 and 8 restore them.
+    pub fn from_open_node(entry: &OpenNode) -> Option<NodeOrigin> {
         match entry {
-            OpenNode::Ssh(host) => NodeOrigin::Ssh { host: host.clone() },
-            OpenNode::Tree { server, node } => NodeOrigin::Tree {
+            OpenNode::Ssh(host) => Some(NodeOrigin::Ssh { host: host.clone() }),
+            OpenNode::Tree { server, node } => Some(NodeOrigin::Tree {
                 server: server.clone(),
                 node: node.clone(),
-            },
+            }),
+            OpenNode::Guest { .. } | OpenNode::Detail { .. } => None,
         }
     }
 }
@@ -232,8 +235,10 @@ pub fn restorable(saved: &[OpenNode], server_exists: impl Fn(&str) -> bool) -> V
         .filter(|entry| match entry {
             OpenNode::Ssh(_) => true,
             OpenNode::Tree { server, .. } => server_exists(server),
+            // Tasks 7 and 8 restore guest sessions and detail tabs.
+            OpenNode::Guest { .. } | OpenNode::Detail { .. } => false,
         })
-        .map(NodeOrigin::from_open_node)
+        .filter_map(NodeOrigin::from_open_node)
         .collect()
 }
 
@@ -413,6 +418,7 @@ mod tests {
             cert_sha256: None,
             cert_system_trusted: false,
             node_overrides: BTreeMap::new(),
+            guests: Default::default(),
         }
     }
 
@@ -492,7 +498,10 @@ mod tests {
         assert!(!ssh("pve1").is_tree("s1", "pve1"));
 
         for origin in [tree("s1", "pve1"), ssh("pve1")] {
-            assert_eq!(NodeOrigin::from_open_node(&origin.open_node()), origin);
+            assert_eq!(
+                NodeOrigin::from_open_node(&origin.open_node()),
+                Some(origin)
+            );
         }
         assert_eq!(
             tree("s1", "pve1").open_node(),
