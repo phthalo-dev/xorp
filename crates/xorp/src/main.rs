@@ -5,6 +5,7 @@ pub mod action_menu;
 pub mod add_server;
 pub mod connect_view;
 pub mod container_picker;
+pub mod guest_addr;
 pub mod host_key_prompt;
 pub mod keymap;
 pub mod node;
