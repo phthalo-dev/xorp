@@ -1683,8 +1683,8 @@ pub fn retrust_offer(problem: Option<&CertProblem>) -> Option<(Fingerprint, Fing
 
 /// The certificate to pin after "Trust new certificate…": `shown`, the
 /// presented fingerprint the prompt showed, once a probe pinned to it
-/// succeeded (`probed`, else its error text). A probe that saw another
-/// certificate pins nothing.
+/// succeeded (`probed`, else its error text) and recorded exactly that
+/// certificate. A probe that saw another, or none, pins nothing.
 /// Failure texts start with `Nothing was trusted: `.
 pub fn retrust_pin(
     shown: Fingerprint,
@@ -1693,10 +1693,13 @@ pub fn retrust_pin(
     let refused = |why: String| format!("Nothing was trusted: {why}");
     let observed = probed.map_err(refused)?;
     match observed.presented {
-        Some(fp) if fp != shown => Err(refused(format!(
+        Some(fp) if fp == shown => Ok(shown),
+        Some(fp) => Err(refused(format!(
             "the server presented {fp}, not the certificate shown ({shown})."
         ))),
-        _ => Ok(shown),
+        None => Err(refused(
+            "the check saw no certificate, so it confirmed nothing.".to_owned(),
+        )),
     }
 }
 
@@ -2920,7 +2923,9 @@ mod tests {
             retrust_pin(fp(0x22), Ok(pinned(Some(fp(0x22))))),
             Ok(fp(0x22))
         );
-        assert_eq!(retrust_pin(fp(0x22), Ok(pinned(None))), Ok(fp(0x22)));
+        // A probe that recorded no certificate confirms nothing.
+        let none = retrust_pin(fp(0x22), Ok(pinned(None))).unwrap_err();
+        assert!(none.starts_with("Nothing was trusted: "), "{none}");
         // Never another certificate than the one shown.
         let other = retrust_pin(fp(0x22), Ok(pinned(Some(fp(0x33))))).unwrap_err();
         assert!(other.starts_with("Nothing was trusted: "), "{other}");

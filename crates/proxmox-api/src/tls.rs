@@ -332,10 +332,11 @@ impl ServerCertVerifier for TrustVerifier {
 }
 
 /// Production client config: aws-lc-rs installed on this config (not
-/// process-wide) and the platform verifier as the system base.
-pub fn client_config(trust: CertTrust) -> (ClientConfig, TrustObserver) {
-    let base = rustls_platform_verifier::Verifier::new(Arc::new(provider()))
-        .expect("failed to construct the platform certificate verifier");
+/// process-wide) and the platform verifier as the system base. `Err` if
+/// the platform verifier can't be built: the caller reports it, never
+/// panics.
+pub fn client_config(trust: CertTrust) -> Result<(ClientConfig, TrustObserver), rustls::Error> {
+    let base = rustls_platform_verifier::Verifier::new(Arc::new(provider()))?;
     client_config_with_base(trust, Arc::new(base))
 }
 
@@ -344,13 +345,12 @@ pub fn client_config(trust: CertTrust) -> (ClientConfig, TrustObserver) {
 pub fn client_config_with_base(
     trust: CertTrust,
     base: Arc<dyn ServerCertVerifier>,
-) -> (ClientConfig, TrustObserver) {
+) -> Result<(ClientConfig, TrustObserver), rustls::Error> {
     let (verifier, observer) = TrustVerifier::new(trust, base);
     let config = ClientConfig::builder_with_provider(Arc::new(provider()))
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs supports the default protocol versions")
+        .with_safe_default_protocol_versions()?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    (config, observer)
+    Ok((config, observer))
 }

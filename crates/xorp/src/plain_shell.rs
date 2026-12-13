@@ -24,7 +24,7 @@ use async_channel::Receiver;
 use gpui::{
     App, AppContext, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Task, Window, div, px,
+    StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, div, px,
 };
 use xorp_ssh::{HostSpec, PtyChannel, PtyEvent, SshError};
 
@@ -323,7 +323,19 @@ impl Render for PlainShell {
                         .text_ellipsis()
                         .child(text.clone()),
                 )
-                .child(div().relative().flex_1().min_h_0().child(self.pane.clone()))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        // Redrawn only when the pane notifies (or on focus
+                        // and resize): not on every window notify.
+                        .child(
+                            self.pane
+                                .clone()
+                                .cached(StyleRefinement::default().size_full()),
+                        ),
+                )
                 .into_any_element(),
         };
 

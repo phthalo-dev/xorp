@@ -2353,7 +2353,10 @@ impl Workspace {
                         .capture_any_mouse_down(cx.listener(move |ws, _, window, cx| {
                             ws.focus_pane(node, id, pane, window, cx)
                         }))
-                        .child(entity)
+                        // Cached: redrawn when the pane notifies (output,
+                        // resize, selection), on a focus change or a new
+                        // rect; not on the sidebar's or tasks' notifies.
+                        .child(entity.cached(StyleRefinement::default().size_full()))
                         .children((split && !active).then(|| {
                             overlay().bg(self.theme.background.opacity(INACTIVE_VEIL_ALPHA))
                         }))

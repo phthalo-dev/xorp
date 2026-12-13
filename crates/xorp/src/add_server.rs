@@ -32,6 +32,7 @@ use crate::servers::{self, Servers};
 use crate::settings::{ServerConfig, new_server_id};
 use crate::text_input::TextInput;
 use crate::theme::TerminalTheme;
+use crate::tree_shell::host_key;
 
 /// How to make an API token, and the least it needs.
 pub const TOKEN_HELP: &str = "\
@@ -152,13 +153,15 @@ pub fn failure(e: &ApiError) -> Failure {
 }
 
 /// The config to save for `form`: a new server, or `editing` with its id
-/// and node overrides kept. A new host or port forgets the certificate (its
-/// trust becomes Unknown), so the probe decides it again.
+/// and node overrides kept. A new host (other than by case or spaces) or
+/// port forgets the certificate (its trust becomes Unknown), so the probe
+/// decides it again.
 pub fn config_for(editing: Option<&ServerConfig>, form: &ValidForm) -> ServerConfig {
     let mut config = match editing {
         Some(existing) => {
             let mut c = existing.clone();
-            if (c.host.as_str(), c.port) != (form.host.as_str(), form.port) {
+            // Hosts compare as `host_key`: re-casing one keeps the pin.
+            if (host_key(&c.host), c.port) != (host_key(&form.host), form.port) {
                 c.cert_sha256 = None;
                 c.cert_system_trusted = false;
             }
@@ -1086,6 +1089,10 @@ mod tests {
         assert!(!host.cert_system_trusted);
         assert_eq!(host.trust(), CertTrust::Unknown);
         assert_eq!(host.id, existing.id);
+
+        // Only re-cased: the same host, so the pin stays.
+        let recased = config_for(Some(&existing), &form(" PVE1.lan", 8006, "Lab"));
+        assert_eq!(recased.trust(), CertTrust::Pinned(fp(0xAA)));
 
         let port = config_for(Some(&existing), &form("pve1.lan", 8007, "Lab"));
         assert_eq!(port.cert_sha256, None);

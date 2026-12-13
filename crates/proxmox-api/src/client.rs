@@ -179,7 +179,7 @@ impl ApiClient {
     fn build(
         endpoint: Endpoint,
         secret: Secret,
-        make_config: impl Fn() -> (ClientConfig, TrustObserver),
+        make_config: impl Fn() -> Result<(ClientConfig, TrustObserver), rustls::Error>,
         timeout: Duration,
     ) -> Result<(ApiClient, TrustObserver), ApiError> {
         let host = endpoint.host.clone();
@@ -202,19 +202,20 @@ impl ApiClient {
         auth.set_sensitive(true);
 
         let make = || {
-            let (mut config, observer) = make_config();
+            let (mut config, observer) = make_config()
+                .map_err(|e| connect(&format!("couldn't set up certificate checking: {e}")))?;
             // reqwest sets no ALPN on a preconfigured config; offer only
             // what this build speaks (no HTTP/2).
             config.alpn_protocols = vec![b"http/1.1".to_vec()];
             // Every new connection runs the full certificate check, so the
             // observer always describes the handshake a connection made.
             config.resumption = Resumption::disabled();
-            (config, observer)
+            Ok::<_, ApiError>((config, observer))
         };
-        let (config, observer) = make();
+        let (config, observer) = make()?;
         // The probe gets its own config, verifier and observer, so no
         // other request's handshake can land in the probe's record.
-        let (probe_config, probe_observer) = make();
+        let (probe_config, probe_observer) = make()?;
         let builder = || {
             reqwest::Client::builder()
                 .http1_only()
@@ -526,4 +527,35 @@ fn body_reason(body: &str) -> Option<String> {
         .collect::<Vec<_>>()
         .join("; ");
     (!joined.is_empty()).then_some(joined)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A config that can't be built (the platform verifier failing) is a
+    /// connect error, never a panic.
+    #[test]
+    fn a_config_failure_is_a_connect_error() {
+        let endpoint = Endpoint {
+            host: "pve.invalid".into(),
+            port: 8006,
+            token_id: "root@pam!xorp".into(),
+        };
+        let failed = ApiClient::build(
+            endpoint,
+            Secret::new("s3cret"),
+            || Err(rustls::Error::General("no platform verifier".into())),
+            TIMEOUT,
+        );
+        match failed {
+            Err(ApiError::Connect { host, detail }) => {
+                assert_eq!(host, "pve.invalid");
+                assert!(detail.contains("no platform verifier"), "{detail}");
+                assert!(!detail.contains("s3cret"));
+            }
+            Err(other) => panic!("{other:?}"),
+            Ok(_) => panic!("built a client without a config"),
+        }
+    }
 }
