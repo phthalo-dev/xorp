@@ -7884,6 +7884,7 @@ dependencies = [
  "libc",
  "proxmox-api",
  "rand 0.10.5",
+ "russh",
  "serde",
  "serde_json",
  "tempfile",

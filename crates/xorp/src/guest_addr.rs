@@ -25,6 +25,8 @@ pub enum AddrState {
     NoAgent,
     Stopped,
     NoneFound,
+    /// Live addresses not fetched yet and no config addresses to show.
+    Loading,
 }
 
 fn parse_cfg_ip(s: &str) -> Option<IpAddr> {
@@ -92,6 +94,14 @@ fn hidden_ip(ip: &IpAddr) -> bool {
     }
 }
 
+/// `::ffff:a.b.c.d` becomes the plain v4 address.
+fn canon(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(a) => a.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    }
+}
+
 fn rank(ip: &IpAddr) -> u8 {
     match ip {
         IpAddr::V4(a) if is_tailscale(a) => 0,
@@ -109,7 +119,8 @@ pub fn ranked(live: &[GuestInterface], config: &[GuestAddr], show_all: bool) -> 
         if !show_all && hidden_iface(&iface.name) {
             continue;
         }
-        for ip in &iface.addrs {
+        for ip in iface.addrs.iter().copied().map(canon) {
+            let ip = &ip;
             if (!show_all && hidden_ip(ip)) || lives.iter().any(|a| a.ip == *ip) {
                 continue;
             }
@@ -123,17 +134,20 @@ pub fn ranked(live: &[GuestInterface], config: &[GuestAddr], show_all: bool) -> 
     lives.sort_by_key(|a| rank(&a.ip)); // stable: iface then address order
     let mut out = lives;
     for c in config {
-        if !out.iter().any(|a| a.ip == c.ip) {
-            out.push(c.clone());
+        let ip = canon(c.ip);
+        if !out.iter().any(|a| a.ip == ip) {
+            out.push(GuestAddr { ip, ..c.clone() });
         }
     }
     out
 }
 
 /// `live`: `None` = not fetched yet; `Some(Err)` = the query failed.
-/// While `live` is `None` the result is `Addrs(config)`, possibly empty
-/// (the view shows a loading state); `NoneFound` only follows a
-/// successful empty answer.
+/// While `live` is `None` the result is `Addrs(config)`, or `Loading` with
+/// no config. After a successful answer, `NoneFound` means nothing is
+/// shown by default (no live address survives the default filter and
+/// there is no config); the view can still offer "Show all" when
+/// `ranked(.., true)` is non-empty.
 pub fn addr_state(
     kind: GuestKind,
     running: bool,
@@ -155,16 +169,17 @@ pub fn addr_state(
         return config_only().unwrap_or(AddrState::NoAgent);
     }
     match live {
-        None => AddrState::Addrs(config.to_vec()),
+        None => config_only().unwrap_or(AddrState::Loading),
         Some(Err(())) => config_only().unwrap_or(match kind {
             GuestKind::Qemu => AddrState::NoAgent,
             GuestKind::Lxc => AddrState::NoneFound,
         }),
         Some(Ok(ifaces)) => {
-            if ifaces.iter().all(|i| i.addrs.is_empty()) && config.is_empty() {
+            let shown = ranked(ifaces, config, false);
+            if shown.is_empty() {
                 AddrState::NoneFound
             } else {
-                AddrState::Addrs(ranked(ifaces, config, false))
+                AddrState::Addrs(shown)
             }
         }
     }
@@ -337,11 +352,16 @@ mod tests {
     fn live_not_fetched_is_loading_not_none_found() {
         assert_eq!(
             addr_state(GuestKind::Qemu, true, true, None, &[]),
-            AddrState::Addrs(vec![])
+            AddrState::Loading
         );
         assert_eq!(
             addr_state(GuestKind::Lxc, true, false, None, &[]),
-            AddrState::Addrs(vec![])
+            AddrState::Loading
+        );
+        let cfg = config_addrs(GuestKind::Lxc, &kv("net0", "name=eth0,ip=10.0.0.5/24"));
+        assert_eq!(
+            addr_state(GuestKind::Lxc, true, false, None, &cfg),
+            AddrState::Addrs(cfg)
         );
     }
 
@@ -411,6 +431,86 @@ mod tests {
         assert!(!falls_through(&SshError::HostKeyRevoked {
             fingerprint: "x".into(),
             line: 1
+        }));
+    }
+
+    #[test]
+    fn all_hidden_live_is_none_found_not_loading() {
+        let live = vec![ifc("lo", &["127.0.0.1"]), ifc("docker0", &["172.17.0.1"])];
+        for kind in [GuestKind::Qemu, GuestKind::Lxc] {
+            assert_eq!(
+                addr_state(kind, true, true, Some(&Ok(live.clone())), &[]),
+                AddrState::NoneFound
+            );
+        }
+        // hidden addresses remain reachable through show_all
+        assert_eq!(ranked(&live, &[], true).len(), 2);
+        // with config, the config shows
+        let cfg = config_addrs(GuestKind::Qemu, &kv("ipconfig0", "ip=10.0.0.9/24"));
+        assert_eq!(
+            addr_state(GuestKind::Qemu, true, true, Some(&Ok(live)), &cfg),
+            AddrState::Addrs(cfg)
+        );
+    }
+
+    #[test]
+    fn ipv4_mapped_v6_is_normalised() {
+        let live = vec![ifc(
+            "eth0",
+            &[
+                "::ffff:100.101.2.3",
+                "::ffff:127.0.0.1",
+                "::ffff:10.0.0.9",
+                "10.0.0.9",
+            ],
+        )];
+        let r = ranked(&live, &[], false);
+        assert_eq!(ips(&r), ["100.101.2.3", "10.0.0.9"]);
+        let cfg = config_addrs(GuestKind::Qemu, &kv("ipconfig0", "ip=10.0.0.9/24"));
+        let mapped = vec![ifc("eth0", &["::ffff:10.0.0.9"])];
+        let r = ranked(&mapped, &cfg, false);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].source, AddrSource::Live);
+        assert_eq!(r[0].ip.to_string(), "10.0.0.9");
+    }
+
+    #[test]
+    fn rank_boundaries() {
+        let table = [
+            ("100.63.255.255", 2),
+            ("100.64.0.0", 0),
+            ("100.127.255.255", 0),
+            ("100.128.0.0", 2),
+            ("172.15.255.255", 2),
+            ("172.16.0.0", 1),
+            ("172.31.255.255", 1),
+            ("172.32.0.0", 2),
+            ("192.168.0.1", 1),
+            ("8.8.8.8", 2),
+            ("2001:db8::1", 3),
+        ];
+        for (a, want) in table {
+            assert_eq!(rank(&a.parse().unwrap()), want, "{a}");
+        }
+    }
+
+    #[test]
+    fn host_key_errors_never_fall_through() {
+        use xorp_ssh::SshError;
+        let key = russh::keys::parse_public_key_base64(
+            "AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+        )
+        .unwrap();
+        assert!(!falls_through(&SshError::UnknownHostKey {
+            fingerprint: "SHA256:x".into(),
+            key: Box::new(key.clone()),
+        }));
+        assert!(!falls_through(&SshError::HostKeyChanged {
+            known_fingerprint: "a".into(),
+            presented_fingerprint: "b".into(),
+            line: 1,
+            key: Box::new(key),
+            key_type: "ssh-ed25519".into(),
         }));
     }
 }

@@ -24,3 +24,4 @@ libc.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
+russh.workspace = true
