@@ -1,0 +1,9 @@
+{"data":[
+{"id":"node/pve1","type":"node","node":"pve1","status":"online","cpu":0.0412,"maxcpu":16,"mem":8589934592,"maxmem":68719476736,"disk":4294967296,"maxdisk":102005473280,"uptime":864000,"level":"","cgroup-mode":2},
+{"id":"qemu/100","type":"qemu","node":"pve1","vmid":100,"name":"debian-tpl","status":"stopped","template":1,"maxmem":2147483648,"mem":0,"cpu":0,"maxcpu":2,"disk":0,"maxdisk":34359738368,"uptime":0,"netin":0,"netout":0},
+{"id":"qemu/101","type":"qemu","node":"pve1","vmid":101,"name":"web01","status":"running","template":0,"maxmem":4294967296,"mem":1073741824,"cpu":0.0123,"maxcpu":4,"disk":0,"maxdisk":53687091200,"uptime":3600},
+{"id":"lxc/200","type":"lxc","node":"pve1","vmid":200,"name":"dns","status":"running","template":0,"maxmem":536870912,"mem":104857600,"cpu":0.001,"maxcpu":1,"disk":1073741824,"maxdisk":8589934592,"uptime":7200},
+{"id":"lxc/201","type":"lxc","node":"pve1","vmid":201,"name":"build","status":"stopped","template":0,"maxmem":2147483648,"mem":0,"cpu":0,"maxcpu":2,"disk":0,"maxdisk":17179869184,"uptime":0},
+{"id":"storage/pve1/local","type":"storage","node":"pve1","storage":"local","plugintype":"dir","status":"available","shared":0,"content":"iso,vztmpl,backup","disk":21474836480,"maxdisk":102005473280},
+{"id":"storage/pve1/local-lvm","type":"storage","node":"pve1","storage":"local-lvm","plugintype":"lvmthin","status":"available","shared":0,"content":"rootdir,images","disk":10737418240,"maxdisk":214748364800}
+]}

@@ -826,4 +826,47 @@ mod tests {
             GridSizing::FromBounds
         );
     }
+
+    /// Embedded cached (as the workspace and plain shell do), a pane is
+    /// redrawn when it notifies, not when its host does.
+    #[test]
+    fn a_cached_pane_redraws_on_its_own_notify_only() {
+        use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+
+        struct Host {
+            pane: Entity<TerminalPane>,
+        }
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    self.pane
+                        .clone()
+                        .cached(gpui::StyleRefinement::default().size_full()),
+                )
+            }
+        }
+
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|window, cx| {
+            let size = TermSize { cols: 80, rows: 24 };
+            let pane = cx.new(|cx| TerminalPane::new(PaneIo::Detached, size, window, cx));
+            Host { pane }
+        });
+        let host = window.root(&mut cx).unwrap();
+        let pane = host.read_with(&cx, |h, _| h.pane.clone());
+        let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+        vcx.run_until_parked();
+        let cursor = |vcx: &mut VisualTestContext| pane.read_with(vcx, |p, _| p.rendered_cursor);
+        let start = cursor(&mut vcx);
+
+        // The model moves without a notify: a host redraw reuses the pane.
+        pane.update(&mut vcx, |p, _| p.model.advance(b"hello"));
+        host.update(&mut vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+        assert_eq!(cursor(&mut vcx), start, "not redrawn for its host");
+
+        pane.update(&mut vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+        assert_ne!(cursor(&mut vcx), start, "redrawn on its own notify");
+    }
 }

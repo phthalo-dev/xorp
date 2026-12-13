@@ -1,14 +1,15 @@
 //! The first screen: a host input, the recent hosts, inline errors, and the
 //! host key prompt. On success it hands the authenticated connection to
-//! `on_connected`; the node probes tmux and opens its own channel.
+//! `on_connected`; the node probes tmux and opens its own channel. Its
+//! `Proxmox server…` link asks for the add-server form instead.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight, InteractiveElement,
-    IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled, Task, Window, div,
-    prelude::FluentBuilder, px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Task, Window, div, prelude::FluentBuilder, px,
 };
 use xorp_ssh::{HostSpec, SshConnection, SshError};
 
@@ -29,6 +30,16 @@ pub type OnConnected = Box<dyn Fn(String, HostSpec, SshConnection, &mut Window, 
 /// Called with the host as typed before connecting; `true` means the host is
 /// already open and was taken care of, so no connection is made.
 pub type AlreadyOpen = Box<dyn Fn(&str, &mut Window, &mut App) -> bool>;
+
+/// The `Proxmox server…` link was clicked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwitchToAddServer;
+
+/// The host key prompt for `host` (as typed) was cancelled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustCancelled {
+    pub host: String,
+}
 
 enum State {
     Idle,
@@ -64,7 +75,7 @@ impl ConnectView {
         window.focus(&input.focus_handle(cx), cx);
         let settings = settings_path
             .as_deref()
-            .map(Settings::load)
+            .map(Settings::load_or_default)
             .unwrap_or_default();
         Self {
             input,
@@ -86,6 +97,16 @@ impl ConnectView {
     pub fn set_host(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input
             .update(cx, |input, cx| input.set_text(host, window, cx));
+    }
+
+    /// Puts `host` in the input and connects to it at once, as Enter
+    /// would: a tree node's address whose host key needs the prompt.
+    pub fn connect_to(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.set_host(host, window, cx);
+        self.connect(host.trim().to_owned(), window, cx);
     }
 
     pub fn focus_input(&self, window: &mut Window, cx: &mut App) {
@@ -189,11 +210,20 @@ impl ConnectView {
             Ok(connection) => {
                 // Re-read first: the workspace saves the open nodes to the
                 // same file, and this view's copy may predate that.
+                // An unreadable file is left alone: no recent-host save.
+                let mut can_save = true;
                 if let Some(path) = &self.settings_path {
-                    self.settings = Settings::load(path);
+                    match Settings::load(path) {
+                        Ok(s) => self.settings = s,
+                        Err(e) => {
+                            eprintln!("xorp: not saving recent hosts: {e}");
+                            can_save = false;
+                        }
+                    }
                 }
                 self.settings.push_recent(&host);
-                if let Some(path) = &self.settings_path
+                if can_save
+                    && let Some(path) = &self.settings_path
                     && let Err(e) = self.settings.save(path)
                 {
                     eprintln!("xorp: could not save {}: {e}", path.display());
@@ -236,7 +266,12 @@ impl ConnectView {
         };
         self.focus_input(window, cx);
         match event {
-            PromptEvent::Cancel => cx.notify(),
+            PromptEvent::Cancel => {
+                cx.emit(TrustCancelled {
+                    host: pending.host().to_owned(),
+                });
+                cx.notify();
+            }
             PromptEvent::Trust => match pending.trust() {
                 Ok((host, spec)) => self.start(host, spec, window, cx),
                 Err((host, e)) => self.fail(&e, &host, window, cx),
@@ -244,6 +279,9 @@ impl ConnectView {
         }
     }
 }
+
+impl EventEmitter<SwitchToAddServer> for ConnectView {}
+impl EventEmitter<TrustCancelled> for ConnectView {}
 
 impl Focusable for ConnectView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -328,7 +366,21 @@ impl Render for ConnectView {
                     .child(self.input.clone()),
             )
             .children(status)
-            .children(recent_list);
+            .children(recent_list)
+            .child(
+                div()
+                    .id("proxmox-server")
+                    .text_color(theme.ansi[12])
+                    .text_size(px(13.))
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .child("Proxmox server…")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if !view.busy() {
+                            cx.emit(SwitchToAddServer);
+                        }
+                    })),
+            );
 
         let prompt = match &self.state {
             State::Prompt(pending) => Some(pending.prompt()),

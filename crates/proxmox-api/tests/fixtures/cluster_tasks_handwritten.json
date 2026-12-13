@@ -1,0 +1,5 @@
+{"data":[
+{"upid":"UPID:pve1:0003A1B2:01C2CFE4:67A2F000:qmstart:101:root@pam!xorp:","node":"pve1","type":"qmstart","id":"101","user":"root@pam!xorp","starttime":1738731520,"pid":238002,"pstart":29544420},
+{"upid":"UPID:pve1:0003A000:01C2D000:67A2E000:vzdump::root@pam:","node":"pve1","type":"vzdump","user":"root@pam","starttime":1738727424,"endtime":1738727500,"status":"OK","saved":"0"},
+{"upid":"UPID:pve2:00001111:00002222:67A2D000:qmstop:102:root@pam:","node":"pve2","type":"qmstop","id":"102","user":"root@pam","starttime":1738723328,"endtime":1738723330,"status":"VM quit/powerdown failed","saved":"0"}
+]}

@@ -1,19 +1,29 @@
 use gpui::*;
 use gpui_platform::application;
 
+pub mod action_menu;
+pub mod add_server;
 pub mod connect_view;
 pub mod container_picker;
 pub mod host_key_prompt;
 pub mod keymap;
 pub mod node;
 pub mod plain_shell;
+pub mod poll;
 pub mod runtime;
+pub mod servers;
 pub mod session;
 pub mod settings;
+pub mod sidebar;
+pub mod ssh_address_form;
 pub mod tab_bar;
+pub mod tasks;
+pub mod tasks_panel;
 pub mod terminal;
 pub mod text_input;
 pub mod theme;
+pub mod tree;
+pub mod tree_shell;
 pub mod window_view;
 pub mod workspace;
 

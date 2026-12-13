@@ -9,11 +9,18 @@ gpui_platform.workspace = true
 xorp-terminal = { path = "../xorp-terminal" }
 xorp-ssh = { path = "../xorp-ssh" }
 xorp-tmux = { path = "../xorp-tmux" }
+proxmox-api = { path = "../proxmox-api" }
+rand.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 async-channel.workspace = true
 dirs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true
+gpui = { workspace = true, features = ["test-support"] }

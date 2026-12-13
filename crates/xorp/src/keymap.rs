@@ -18,8 +18,18 @@ pub const TEXT_INPUT_CONTEXT: &str = "TextInput";
 pub const HOST_KEY_PROMPT_CONTEXT: &str = "HostKeyPrompt";
 /// Key context of the workspace: the whole window once it holds a node.
 pub const WORKSPACE_CONTEXT: &str = "Workspace";
+/// Key context of the add-server form.
+pub const ADD_SERVER_CONTEXT: &str = "AddServer";
 /// Key context of the container picker overlay.
 pub const CONTAINER_PICKER_CONTEXT: &str = "ContainerPicker";
+/// Key context of the focused sidebar tree.
+pub const SIDEBAR_CONTEXT: &str = "Sidebar";
+/// Key context of the open action menu (and its confirm).
+pub const ACTION_MENU_CONTEXT: &str = "ActionMenu";
+/// Key context of the focused tasks panel.
+pub const TASKS_CONTEXT: &str = "TasksPanel";
+/// Key context of the "Set SSH address…" form.
+pub const SSH_ADDRESS_CONTEXT: &str = "SshAddress";
 
 actions!(xorp, [Quit]);
 
@@ -61,8 +71,41 @@ actions!(
         SelectTab7,
         SelectTab8,
         SelectTab9,
-        AddNode,
+        AddServer,
         ContainerShell,
+        ToggleSidebar,
+        FocusSidebar,
+        ToggleTasks,
+    ]
+);
+
+actions!(tasks_panel, [TasksUp, TasksDown, TasksEnter, TasksEscape]);
+
+actions!(
+    sidebar,
+    [
+        SidebarUp,
+        SidebarDown,
+        SidebarCollapse,
+        SidebarExpand,
+        SidebarEnter,
+        SidebarEscape,
+        SidebarBackspace,
+        OpenActionMenu,
+    ]
+);
+
+actions!(
+    action_menu,
+    [
+        MenuStart,
+        MenuShutdown,
+        MenuStop,
+        MenuReboot,
+        MenuUp,
+        MenuDown,
+        MenuEnter,
+        MenuClose,
     ]
 );
 
@@ -93,6 +136,10 @@ actions!(
 
 actions!(host_key_prompt, [CancelPrompt, FocusNext, FocusPrev]);
 
+actions!(add_server, [SubmitServer, CancelServer]);
+
+actions!(ssh_address, [SubmitAddress, CancelAddress]);
+
 pub fn bind_keys(cx: &mut App) {
     let terminal = Some(TERMINAL_CONTEXT);
     let find_bar = Some(TERMINAL_FIND_PREDICATE);
@@ -101,6 +148,11 @@ pub fn bind_keys(cx: &mut App) {
     let prompt = Some(HOST_KEY_PROMPT_CONTEXT);
     let workspace = Some(WORKSPACE_CONTEXT);
     let picker = Some(CONTAINER_PICKER_CONTEXT);
+    let add_server = Some(ADD_SERVER_CONTEXT);
+    let sidebar = Some(SIDEBAR_CONTEXT);
+    let menu = Some(ACTION_MENU_CONTEXT);
+    let tasks = Some(TASKS_CONTEXT);
+    let ssh_address = Some(SSH_ADDRESS_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
@@ -112,9 +164,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-pageup", ScrollPageUp, terminal),
         KeyBinding::new("shift-pagedown", ScrollPageDown, terminal),
         // Workspace bindings apply wherever focus is inside the window: a
-        // pane, a status tab or the add-node overlay.
+        // pane, a status tab or an overlay.
         KeyBinding::new("cmd-r", Reconnect, workspace),
-        KeyBinding::new("cmd-shift-n", AddNode, workspace),
+        KeyBinding::new("cmd-shift-n", AddServer, workspace),
         KeyBinding::new("cmd-t", NewTab, workspace),
         KeyBinding::new("cmd-w", ClosePane, workspace),
         KeyBinding::new("cmd-d", SplitRight, workspace),
@@ -138,6 +190,35 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-8", SelectTab8, workspace),
         KeyBinding::new("cmd-9", SelectTab9, workspace),
         KeyBinding::new("cmd-shift-e", ContainerShell, workspace),
+        KeyBinding::new("cmd-b", ToggleSidebar, workspace),
+        KeyBinding::new("cmd-0", FocusSidebar, workspace),
+        KeyBinding::new("cmd-j", ToggleTasks, workspace),
+        // Tree keys act only while the sidebar has focus; other typing
+        // there goes to its filter.
+        KeyBinding::new("up", SidebarUp, sidebar),
+        KeyBinding::new("down", SidebarDown, sidebar),
+        KeyBinding::new("left", SidebarCollapse, sidebar),
+        KeyBinding::new("right", SidebarExpand, sidebar),
+        KeyBinding::new("enter", SidebarEnter, sidebar),
+        KeyBinding::new("escape", SidebarEscape, sidebar),
+        KeyBinding::new("backspace", SidebarBackspace, sidebar),
+        KeyBinding::new("cmd-enter", OpenActionMenu, sidebar),
+        KeyBinding::new("up", TasksUp, tasks),
+        KeyBinding::new("down", TasksDown, tasks),
+        KeyBinding::new("enter", TasksEnter, tasks),
+        KeyBinding::new("escape", TasksEscape, tasks),
+        // The action menu: accelerators fire only enabled items; in its
+        // confirm, Enter presses the focused button (Cancel at first).
+        KeyBinding::new("s", MenuStart, menu),
+        KeyBinding::new("d", MenuShutdown, menu),
+        KeyBinding::new("t", MenuStop, menu),
+        KeyBinding::new("r", MenuReboot, menu),
+        KeyBinding::new("up", MenuUp, menu),
+        KeyBinding::new("down", MenuDown, menu),
+        KeyBinding::new("enter", MenuEnter, menu),
+        KeyBinding::new("escape", MenuClose, menu),
+        KeyBinding::new("tab", FocusNext, menu),
+        KeyBinding::new("shift-tab", FocusPrev, menu),
         KeyBinding::new("enter", FindNext, find_bar),
         KeyBinding::new("shift-enter", FindPrev, find_bar),
         KeyBinding::new("escape", CloseFind, find_bar),
@@ -161,6 +242,14 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", PickerClose, picker),
         KeyBinding::new("enter", Submit, connect),
         KeyBinding::new("escape", CancelConnect, connect),
+        // The certificate prompt is outside this context, like the host key
+        // prompt is outside Connect's.
+        KeyBinding::new("enter", SubmitServer, add_server),
+        KeyBinding::new("escape", CancelServer, add_server),
+        KeyBinding::new("enter", SubmitAddress, ssh_address),
+        KeyBinding::new("escape", CancelAddress, ssh_address),
+        KeyBinding::new("tab", FocusNext, add_server),
+        KeyBinding::new("shift-tab", FocusPrev, add_server),
         // The prompt is outside the Connect and Terminal contexts and binds no Enter:
         // trusting takes a click, or Tab to the button and Enter/Space on it.
         KeyBinding::new("escape", CancelPrompt, prompt),
