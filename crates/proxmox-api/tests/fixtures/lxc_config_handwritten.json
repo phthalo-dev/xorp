@@ -1,0 +1,1 @@
+{"data":{"arch":"amd64","cores":2,"hostname":"ct200","memory":1024,"net0":"name=eth0,bridge=vmbr0,hwaddr=BC:24:11:11:22:33,ip=192.168.1.40/24,gw=192.168.1.1,type=veth","ostype":"debian","rootfs":"local-lvm:vm-200-disk-0,size=8G","swap":512,"unprivileged":1,"digest":"0f1e2d3c4b5a69788796a5b4c3d2e1f001122334"}}

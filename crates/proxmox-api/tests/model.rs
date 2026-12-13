@@ -306,3 +306,76 @@ fn cluster_status_skips_nameless_node() {
     assert_eq!(c.len(), 1);
     assert_eq!(c[0].name, "a");
 }
+
+// ---- guest detail -------------------------------------------------------------
+
+#[test]
+fn guest_status_parses() {
+    let s = parse_guest_status(&fx("guest_status_qemu_handwritten.json")).unwrap();
+    assert_eq!(s.status, "running");
+    assert_eq!(s.uptime, Some(86412));
+    assert_eq!(s.cpus, Some(4));
+    assert_eq!(s.maxmem, Some(4294967296));
+    assert!(s.agent);
+
+    let s = parse_guest_status(r#"{"data":{"status":"stopped","agent":"0"}}"#).unwrap();
+    assert_eq!(s.uptime, None);
+    assert!(!s.agent);
+}
+
+#[test]
+fn agent_interfaces_parse() {
+    let i = parse_agent_interfaces(&fx("agent_interfaces_handwritten.json")).unwrap();
+    let counts: Vec<(&str, usize)> = i.iter().map(|i| (i.name.as_str(), i.addrs.len())).collect();
+    assert_eq!(
+        counts,
+        [("lo", 2), ("eth0", 3), ("docker0", 1), ("tailscale0", 1)]
+    );
+    assert_eq!(i[3].addrs[0].to_string(), "100.101.2.3");
+}
+
+#[test]
+fn lxc_interfaces_parse() {
+    let i = parse_lxc_interfaces(&fx("lxc_interfaces_handwritten.json")).unwrap();
+    assert_eq!(i.len(), 3);
+    assert_eq!(i[1].addrs[0].to_string(), "192.168.1.40");
+    assert_eq!(i[1].addrs.len(), 2);
+    assert_eq!(i[2].addrs.len(), 1);
+    assert_eq!(i[2].addrs[0].to_string(), "10.0.5.7");
+}
+
+#[test]
+fn config_keeps_order_and_digest() {
+    let c = parse_guest_config(&fx("qemu_config_handwritten.json")).unwrap();
+    assert_eq!(c.entries[0].0, "boot");
+    assert_eq!(c.entries[1], ("cores".to_string(), "4".to_string()));
+    assert!(c.digest.starts_with("a1b2"));
+    assert!(c.entries.iter().all(|(k, _)| k != "digest"));
+    let keys: Vec<&str> = c.entries.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys[..4], ["boot", "cores", "memory", "name"]);
+}
+
+#[test]
+fn pending_parses() {
+    let p = parse_guest_pending(&fx("pending_handwritten.json")).unwrap();
+    assert_eq!(p.len(), 4);
+    assert_eq!(p[1].key, "memory");
+    assert_eq!(p[1].value.as_deref(), Some("2048"));
+    assert_eq!(p[1].pending.as_deref(), Some("4096"));
+    assert!(!p[1].delete);
+    assert_eq!(p[0].pending, None);
+    assert!(p[3].delete);
+}
+
+#[test]
+fn snapshots_drop_current() {
+    let (snaps, parent) = parse_snapshots(&fx("snapshots_handwritten.json")).unwrap();
+    assert_eq!(snaps.len(), 2);
+    assert_eq!(parent.as_deref(), Some("pre-upgrade"));
+    assert_eq!(snaps[0].name, "pre-upgrade");
+    assert_eq!(snaps[0].parent.as_deref(), Some("base"));
+    assert_eq!(snaps[0].snaptime, Some(1734000000));
+    assert!(!snaps[0].vmstate);
+    assert!(snaps[1].vmstate);
+    assert_eq!(snaps[1].parent, None);
+}

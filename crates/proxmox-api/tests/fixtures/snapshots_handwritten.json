@@ -1,0 +1,5 @@
+{"data":[
+{"name":"pre-upgrade","snaptime":1734000000,"description":"Before the apt upgrade","vmstate":0,"parent":"base"},
+{"name":"base","snaptime":1733000000,"description":"Fresh install","vmstate":1},
+{"name":"current","digest":"abcdef0123456789","description":"You are here!","parent":"pre-upgrade"}
+]}

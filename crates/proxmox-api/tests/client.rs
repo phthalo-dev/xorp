@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use proxmox_api::client::{ApiClient, Endpoint, PowerAction, Secret};
 use proxmox_api::error::ApiError;
-use proxmox_api::model::{GuestKind, Resource};
+use proxmox_api::model::{ConfigApplied, ConfigEdit, GuestKind, Resource};
 use proxmox_api::tls::{CertProblem, CertTrust, Fingerprint};
 use proxmox_api::upid::Upid;
 use support::*;
@@ -551,4 +551,196 @@ fn rejects_hosts_that_are_not_just_a_host() {
             "{host:?} should be accepted"
         );
     }
+}
+
+// ---- guest detail -------------------------------------------------------------
+
+const UPID: &str = "UPID:pve1:0003A1B2:01C2CFE4:67A2F000:qmstart:101:root@pam!xorp:";
+
+fn not_found() -> Reply {
+    reply("404 Not Found", "{\"data\":null}")
+}
+
+#[tokio::test]
+async fn guest_paths_are_encoded() {
+    let (ca, server) = trusted_server(|req| match req.target.as_str() {
+        "/api2/json/nodes/pve%201/qemu/101/config" => ok(&fx("qemu_config_handwritten.json")),
+        "/api2/json/nodes/pve%201/qemu/101/status/current" => {
+            ok(&fx("guest_status_qemu_handwritten.json"))
+        }
+        "/api2/json/nodes/pve%201/qemu/101/agent/network-get-interfaces" => {
+            ok(&fx("agent_interfaces_handwritten.json"))
+        }
+        "/api2/json/nodes/pve%201/lxc/200/interfaces" => ok(&fx("lxc_interfaces_handwritten.json")),
+        "/api2/json/nodes/pve%201/qemu/101/pending" => ok(&fx("pending_handwritten.json")),
+        "/api2/json/nodes/pve%201/qemu/101/snapshot" => ok(&fx("snapshots_handwritten.json")),
+        _ => not_found(),
+    })
+    .await;
+    let api = client(&ca, &server);
+    let config = api
+        .guest_config("pve 1", GuestKind::Qemu, 101)
+        .await
+        .unwrap();
+    assert!(config.digest.starts_with("a1b2"));
+    assert!(
+        api.guest_status("pve 1", GuestKind::Qemu, 101)
+            .await
+            .unwrap()
+            .agent
+    );
+    let ifaces = api
+        .guest_interfaces("pve 1", GuestKind::Qemu, 101)
+        .await
+        .unwrap();
+    assert_eq!(ifaces.len(), 4);
+    let ifaces = api
+        .guest_interfaces("pve 1", GuestKind::Lxc, 200)
+        .await
+        .unwrap();
+    assert_eq!(ifaces.len(), 3);
+    assert_eq!(
+        api.guest_pending("pve 1", GuestKind::Qemu, 101)
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+    let (snaps, current) = api.snapshots("pve 1", GuestKind::Qemu, 101).await.unwrap();
+    assert_eq!((snaps.len(), current.as_deref()), (2, Some("pre-upgrade")));
+    assert!(server.requests().iter().all(|r| r.method == "GET"));
+}
+
+fn edit() -> ConfigEdit {
+    ConfigEdit {
+        digest: "d1".into(),
+        set: vec![("cores".into(), "4".into())],
+        delete: vec!["net1".into(), "serial0".into()],
+    }
+}
+
+#[tokio::test]
+async fn set_config_qemu_posts_form() {
+    let (ca, server) = trusted_server(|req| match (req.method.as_str(), req.target.as_str()) {
+        ("POST", "/api2/json/nodes/pve1/qemu/101/config") => {
+            ok(&fx("upid_response_handwritten.json"))
+        }
+        _ => not_found(),
+    })
+    .await;
+    let applied = client(&ca, &server)
+        .set_guest_config("pve1", GuestKind::Qemu, 101, &edit())
+        .await
+        .unwrap();
+    assert_eq!(applied, ConfigApplied::Task(Upid(UPID.into())));
+    let req = &server.requests()[0];
+    assert_eq!(req.method, "POST");
+    assert_eq!(
+        req.header("content-type"),
+        Some("application/x-www-form-urlencoded")
+    );
+    assert_eq!(
+        String::from_utf8(req.body.clone()).unwrap(),
+        "digest=d1&cores=4&delete=net1%2Cserial0"
+    );
+}
+
+#[tokio::test]
+async fn set_config_lxc_puts() {
+    let (ca, server) = trusted_server(|req| match (req.method.as_str(), req.target.as_str()) {
+        ("PUT", "/api2/json/nodes/pve1/lxc/200/config") => ok("{\"data\":null}"),
+        _ => not_found(),
+    })
+    .await;
+    let mut e = edit();
+    e.delete.clear();
+    let applied = client(&ca, &server)
+        .set_guest_config("pve1", GuestKind::Lxc, 200, &e)
+        .await
+        .unwrap();
+    assert_eq!(applied, ConfigApplied::Done);
+    assert_eq!(
+        String::from_utf8(server.requests()[0].body.clone()).unwrap(),
+        "digest=d1&cores=4"
+    );
+}
+
+#[tokio::test]
+async fn invalid_maps_field_errors() {
+    let (ca, server) = trusted_server(|_| {
+        reply(
+            "400 Parameter verification failed.",
+            "{\"data\":null,\"errors\":{\"cores\":\"value must be >= 1\"}}",
+        )
+    })
+    .await;
+    let err = client(&ca, &server)
+        .set_guest_config("pve1", GuestKind::Qemu, 101, &edit())
+        .await
+        .unwrap_err();
+    match &err {
+        ApiError::Invalid { reason, fields, .. } => {
+            assert_eq!(reason, "Parameter verification failed.");
+            assert_eq!(fields["cores"], "value must be >= 1");
+        }
+        other => panic!("expected Invalid, got {other:?}"),
+    }
+    assert_eq!(err.message(), "Parameter verification failed.");
+    assert_eq!(err.host(), HOST);
+
+    // A 400 without field errors stays a plain HTTP error.
+    let (ca, server) = trusted_server(|_| reply("400 Bad Request", "{\"data\":null}")).await;
+    let err = client(&ca, &server)
+        .guest_config("pve1", GuestKind::Qemu, 101)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ApiError::Http { status: 400, .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn snapshot_name_is_a_path_segment() {
+    let (ca, server) = trusted_server(|_| ok(&fx("upid_response_handwritten.json"))).await;
+    let upid = client(&ca, &server)
+        .rollback_snapshot("pve1", GuestKind::Qemu, 101, "pre-upgrade")
+        .await
+        .unwrap();
+    assert_eq!(upid, Upid(UPID.into()));
+    let req = &server.requests()[0];
+    assert_eq!(req.method, "POST");
+    assert_eq!(
+        req.target,
+        "/api2/json/nodes/pve1/qemu/101/snapshot/pre-upgrade/rollback"
+    );
+}
+
+#[tokio::test]
+async fn delete_snapshot_uses_delete() {
+    let (ca, server) = trusted_server(|_| ok(&fx("upid_response_handwritten.json"))).await;
+    client(&ca, &server)
+        .delete_snapshot("pve1", GuestKind::Lxc, 200, "base")
+        .await
+        .unwrap();
+    let req = &server.requests()[0];
+    assert_eq!(req.method, "DELETE");
+    assert_eq!(req.target, "/api2/json/nodes/pve1/lxc/200/snapshot/base");
+}
+
+#[tokio::test]
+async fn create_snapshot_lxc_omits_vmstate() {
+    let (ca, server) = trusted_server(|_| ok(&fx("upid_response_handwritten.json"))).await;
+    let api = client(&ca, &server);
+    api.create_snapshot("pve1", GuestKind::Lxc, 200, "s1", "a note", true)
+        .await
+        .unwrap();
+    api.create_snapshot("pve1", GuestKind::Qemu, 101, "s2", "", true)
+        .await
+        .unwrap();
+    let bodies: Vec<String> = server
+        .requests()
+        .iter()
+        .map(|r| String::from_utf8(r.body.clone()).unwrap())
+        .collect();
+    assert_eq!(bodies[0], "snapname=s1&description=a+note");
+    assert_eq!(bodies[1], "snapname=s2&vmstate=1");
+    assert!(server.requests().iter().all(|r| r.method == "POST"));
 }

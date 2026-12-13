@@ -1,0 +1,6 @@
+{"data":[
+{"key":"cores","value":4},
+{"key":"memory","value":2048,"pending":4096},
+{"key":"name","value":"web01"},
+{"key":"net1","value":"virtio=BC:24:11:DD:EE:FF,bridge=vmbr1","delete":1}
+]}

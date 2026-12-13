@@ -1,0 +1,1 @@
+{"data":{"boot":"order=scsi0;net0","cores":4,"memory":"4096","name":"web01","net0":"virtio=BC:24:11:AA:BB:CC,bridge=vmbr0,firewall=1","onboot":1,"ostype":"l26","scsi0":"local-lvm:vm-101-disk-0,iothread=1,size=32G","sockets":1,"digest":"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"}}

@@ -1,4 +1,6 @@
 //! Lenient models for the Proxmox VE API (`/api2/json`) responses.
+use std::net::IpAddr;
+
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
@@ -409,4 +411,235 @@ pub fn parse_version(json: &str) -> Result<Version, ParseError> {
 
 pub fn parse_upid_response(json: &str) -> Result<Upid, ParseError> {
     Ok(serde_json::from_value(data(json)?)?)
+}
+
+// ---- guest detail -----------------------------------------------------------
+
+/// `status/current` of a guest.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct GuestStatus {
+    pub status: String,
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub uptime: Option<u64>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub cpu: Option<f64>,
+    #[serde(default, deserialize_with = "de_lenient_cpus")]
+    pub cpus: Option<u32>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub mem: Option<u64>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub maxmem: Option<u64>,
+    /// The QEMU guest agent is enabled in the config.
+    #[serde(default, deserialize_with = "de_flag")]
+    pub agent: bool,
+}
+
+pub fn parse_guest_status(json: &str) -> Result<GuestStatus, ParseError> {
+    Ok(serde_json::from_value(data(json)?)?)
+}
+
+/// One network interface of a guest and its parseable addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestInterface {
+    pub name: String,
+    pub addrs: Vec<IpAddr>,
+}
+
+/// Parses the QEMU guest agent's `network-get-interfaces`
+/// (`data.result[].ip-addresses[]."ip-address"`). Unparseable addresses are skipped.
+pub fn parse_agent_interfaces(json: &str) -> Result<Vec<GuestInterface>, ParseError> {
+    let d = data(json)?;
+    let result = match d.get("result") {
+        Some(Value::Array(a)) => a,
+        _ => return Err(ParseError::MissingData),
+    };
+    Ok(result
+        .iter()
+        .filter_map(|i| {
+            let name = i.get("name")?.as_str()?.to_string();
+            let addrs = i
+                .get("ip-addresses")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|a| a.get("ip-address")?.as_str()?.trim().parse().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some(GuestInterface { name, addrs })
+        })
+        .collect())
+}
+
+/// Parses an LXC container's `interfaces` (`name`, `inet`, `inet6`, the
+/// addresses carrying a `/prefix`). Unparseable addresses are skipped.
+pub fn parse_lxc_interfaces(json: &str) -> Result<Vec<GuestInterface>, ParseError> {
+    Ok(data_array(json)?
+        .iter()
+        .filter_map(|i| {
+            let name = i.get("name")?.as_str()?.to_string();
+            let addrs = ["inet", "inet6"]
+                .iter()
+                .filter_map(|k| i.get(k)?.as_str())
+                .filter_map(|a| a.split('/').next()?.trim().parse().ok())
+                .collect();
+            Some(GuestInterface { name, addrs })
+        })
+        .collect())
+}
+
+/// A guest's configuration in the server's key order, without the digest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestConfig {
+    pub digest: String,
+    pub entries: Vec<(String, String)>,
+}
+
+/// A JSON object read as its pairs in document order.
+struct Pairs(Vec<(String, Value)>);
+
+impl<'de> Deserialize<'de> for Pairs {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Pairs;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut m: A) -> Result<Pairs, A::Error> {
+                let mut pairs = Vec::new();
+                while let Some(entry) = m.next_entry::<String, Value>()? {
+                    pairs.push(entry);
+                }
+                Ok(Pairs(pairs))
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// A config or pending value as display text.
+fn value_text(v: &Value) -> Option<String> {
+    match v {
+        Value::Null => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(b) => Some(if *b { "1" } else { "0" }.to_string()),
+        other => Some(other.to_string()),
+    }
+}
+
+pub fn parse_guest_config(json: &str) -> Result<GuestConfig, ParseError> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        data: Option<Pairs>,
+    }
+    let Pairs(pairs) = serde_json::from_str::<Envelope>(json)?
+        .data
+        .ok_or(ParseError::MissingData)?;
+    let mut digest = String::new();
+    let mut entries = Vec::new();
+    for (key, value) in pairs {
+        let Some(text) = value_text(&value) else {
+            continue;
+        };
+        if key == "digest" {
+            digest = text;
+        } else {
+            entries.push((key, text));
+        }
+    }
+    Ok(GuestConfig { digest, entries })
+}
+
+/// One line of `pending`: the current value and the value waiting for a restart.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingEntry {
+    pub key: String,
+    pub value: Option<String>,
+    pub pending: Option<String>,
+    pub delete: bool,
+}
+
+pub fn parse_guest_pending(json: &str) -> Result<Vec<PendingEntry>, ParseError> {
+    Ok(data_array(json)?
+        .iter()
+        .filter_map(|e| {
+            Some(PendingEntry {
+                key: e.get("key")?.as_str()?.to_string(),
+                value: e.get("value").and_then(value_text),
+                pending: e.get("pending").and_then(value_text),
+                // 1 = delete pending, 2 = forced.
+                delete: match e.get("delete") {
+                    Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),
+                    Some(Value::Bool(b)) => *b,
+                    Some(Value::String(s)) => !s.is_empty() && s != "0",
+                    _ => false,
+                },
+            })
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snapshot {
+    pub name: String,
+    pub parent: Option<String>,
+    pub snaptime: Option<i64>,
+    pub description: String,
+    pub vmstate: bool,
+}
+
+#[derive(Deserialize)]
+struct RawSnapshot {
+    name: String,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    snaptime: Option<i64>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "de_flag")]
+    vmstate: bool,
+}
+
+/// Parses a snapshot list. The pseudo-snapshot `current` is dropped; its
+/// `parent` (the snapshot the guest is running on) is returned alongside.
+pub fn parse_snapshots(json: &str) -> Result<(Vec<Snapshot>, Option<String>), ParseError> {
+    let mut current = None;
+    let mut snapshots = Vec::new();
+    for v in data_array(json)? {
+        let Ok(raw) = serde_json::from_value::<RawSnapshot>(v) else {
+            continue;
+        };
+        if raw.name == "current" {
+            current = raw.parent.filter(|p| !p.is_empty());
+        } else {
+            snapshots.push(Snapshot {
+                name: raw.name,
+                parent: raw.parent.filter(|p| !p.is_empty()),
+                snaptime: raw.snaptime,
+                description: raw.description.unwrap_or_default(),
+                vmstate: raw.vmstate,
+            });
+        }
+    }
+    Ok((snapshots, current))
+}
+
+/// A config change: keys to set and keys to delete, guarded by the digest
+/// of the config it was made against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigEdit {
+    pub digest: String,
+    pub set: Vec<(String, String)>,
+    pub delete: Vec<String>,
+}
+
+/// What applying a [`ConfigEdit`] returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigApplied {
+    /// Applied synchronously (LXC).
+    Done,
+    /// Applied by a task (QEMU).
+    Task(Upid),
 }
