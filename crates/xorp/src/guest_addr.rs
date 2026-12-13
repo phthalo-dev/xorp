@@ -3,7 +3,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use proxmox_api::{GuestInterface, GuestKind};
+use proxmox_api::{ApiError, GuestInterface, GuestKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddrSource {
@@ -24,8 +24,31 @@ pub enum AddrState {
     NoAgent,
     Stopped,
     NoneFound,
+    /// The address query was refused (403): Proxmox's text, as
+    /// [`ApiError::message`] gives it.
+    Forbidden(String),
     /// Live addresses not fetched yet and no config addresses to show.
     Loading,
+}
+
+/// Why a live address query failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddrFailure {
+    /// No agent, the agent not answering, or any other error: shown as no
+    /// agent (QEMU) or no addresses (LXC), never as an error.
+    NoAgent,
+    /// Refused (403): the token lacks a permission, which the text names.
+    Forbidden(String),
+}
+
+impl AddrFailure {
+    /// `e`, as the address line treats it.
+    pub fn of(e: &ApiError) -> AddrFailure {
+        match e {
+            ApiError::Forbidden { .. } => AddrFailure::Forbidden(e.message()),
+            _ => AddrFailure::NoAgent,
+        }
+    }
 }
 
 fn parse_cfg_ip(s: &str) -> Option<IpAddr> {
@@ -141,7 +164,8 @@ pub fn ranked(live: &[GuestInterface], config: &[GuestAddr], show_all: bool) -> 
     out
 }
 
-/// `live`: `None` = not fetched yet; `Some(Err)` = the query failed.
+/// `live`: `None` = not fetched yet; `Some(Err)` = the query failed (a
+/// refusal is [`AddrState::Forbidden`] when no config address is shown).
 /// While `live` is `None` the result is `Addrs(config)`, or `Loading` with
 /// no config. After a successful answer, `NoneFound` means nothing is
 /// shown by default (no live address survives the default filter and
@@ -151,7 +175,7 @@ pub fn addr_state(
     kind: GuestKind,
     running: bool,
     agent_enabled: bool,
-    live: Option<&Result<Vec<GuestInterface>, ()>>,
+    live: Option<&Result<Vec<GuestInterface>, AddrFailure>>,
     config: &[GuestAddr],
 ) -> AddrState {
     let config_only = || {
@@ -169,7 +193,10 @@ pub fn addr_state(
     }
     match live {
         None => config_only().unwrap_or(AddrState::Loading),
-        Some(Err(())) => config_only().unwrap_or(match kind {
+        Some(Err(AddrFailure::Forbidden(text))) => {
+            config_only().unwrap_or_else(|| AddrState::Forbidden(text.clone()))
+        }
+        Some(Err(AddrFailure::NoAgent)) => config_only().unwrap_or(match kind {
             GuestKind::Qemu => AddrState::NoAgent,
             GuestKind::Lxc => AddrState::NoneFound,
         }),
@@ -319,13 +346,53 @@ mod tests {
         assert!(config_addrs(GuestKind::Lxc, &kv("netfoo", "ip=1.2.3.4")).is_empty());
     }
 
+    /// I2: a refused (403) address query is its own state, with Proxmox's
+    /// text; any other failure is still no agent (QEMU) or none found
+    /// (LXC). Config addresses are still listed first.
+    #[test]
+    fn forbidden_is_its_own_state() {
+        let forbidden = ApiError::Forbidden {
+            host: "pve.test".into(),
+            reason: "Permission check failed (/vms/101, VM.GuestAgent.Audit)".into(),
+        };
+        let text = forbidden.message();
+        assert!(text.contains("VM.GuestAgent.Audit"), "{text}");
+        assert_eq!(
+            AddrFailure::of(&forbidden),
+            AddrFailure::Forbidden(text.clone())
+        );
+        for quiet in [
+            ApiError::Timeout { host: "h".into() },
+            ApiError::Http {
+                host: "h".into(),
+                status: 500,
+                reason: "QEMU guest agent is not running".into(),
+            },
+        ] {
+            assert_eq!(AddrFailure::of(&quiet), AddrFailure::NoAgent);
+        }
+        let refused = Err(AddrFailure::Forbidden(text.clone()));
+        for kind in [GuestKind::Qemu, GuestKind::Lxc] {
+            assert_eq!(
+                addr_state(kind, true, true, Some(&refused), &[]),
+                AddrState::Forbidden(text.clone()),
+                "{kind:?}"
+            );
+        }
+        let cfg = config_addrs(GuestKind::Qemu, &kv("ipconfig0", "ip=10.0.0.9/24"));
+        assert_eq!(
+            addr_state(GuestKind::Qemu, true, true, Some(&refused), &cfg),
+            AddrState::Addrs(cfg)
+        );
+    }
+
     #[test]
     fn states() {
         let cfg = config_addrs(GuestKind::Qemu, &kv("ipconfig0", "ip=10.0.0.9/24"));
         let q = GuestKind::Qemu;
         assert_eq!(addr_state(q, false, true, None, &[]), AddrState::Stopped);
         assert_eq!(
-            addr_state(q, true, true, Some(&Err(())), &[]),
+            addr_state(q, true, true, Some(&Err(AddrFailure::NoAgent)), &[]),
             AddrState::NoAgent
         );
         assert_eq!(addr_state(q, true, false, None, &[]), AddrState::NoAgent);
@@ -338,11 +405,17 @@ mod tests {
             AddrState::Addrs(cfg.clone())
         );
         assert_eq!(
-            addr_state(q, true, true, Some(&Err(())), &cfg),
+            addr_state(q, true, true, Some(&Err(AddrFailure::NoAgent)), &cfg),
             AddrState::Addrs(cfg.clone())
         );
         assert_eq!(
-            addr_state(GuestKind::Lxc, true, false, Some(&Err(())), &[]),
+            addr_state(
+                GuestKind::Lxc,
+                true,
+                false,
+                Some(&Err(AddrFailure::NoAgent)),
+                &[]
+            ),
             AddrState::NoneFound
         );
     }

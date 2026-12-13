@@ -105,7 +105,9 @@ use crate::connect_view::{
     AlreadyOpen, ConnectView, OnConnected, SwitchToAddServer, TrustCancelled,
 };
 use crate::container_picker::{Container, ContainerPicker, PickerEvent};
-use crate::guest_addr::{AddrState, GuestAddr, addr_state, config_addrs, ssh_candidates};
+use crate::guest_addr::{
+    AddrFailure, AddrState, GuestAddr, addr_state, config_addrs, ssh_candidates,
+};
 use crate::guest_detail::view::detail_label;
 use crate::guest_detail::{DetailData, GuestDetail, GuestDetailEvent};
 use crate::host_key_prompt::{HostKeyPrompt, PromptEvent};
@@ -374,24 +376,30 @@ struct GuestFetch {
 type Fetched = (
     proxmox_api::GuestKind,
     Option<proxmox_api::GuestStatus>,
-    Option<Result<Vec<proxmox_api::GuestInterface>, ()>>,
+    Option<Result<Vec<proxmox_api::GuestInterface>, AddrFailure>>,
     Option<proxmox_api::GuestConfig>,
 );
 
-/// The addresses SSH may try, ranked, from what a fetch found: none for a
-/// guest that isn't running (its config's addresses can't answer).
-fn fetched_ranked(fetched: &Fetched) -> Vec<GuestAddr> {
+/// What a fetch found, as the Summary's address line would show it; `None`
+/// for a guest not known to run (its config's addresses can't answer).
+fn fetched_state(fetched: &Fetched) -> Option<AddrState> {
     let (kind, status, live, config) = fetched;
     if status.as_ref().is_none_or(|s| s.status != "running") {
-        return Vec::new();
+        return None;
     }
     let config = config
         .as_ref()
         .map(|c| config_addrs(*kind, &c.entries))
         .unwrap_or_default();
     let agent = status.as_ref().is_some_and(|s| s.agent);
-    match addr_state(*kind, true, agent, live.as_ref(), &config) {
-        AddrState::Addrs(addrs) => addrs,
+    Some(addr_state(*kind, true, agent, live.as_ref(), &config))
+}
+
+/// The addresses SSH may try, ranked, from what a fetch found: none for a
+/// guest that isn't running.
+fn fetched_ranked(fetched: &Fetched) -> Vec<GuestAddr> {
+    match fetched_state(fetched) {
+        Some(AddrState::Addrs(addrs)) => addrs,
         _ => Vec::new(),
     }
 }
@@ -1101,7 +1109,7 @@ impl Workspace {
                     client
                         .guest_interfaces(&node, kind, vmid)
                         .await
-                        .map_err(|_| ()),
+                        .map_err(|e| AddrFailure::of(&e)),
                 )
             } else {
                 None
@@ -1150,6 +1158,9 @@ impl Workspace {
         let hosts = self.guest_hosts_now(server, vmid, clicked, Some(&ranked), cx);
         if !hosts.is_empty() {
             session.update(cx, |n, cx| n.set_guest_hosts(hosts, window, cx));
+        } else if let Some(AddrState::Forbidden(text)) = fetched.as_ref().and_then(fetched_state) {
+            // Asking again won't help until the token's permissions change.
+            session.update(cx, |n, cx| n.stop_waiting(text, cx));
         }
     }
 
@@ -5339,6 +5350,67 @@ mod workspace_tests {
         };
         data(&env, 102, &mut cx).update(&mut cx, |d, cx| d.set_for_test(Some(stopped), None, cx));
         assert!(!data(&env, 102, &mut cx).read_with(&cx, |d, _| d.running()));
+    }
+
+    /// I2: the one-shot fetch's address query is refused (403): the
+    /// waiting session stops waiting and says which permission, instead of
+    /// waiting for an address forever.
+    #[test]
+    fn forbidden_addrs_stop_a_waiting_session() {
+        use proxmox_api::test_support::{ok, reply, self_signed, serve_http};
+
+        let leaf = self_signed(&["pve.test"]);
+        let server = crate::runtime::tokio().block_on(serve_http(&leaf, |r| {
+            let path = r.target.split('?').next().unwrap_or_default().to_owned();
+            if path.ends_with("/status/current") {
+                ok(r#"{"data":{"status":"running","uptime":60,"cpus":2,"agent":1}}"#)
+            } else if path.ends_with("/agent/network-get-interfaces") {
+                reply(
+                    "403 Permission check failed (/vms/101, VM.GuestAgent.Audit)",
+                    r#"{"data":null}"#,
+                )
+            } else if path.ends_with("/config") {
+                ok(r#"{"data":{"digest":"abc","name":"web"}}"#)
+            } else {
+                reply("404 Not Found", r#"{"data":null}"#)
+            }
+        }));
+        let mut config = lab();
+        config.host = "127.0.0.1".into();
+        config.port = server.addr.port();
+        config.record_trust(proxmox_api::tls::Fingerprint::of_der(&leaf.cert), false);
+        let mut settings = Settings::default();
+        settings.upsert_server(config);
+        let mut cx = TestAppContext::single();
+        let (env, calls) = open_recording(settings, |_| Some(refused()), &mut cx);
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_client_for_test("s1", cx);
+            s.set_resources_for_test(
+                "s1",
+                vec![guest_row(
+                    proxmox_api::GuestKind::Qemu,
+                    101,
+                    "web",
+                    "running",
+                )],
+                cx,
+            );
+        });
+        ssh_to(&env, 101, None, &mut cx);
+        wait_until(&mut cx, "the session to stop waiting", |cx| {
+            !matches!(state_of(&env, 0, cx), NodeState::Waiting { .. })
+        });
+        let NodeState::Disconnected { reason } = state_of(&env, 0, &mut cx) else {
+            panic!("{:?}", state_of(&env, 0, &mut cx));
+        };
+        assert!(
+            reason.contains("Permission check failed (/vms/101, VM.GuestAgent.Audit)"),
+            "{reason}"
+        );
+        assert!(calls_now(&calls).is_empty(), "nothing to connect to");
+        servers(&env, &mut cx).update(&mut cx, |s, cx| s.remove("s1", cx));
+        cx.run_until_parked();
+        crate::runtime::tokio().block_on(server.stop());
     }
 
     /// SSH to a guest without its detail tab (the menu): one status,

@@ -16,7 +16,7 @@ use proxmox_api::{
     Resource, Snapshot, Upid,
 };
 
-use crate::guest_addr::{AddrState, addr_state, config_addrs};
+use crate::guest_addr::{AddrFailure, AddrState, addr_state, config_addrs};
 use crate::poll::backoff;
 use crate::servers::{Servers, ServersEvent, on_tokio, task_stopped};
 
@@ -208,9 +208,10 @@ pub struct DetailData {
     /// Where the guest runs now; follows a migration.
     pub node: String,
     pub status: Option<GuestStatus>,
-    /// Live addresses: `None` not fetched yet, `Some(Err(()))` the query
-    /// failed (no agent, agent not answering). Never an error text.
-    pub live: Option<Result<Vec<GuestInterface>, ()>>,
+    /// Live addresses: `None` not fetched yet, `Some(Err(_))` the query
+    /// failed: refused (403, with Proxmox's text), or anything else (no
+    /// agent, agent not answering), which is never an error text.
+    pub live: Option<Result<Vec<GuestInterface>, AddrFailure>>,
     pub config: Option<GuestConfig>,
     /// `pending`, fetched with `config`.
     pub pending: Vec<PendingEntry>,
@@ -376,7 +377,7 @@ impl DetailData {
     pub(crate) fn set_for_test(
         &mut self,
         status: Option<GuestStatus>,
-        live: Option<Result<Vec<GuestInterface>, ()>>,
+        live: Option<Result<Vec<GuestInterface>, AddrFailure>>,
         cx: &mut Context<Self>,
     ) {
         self.status = status;
@@ -651,8 +652,10 @@ impl DetailData {
                 changed |= replace(&mut self.live, Some(Ok(ifaces)));
             }
             // No agent, or it didn't answer: shown as such, never as an
-            // error or a notice.
-            Fetched::Addrs(Err(_)) => changed |= replace(&mut self.live, Some(Err(()))),
+            // error or a notice. A refusal says which permission.
+            Fetched::Addrs(Err(e)) => {
+                changed |= replace(&mut self.live, Some(Err(AddrFailure::of(&e))))
+            }
             Fetched::Config(Ok((config, pending))) => {
                 changed |= ok(DetailKind::Config, self);
                 changed |= replace(&mut self.config, Some(config));
@@ -931,6 +934,8 @@ mod tests {
         resources: String,
         /// LXC `interfaces` answers 500.
         agent_fails: bool,
+        /// LXC `interfaces` answers 403 with Proxmox's reason.
+        agent_forbidden: bool,
         /// Every guest request to this node answers 500.
         failing_node: Option<String>,
     }
@@ -977,7 +982,12 @@ mod tests {
         } else if path.ends_with("/status/current") {
             ok(r#"{"data":{"status":"running","uptime":60,"cpus":2}}"#)
         } else if path.ends_with("/interfaces") {
-            if canned.agent_fails {
+            if canned.agent_forbidden {
+                reply(
+                    "403 Permission check failed (/vms/101, VM.Audit)",
+                    r#"{"data":null}"#,
+                )
+            } else if canned.agent_fails {
                 reply("500 Internal Server Error", r#"{"data":null}"#)
             } else {
                 ok(r#"{"data":[{"name":"eth0","inet":"192.168.1.40/24"}]}"#)
@@ -1010,6 +1020,7 @@ mod tests {
         let canned = Arc::new(Mutex::new(Canned {
             resources: guests_json(vmids),
             agent_fails: false,
+            agent_forbidden: false,
             failing_node: None,
         }));
         let handler_canned = canned.clone();
@@ -1236,11 +1247,41 @@ mod tests {
         tab.update(&mut cx, |d, cx| d.set_visible(true, cx));
         settle(std::slice::from_ref(&tab), &mut cx);
         tab.read_with(&cx, |d, _| {
-            assert_eq!(d.live, Some(Err(())));
+            assert_eq!(d.live, Some(Err(AddrFailure::NoAgent)));
             assert_eq!(d.error(DetailKind::Addrs), None);
             assert!(d.status.is_some());
         });
         assert!(*changed.lock().unwrap() > 0);
+        assert_eq!(*seen.lock().unwrap(), Vec::<ServersEvent>::new());
+        env.stop(&mut cx);
+    }
+
+    /// I2: a refused address query is kept as a refusal with Proxmox's
+    /// text, not as no agent; still no error text and no server event.
+    #[test]
+    fn forbidden_addrs_keep_the_permission() {
+        let mut cx = TestAppContext::single();
+        let env = env(&[101], &mut cx);
+        env.canned.lock().unwrap().agent_forbidden = true;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        cx.update(|cx| {
+            cx.subscribe(&env.servers, move |_, e: &ServersEvent, _| {
+                sink.lock().unwrap().push(e.clone())
+            })
+            .detach()
+        });
+        let tab = env.tab(101, &mut cx);
+        tab.update(&mut cx, |d, cx| d.set_visible(true, cx));
+        settle(std::slice::from_ref(&tab), &mut cx);
+        tab.read_with(&cx, |d, _| {
+            let Some(Err(AddrFailure::Forbidden(text))) = &d.live else {
+                panic!("not a refusal: {:?}", d.live);
+            };
+            assert!(text.contains("Permission check failed (/vms/101, VM.Audit)"));
+            assert_eq!(d.addrs(), AddrState::Forbidden(text.clone()));
+            assert_eq!(d.error(DetailKind::Addrs), None);
+        });
         assert_eq!(*seen.lock().unwrap(), Vec::<ServersEvent>::new());
         env.stop(&mut cx);
     }
@@ -1309,7 +1350,11 @@ mod tests {
             for kind in DetailKind::ALL {
                 assert_eq!(d.error(kind), None, "{kind:?}");
             }
-            assert_ne!(d.live, Some(Err(())), "the old node's failure isn't kept");
+            assert_ne!(
+                d.live,
+                Some(Err(AddrFailure::NoAgent)),
+                "the old node's failure isn't kept"
+            );
         });
         let seen = env.guest_requests(0);
         assert!(

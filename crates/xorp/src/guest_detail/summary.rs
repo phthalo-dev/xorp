@@ -16,7 +16,7 @@ use gpui::{
 use proxmox_api::{GuestInterface, GuestKind};
 
 use super::view::{GuestDetail, GuestDetailEvent};
-use crate::guest_addr::{AddrSource, AddrState, GuestAddr, config_addrs, ranked};
+use crate::guest_addr::{AddrFailure, AddrSource, AddrState, GuestAddr, config_addrs, ranked};
 use crate::sidebar::Tooltip;
 use crate::tree_shell::START_GUEST_FIRST;
 
@@ -36,11 +36,12 @@ pub const PCT_ENTER_BUTTON: &str = "Shell (pct enter)";
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 
 /// Why no address is listed, for the states that list none.
-pub fn why_line(state: &AddrState) -> Option<&'static str> {
+pub fn why_line(state: &AddrState) -> Option<&str> {
     match state {
         AddrState::NoAgent => Some(NO_AGENT_TEXT),
         AddrState::Stopped => Some(STOPPED_TEXT),
         AddrState::NoneFound => Some(NONE_FOUND_TEXT),
+        AddrState::Forbidden(text) => Some(text),
         AddrState::Addrs(_) | AddrState::Loading => None,
     }
 }
@@ -65,7 +66,7 @@ pub fn login_as_text(user: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AddrLine {
     pub addrs: Vec<GuestAddr>,
-    pub why: Option<&'static str>,
+    pub why: Option<String>,
     /// `Show all` or `Show fewer`, when there is more than the default.
     pub toggle: Option<&'static str>,
 }
@@ -75,7 +76,7 @@ pub struct AddrLine {
 /// ones the default hides (loopback, link-local, bridges) too.
 pub fn addr_line(
     state: &AddrState,
-    live: Option<&Result<Vec<GuestInterface>, ()>>,
+    live: Option<&Result<Vec<GuestInterface>, AddrFailure>>,
     config: &[GuestAddr],
     show_all: bool,
 ) -> AddrLine {
@@ -91,7 +92,9 @@ pub fn addr_line(
     };
     if all.len() <= shown.len() {
         return AddrLine {
-            why: why_line(state).filter(|_| shown.is_empty()),
+            why: why_line(state)
+                .filter(|_| shown.is_empty())
+                .map(str::to_owned),
             addrs: shown,
             toggle: None,
         };
@@ -104,7 +107,9 @@ pub fn addr_line(
         }
     } else {
         AddrLine {
-            why: why_line(state).filter(|_| shown.is_empty()),
+            why: why_line(state)
+                .filter(|_| shown.is_empty())
+                .map(str::to_owned),
             addrs: shown,
             toggle: Some(SHOW_ALL),
         }
@@ -438,13 +443,25 @@ mod tests {
             Some("Start the guest to see its addresses.")
         );
         assert_eq!(why_line(&AddrState::NoneFound), Some("No addresses found."));
+        // I2: a refusal shows Proxmox's text, not the agent line.
+        let refused = "The API token can't do that on pve.test: Permission check failed \
+                       (/vms/101, VM.GuestAgent.Audit)";
+        assert_eq!(
+            why_line(&AddrState::Forbidden(refused.into())),
+            Some(refused)
+        );
         assert_eq!(why_line(&AddrState::Loading), None);
         assert_eq!(why_line(&AddrState::Addrs(vec![cfg("10.0.0.5")])), None);
 
         // Through the line: a why-line only when nothing is listed.
-        for state in [AddrState::NoAgent, AddrState::Stopped, AddrState::NoneFound] {
+        for state in [
+            AddrState::NoAgent,
+            AddrState::Stopped,
+            AddrState::NoneFound,
+            AddrState::Forbidden(refused.into()),
+        ] {
             let line = addr_line(&state, None, &[], false);
-            assert_eq!(line.why, why_line(&state));
+            assert_eq!(line.why.as_deref(), why_line(&state));
             assert!(line.addrs.is_empty());
             assert_eq!(line.toggle, None);
         }
@@ -455,7 +472,7 @@ mod tests {
             ifc("docker0", &["172.17.0.1"]),
         ]);
         let hidden = addr_line(&AddrState::NoneFound, Some(&live), &[], false);
-        assert_eq!(hidden.why, Some("No addresses found."));
+        assert_eq!(hidden.why.as_deref(), Some("No addresses found."));
         assert_eq!(hidden.toggle, Some("Show all"));
         let all = addr_line(&AddrState::NoneFound, Some(&live), &[], true);
         assert_eq!(all.why, None);

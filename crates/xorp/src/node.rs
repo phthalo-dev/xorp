@@ -664,6 +664,15 @@ impl NodeSession {
         self.set_address(first.host, window, cx);
     }
 
+    /// A waiting guest session that can't get an address (its query was
+    /// refused): it stops waiting, [`NodeState::Disconnected`] with
+    /// `reason`. Reconnect waits and asks again. Nothing unless waiting.
+    pub fn stop_waiting(&mut self, reason: String, cx: &mut Context<Self>) {
+        if matches!(self.state, NodeState::Waiting { .. }) {
+            self.set_state(NodeState::Disconnected { reason }, cx);
+        }
+    }
+
     /// A waiting node's new status text.
     pub fn set_waiting_reason(&mut self, reason: String, cx: &mut Context<Self>) {
         if matches!(&self.state, NodeState::Waiting { reason: r } if *r != reason) {
