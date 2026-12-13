@@ -29,6 +29,9 @@ pub const SHOW_ALL: &str = "Show all";
 pub const SHOW_FEWER: &str = "Show fewer";
 pub const SSH_BUTTON: &str = "SSH to this guest";
 pub const SET_ADDRESS: &str = "Set SSH address…";
+/// The Summary's button for a container's `pct enter` shell, named as the
+/// menu item is.
+pub const PCT_ENTER_BUTTON: &str = "Shell (pct enter)";
 /// How long "Copied" shows by an address clicked.
 const COPIED_FOR: Duration = Duration::from_millis(1500);
 
@@ -171,6 +174,12 @@ pub fn agent_text(enabled: bool) -> &'static str {
     if enabled { "Enabled" } else { "Not enabled" }
 }
 
+/// "Shell (pct enter)": `None` (not shown) for a VM; for a container,
+/// why it is off, if it is.
+pub fn pct_enter_button(kind: GuestKind, running: bool) -> Option<Option<&'static str>> {
+    (kind == GuestKind::Lxc).then(|| ssh_disabled_reason(running))
+}
+
 /// Why SSH to the guest is off, as the button's tooltip: it isn't running.
 pub fn ssh_disabled_reason(running: bool) -> Option<&'static str> {
     (!running).then_some(START_GUEST_FIRST)
@@ -288,6 +297,27 @@ impl GuestDetail {
                 d.text_color(muted)
                     .tooltip(move |_, cx| cx.new(|_| Tooltip(SharedString::from(reason))).into())
             });
+        let pct_enter = pct_enter_button(kind, running).map(|disabled| {
+            div()
+                .id("summary-pct-enter")
+                .flex_none()
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(muted)
+                .child(PCT_ENTER_BUTTON)
+                .when(disabled.is_none(), |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(theme.selection))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(GuestDetailEvent::PctEnter)))
+                })
+                .when_some(disabled, |d, reason| {
+                    d.text_color(muted).tooltip(move |_, cx| {
+                        cx.new(|_| Tooltip(SharedString::from(reason))).into()
+                    })
+                })
+        });
         let address_text = match &address {
             Some(address) => format!("{SET_ADDRESS} ({address})"),
             None => SET_ADDRESS.to_owned(),
@@ -297,6 +327,7 @@ impl GuestDetail {
             .items_center()
             .gap(px(14.))
             .child(ssh_button)
+            .children(pct_enter)
             .child(
                 link("summary-login-as", login_as_text(&user))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(GuestDetailEvent::LoginAs))),
@@ -446,6 +477,20 @@ mod tests {
         assert_eq!(ssh_disabled_reason(true), None);
         assert_eq!(kind_text(101, GuestKind::Qemu), "VMID 101 · VM");
         assert_eq!(kind_text(200, GuestKind::Lxc), "VMID 200 · Container");
+    }
+
+    /// I1: "Shell (pct enter)" is offered for containers only, and only
+    /// enabled while the container runs.
+    #[test]
+    fn pct_enter_button_for_running_containers() {
+        assert_eq!(PCT_ENTER_BUTTON, "Shell (pct enter)");
+        assert_eq!(pct_enter_button(GuestKind::Qemu, true), None);
+        assert_eq!(pct_enter_button(GuestKind::Qemu, false), None);
+        assert_eq!(pct_enter_button(GuestKind::Lxc, true), Some(None));
+        assert_eq!(
+            pct_enter_button(GuestKind::Lxc, false),
+            Some(Some("Start the guest first."))
+        );
     }
 
     /// Review Focus #5's Docker host: the default line leads with the

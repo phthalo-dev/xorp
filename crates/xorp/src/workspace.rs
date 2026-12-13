@@ -879,6 +879,23 @@ impl Workspace {
         }
     }
 
+    /// "Shell (pct enter)" on container `vmid` (its menu item, its
+    /// Summary): a window entering it in its node's session. A container
+    /// that isn't running is refused.
+    fn pct_enter(&mut self, server: &str, vmid: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let guest = self.servers.read(cx).state(server).and_then(|s| {
+            GuestInfo::find(&s.resources, vmid).map(|g| (g.node.to_owned(), g.container()))
+        });
+        let Some((node, container)) = guest else {
+            return;
+        };
+        if !self.guest_running(server, vmid, cx) {
+            self.show_window_notice(START_GUEST_FIRST.to_owned(), cx);
+            return;
+        }
+        self.enter_container(server, &node, container, window, cx);
+    }
+
     // ---- detail tabs ----
 
     /// Opens guest `vmid`'s detail tab, or focuses it if it is open.
@@ -913,6 +930,18 @@ impl Workspace {
         self.nodes
             .iter()
             .position(|e| e.node.read(cx).origin.is_guest(server, vmid))
+    }
+
+    /// Whether guest `vmid` of server `server` runs: by its detail tab if
+    /// one is open (the newer of its status and the resources list), else
+    /// by the resources list.
+    fn guest_running(&self, server: &str, vmid: u32, cx: &App) -> bool {
+        match self.details.iter().find(|d| d.is(server, vmid)) {
+            Some(d) => d.data.read(cx).running(),
+            None => self.servers.read(cx).state(server).is_some_and(|s| {
+                GuestInfo::find(&s.resources, vmid).is_some_and(|g| g.status == "running")
+            }),
+        }
     }
 
     /// SSH to the guest (its menu item, its Summary): focuses its session,
@@ -1219,6 +1248,7 @@ impl Workspace {
             }
             GuestDetailEvent::LoginAs => self.open_guest_form(&server, vmid, true, window, cx),
             GuestDetailEvent::SetAddress => self.open_guest_form(&server, vmid, false, window, cx),
+            GuestDetailEvent::PctEnter => self.pct_enter(&server, vmid, window, cx),
         }
     }
 
@@ -1678,12 +1708,7 @@ impl Workspace {
             }
             // M3's Enter on a running container.
             (MenuItem::PctEnter, RowKey::Guest { server, vmid }) => {
-                let guest = self.servers.read(cx).state(server).and_then(|s| {
-                    GuestInfo::find(&s.resources, *vmid).map(|g| (g.node.to_owned(), g.container()))
-                });
-                if let Some((node, container)) = guest {
-                    self.enter_container(server, &node, container, window, cx);
-                }
+                self.pct_enter(server, *vmid, window, cx)
             }
             (MenuItem::Power(action), RowKey::Guest { server, vmid }) => {
                 let sent = self
@@ -5216,6 +5241,49 @@ mod workspace_tests {
             Some("Start the guest first.")
         );
         assert!(calls_now(&calls).is_empty());
+    }
+
+    /// I1: the Summary's "Shell (pct enter)" does what the menu item does:
+    /// the node's session opens with the container queued. A stopped
+    /// container is refused.
+    #[test]
+    fn detail_pct_enter_opens_the_node_shell() {
+        use proxmox_api::GuestKind::Lxc;
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_resources_for_test(
+                "s1",
+                vec![
+                    guest_row(Lxc, 101, "web", "running"),
+                    guest_row(Lxc, 103, "db", "stopped"),
+                ],
+                cx,
+            );
+            s.emit_for_test(ServersEvent::Changed("s1".into()), cx);
+        });
+        cx.run_until_parked();
+
+        open_detail(&env, 103, &mut cx);
+        view(&env, 103, &mut cx).update(&mut cx, |_, cx| cx.emit(GuestDetailEvent::PctEnter));
+        cx.run_until_parked();
+        assert!(nodes(&env, &mut cx).is_empty(), "stopped: nothing opens");
+        assert_eq!(
+            env.ws.read_with(&cx, |ws, _| ws.notice.clone()).as_deref(),
+            Some("Start the guest first.")
+        );
+
+        open_detail(&env, 101, &mut cx);
+        // The Summary draws with the button.
+        cx.update_window(env.window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        view(&env, 101, &mut cx).update(&mut cx, |_, cx| cx.emit(GuestDetailEvent::PctEnter));
+        cx.run_until_parked();
+        let opened = nodes(&env, &mut cx);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].0, tree_origin("pve1"));
+        let queued = env.ws.read_with(&cx, |ws, _| ws.nodes[0].queued.clone());
+        assert_eq!(queued.iter().map(|c| c.vmid).collect::<Vec<_>>(), vec![101]);
     }
 
     /// SSH to a guest without its detail tab (the menu): one status,

@@ -105,6 +105,8 @@ pub enum GuestDetailEvent {
     LoginAs,
     /// "Set SSH address…".
     SetAddress,
+    /// "Shell (pct enter)", a container's: as the menu item.
+    PctEnter,
 }
 
 /// One guest's detail tab.
