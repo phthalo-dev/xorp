@@ -331,6 +331,12 @@ impl DetailData {
         self.stale
     }
 
+    /// Tests: `kind` is due to be (or being) fetched again.
+    #[cfg(test)]
+    pub(crate) fn wanted(&self, kind: DetailKind) -> bool {
+        self.clock.wanted(kind)
+    }
+
     /// `kind`'s request is in flight.
     pub fn loading(&self, kind: DetailKind) -> bool {
         self.clock.in_flight(kind)
@@ -484,7 +490,9 @@ impl DetailData {
     /// Re-reads the server and sends what is due (if visible).
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.resync(cx);
-        if !self.visible || self.gone {
+        // A restored tab doesn't know its guest's node until the server's
+        // resources arrive: nothing to ask until then.
+        if !self.visible || self.gone || self.node.is_empty() {
             return;
         }
         let Some((client, endpoint_gen)) = self.servers.read(cx).client_for(&self.server) else {

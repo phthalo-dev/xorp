@@ -34,6 +34,13 @@ const CONFIRM_WIDTH: f32 = 280.;
 /// One entry of a row's action menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuItem {
+    /// A guest's detail tab (what Enter on its row does too).
+    OpenDetails,
+    /// An SSH session into the guest itself.
+    SshToGuest,
+    /// A container's shell through its node: a tmux window running `pct
+    /// enter` (what Enter on a running container did in M3).
+    PctEnter,
     Power(PowerAction),
     /// A stopped container: start it, then open its shell.
     StartAndEnter,
@@ -52,6 +59,9 @@ pub enum MenuItem {
 impl MenuItem {
     pub fn label(self) -> &'static str {
         match self {
+            MenuItem::OpenDetails => "Open details",
+            MenuItem::SshToGuest => "SSH to guest",
+            MenuItem::PctEnter => "Shell (pct enter)",
             MenuItem::Power(PowerAction::Start) => "Start",
             MenuItem::Power(PowerAction::Shutdown) => "Shutdown",
             MenuItem::Power(PowerAction::Stop) => "Stop",
@@ -79,11 +89,14 @@ impl MenuItem {
 
 /// The items a row's menu shows, each with whether it is enabled.
 ///
-/// - A guest (`guest_status` is its `/cluster/resources` status): running
-///   offers Shutdown, Reboot and Stop; stopped offers Start; paused offers
-///   Stop; a template or any other status offers no power item. A stopped
-///   container (`lxc`) offers Start and enter first. While a power action
-///   is `pending` for it, every power and start item is disabled.
+/// - A guest (`guest_status` is its `/cluster/resources` status): Open
+///   details first, always (a template offers nothing else). Then SSH to
+///   guest and, for a container (`lxc`), Shell (pct enter), both enabled
+///   only while it runs. Then its power items: running offers Shutdown,
+///   Reboot and Stop; stopped offers Start; paused offers Stop; any other
+///   status none. A stopped container offers Start and enter before them.
+///   While a power action is `pending` for it, every power and start item
+///   is disabled.
 /// - A node: Shell and Set SSH address….
 /// - A server: Edit, Trust new certificate… (enabled only when
 ///   `cert_mismatch`) and Remove.
@@ -99,8 +112,14 @@ pub fn menu_items(
     use PowerAction::*;
     match row {
         RowKey::Guest { .. } => {
+            let mut items = vec![(MenuItem::OpenDetails, true)];
             if template {
-                return Vec::new();
+                return items;
+            }
+            let running = guest_status == Some("running");
+            items.push((MenuItem::SshToGuest, running));
+            if lxc {
+                items.push((MenuItem::PctEnter, running));
             }
             let power: &[PowerAction] = match guest_status {
                 Some("running") => &[Shutdown, Reboot, Stop],
@@ -109,11 +128,13 @@ pub fn menu_items(
                 _ => &[],
             };
             let enter = (lxc && guest_status == Some("stopped")).then_some(MenuItem::StartAndEnter);
-            enter
-                .into_iter()
-                .chain(power.iter().map(|&a| MenuItem::Power(a)))
-                .map(|item| (item, !pending))
-                .collect()
+            items.extend(
+                enter
+                    .into_iter()
+                    .chain(power.iter().map(|&a| MenuItem::Power(a)))
+                    .map(|item| (item, !pending)),
+            );
+            items
         }
         RowKey::Node { .. } => vec![(MenuItem::Shell, true), (MenuItem::SetSshAddress, true)],
         RowKey::Server(_) => vec![
@@ -127,7 +148,7 @@ pub fn menu_items(
 
 /// The menu for `row` as the servers stand now: its title and items.
 /// `None` when the row offers nothing (storage) or is gone. A guest always
-/// gets a menu, empty for a template.
+/// gets a menu (a template: Open details only).
 pub fn menu_for(row: &RowKey, servers: &Servers) -> Option<(String, Vec<(MenuItem, bool)>)> {
     let state = servers.state(row.server())?;
     let (title, guest_status, template, pending, lxc) = match row {
@@ -518,12 +539,22 @@ mod tests {
         MenuItem::Power(action)
     }
 
+    /// A VM's items after Open details and SSH to guest: its power items.
+    fn vm_power(status: &str, template: bool, pending: bool) -> Vec<(MenuItem, bool)> {
+        let items = menu_items(&guest(), Some(status), template, pending, false, false);
+        if template {
+            assert_eq!(items, vec![(MenuItem::OpenDetails, true)], "template");
+            return Vec::new();
+        }
+        assert_eq!(items[0], (MenuItem::OpenDetails, true));
+        assert_eq!(items[1], (MenuItem::SshToGuest, status == "running"));
+        items[2..].to_vec()
+    }
+
     #[test]
     fn menu_items_by_status() {
         use PowerAction::*;
-        let items = |status, template, pending| {
-            menu_items(&guest(), Some(status), template, pending, false, false)
-        };
+        let items = vm_power;
         assert_eq!(
             items("running", false, false),
             vec![
@@ -572,12 +603,30 @@ mod tests {
         assert_eq!(menu_items(&group, None, false, false, false, false), vec![]);
     }
 
+    /// A container's items after Open details, SSH to guest and Shell (pct
+    /// enter): Start and enter and its power items.
+    fn ct_power(status: &str, template: bool, pending: bool) -> Vec<(MenuItem, bool)> {
+        let items = menu_items(&guest(), Some(status), template, pending, false, true);
+        if template {
+            assert_eq!(items, vec![(MenuItem::OpenDetails, true)], "template");
+            return Vec::new();
+        }
+        let running = status == "running";
+        assert_eq!(
+            items[..3],
+            [
+                (MenuItem::OpenDetails, true),
+                (MenuItem::SshToGuest, running),
+                (MenuItem::PctEnter, running)
+            ]
+        );
+        items[3..].to_vec()
+    }
+
     #[test]
     fn stopped_container_offers_start_and_enter_first() {
         use PowerAction::*;
-        let items = |status, template, pending| {
-            menu_items(&guest(), Some(status), template, pending, false, true)
-        };
+        let items = ct_power;
         assert_eq!(
             items("stopped", false, false),
             vec![(MenuItem::StartAndEnter, true), (power(Start), true)]
@@ -592,11 +641,69 @@ mod tests {
         assert_eq!(items("paused", false, false), vec![(power(Stop), true)]);
         // A stopped VM: Start only.
         assert_eq!(
-            menu_items(&guest(), Some("stopped"), false, false, false, false),
+            vm_power("stopped", false, false),
             vec![(power(Start), true)]
         );
         assert_eq!(MenuItem::StartAndEnter.label(), "Start and enter");
         assert_eq!(MenuItem::SetSshAddress.label(), "Set SSH address…");
+    }
+
+    /// Every guest's menu starts with Open details, templates included.
+    #[test]
+    fn guest_menu_has_open_details_first() {
+        for lxc in [false, true] {
+            for status in ["running", "stopped", "paused", "unknown"] {
+                for template in [false, true] {
+                    let items = menu_items(&guest(), Some(status), template, false, false, lxc);
+                    assert_eq!(
+                        items.first(),
+                        Some(&(MenuItem::OpenDetails, true)),
+                        "{lxc} {status} {template}"
+                    );
+                }
+            }
+        }
+        assert_eq!(MenuItem::OpenDetails.label(), "Open details");
+        assert!(!needs_confirm(&MenuItem::OpenDetails));
+    }
+
+    /// SSH to guest: VMs and containers, not templates; enabled only while
+    /// the guest runs (a pending power action doesn't disable it).
+    #[test]
+    fn ssh_disabled_when_stopped() {
+        let ssh = |status, template, pending, lxc| {
+            menu_items(&guest(), Some(status), template, pending, false, lxc)
+                .into_iter()
+                .find(|(item, _)| *item == MenuItem::SshToGuest)
+                .map(|(_, enabled)| enabled)
+        };
+        for lxc in [false, true] {
+            assert_eq!(ssh("running", false, false, lxc), Some(true));
+            assert_eq!(ssh("running", false, true, lxc), Some(true), "pending");
+            assert_eq!(ssh("stopped", false, false, lxc), Some(false));
+            assert_eq!(ssh("paused", false, false, lxc), Some(false));
+            assert_eq!(ssh("running", true, false, lxc), None, "template");
+        }
+        assert_eq!(MenuItem::SshToGuest.label(), "SSH to guest");
+        assert!(!needs_confirm(&MenuItem::SshToGuest));
+    }
+
+    /// A container keeps M3's Enter path as Shell (pct enter); a VM has
+    /// none.
+    #[test]
+    fn container_keeps_pct_enter_item() {
+        let pct = |status, template, lxc| {
+            menu_items(&guest(), Some(status), template, false, false, lxc)
+                .into_iter()
+                .find(|(item, _)| *item == MenuItem::PctEnter)
+                .map(|(_, enabled)| enabled)
+        };
+        assert_eq!(pct("running", false, true), Some(true));
+        assert_eq!(pct("stopped", false, true), Some(false));
+        assert_eq!(pct("running", true, true), None, "template");
+        assert_eq!(pct("running", false, false), None, "VM");
+        assert_eq!(MenuItem::PctEnter.label(), "Shell (pct enter)");
+        assert!(!needs_confirm(&MenuItem::PctEnter));
     }
 
     #[test]
@@ -627,6 +734,9 @@ mod tests {
         assert!(needs_confirm(&power(Reboot)));
         assert!(needs_confirm(&MenuItem::RemoveServer));
         for item in [
+            MenuItem::OpenDetails,
+            MenuItem::SshToGuest,
+            MenuItem::PctEnter,
             power(Start),
             power(Shutdown),
             MenuItem::StartAndEnter,
@@ -743,11 +853,16 @@ mod view_tests {
             |cx: &mut TestAppContext, key: RowKey| servers.read_with(cx, |s, _| menu_for(&key, s));
         let (title, items) = menu(&mut cx, row(100)).unwrap();
         assert_eq!(title, "100 web");
-        assert_eq!(items.len(), 3);
+        // Open details, SSH to guest, Shell (pct enter), three power items.
+        assert_eq!(items.len(), 6);
         assert!(items.iter().all(|&(_, enabled)| enabled));
         assert_eq!(
             menu(&mut cx, row(101)).unwrap().1,
-            vec![(MenuItem::Power(Start), true)]
+            vec![
+                (MenuItem::OpenDetails, true),
+                (MenuItem::SshToGuest, false),
+                (MenuItem::Power(Start), true)
+            ]
         );
         assert_eq!(menu(&mut cx, row(999)), None, "gone");
         let storage = RowKey::Storage {
@@ -759,7 +874,11 @@ mod view_tests {
 
         servers.update(&mut cx, |s, cx| s.mark_pending_for_test("s1", 100, cx));
         let (_, items) = menu(&mut cx, row(100)).unwrap();
-        assert!(items.iter().all(|&(_, enabled)| !enabled), "pending");
+        assert!(
+            items[3..].iter().all(|&(_, enabled)| !enabled),
+            "pending: power items disabled"
+        );
+        assert!(items[..3].iter().all(|&(_, enabled)| enabled));
     }
 
     fn open(
@@ -837,10 +956,11 @@ mod view_tests {
             vec![ActionMenuEvent::Run(MenuItem::Power(PowerAction::Shutdown))]
         );
 
-        // Arrows and Enter: the first item is highlighted, ↓ moves on.
+        // Arrows and Enter: the first item (Open details) is highlighted,
+        // ↓ moves on: past SSH to guest and Shutdown to Reboot.
         let mut cx = TestAppContext::single();
         let (_view, mut vcx, events) = open(&mut cx, running());
-        vcx.simulate_keystrokes("down down down up enter");
+        vcx.simulate_keystrokes("down down down down down up enter");
         assert_eq!(*events.borrow(), vec![], "Reboot needs a confirm");
         vcx.simulate_keystrokes("escape");
         assert_eq!(*events.borrow(), vec![ActionMenuEvent::Close]);
@@ -851,9 +971,15 @@ mod view_tests {
         let mut cx = TestAppContext::single();
         let items = menu_items(&row(100), Some("running"), false, true, false, false);
         let (view, mut vcx, events) = open(&mut cx, items);
-        vcx.simulate_keystrokes("s d t r enter");
+        vcx.simulate_keystrokes("s d t r");
         assert!(events.borrow().is_empty());
         assert!(view.read_with(&vcx, |m, _| m.confirming().is_none()));
+        // Only Open details and SSH to guest are left to choose.
+        vcx.simulate_keystrokes("down down down enter");
+        assert_eq!(
+            *events.borrow(),
+            vec![ActionMenuEvent::Run(MenuItem::SshToGuest)]
+        );
     }
 
     fn fp(byte: u8) -> proxmox_api::tls::Fingerprint {

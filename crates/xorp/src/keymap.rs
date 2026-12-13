@@ -30,6 +30,8 @@ pub const ACTION_MENU_CONTEXT: &str = "ActionMenu";
 pub const TASKS_CONTEXT: &str = "TasksPanel";
 /// Key context of the "Set SSH address…" form.
 pub const SSH_ADDRESS_CONTEXT: &str = "SshAddress";
+/// Key context of a focused guest detail tab.
+pub const GUEST_DETAIL_CONTEXT: &str = "GuestDetail";
 
 actions!(xorp, [Quit]);
 
@@ -80,6 +82,11 @@ actions!(
 );
 
 actions!(tasks_panel, [TasksUp, TasksDown, TasksEnter, TasksEscape]);
+
+actions!(
+    guest_detail,
+    [DetailSummary, DetailConfig, DetailSnapshots, DetailRefresh]
+);
 
 actions!(
     sidebar,
@@ -153,6 +160,7 @@ pub fn bind_keys(cx: &mut App) {
     let menu = Some(ACTION_MENU_CONTEXT);
     let tasks = Some(TASKS_CONTEXT);
     let ssh_address = Some(SSH_ADDRESS_CONTEXT);
+    let detail = Some(GUEST_DETAIL_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
@@ -203,6 +211,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", SidebarEscape, sidebar),
         KeyBinding::new("backspace", SidebarBackspace, sidebar),
         KeyBinding::new("cmd-enter", OpenActionMenu, sidebar),
+        // A detail tab's sections and refresh.
+        KeyBinding::new("alt-1", DetailSummary, detail),
+        KeyBinding::new("alt-2", DetailConfig, detail),
+        KeyBinding::new("alt-3", DetailSnapshots, detail),
+        KeyBinding::new("cmd-shift-r", DetailRefresh, detail),
         KeyBinding::new("up", TasksUp, tasks),
         KeyBinding::new("down", TasksDown, tasks),
         KeyBinding::new("enter", TasksEnter, tasks),
