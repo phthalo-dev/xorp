@@ -58,6 +58,8 @@
 //! tmux reports the new layout.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -250,6 +252,8 @@ pub struct Workspace {
     retrust: Option<RetrustPrompt>,
     /// The pinned probe after Trust, for this server, until it answers.
     retrust_check: Option<(String, Task<()>)>,
+    /// The settings file every save goes to; `None`: nothing is saved.
+    settings_path: Option<PathBuf>,
 }
 
 /// The changed-certificate prompt for server `server`, showing `presented`:
@@ -300,13 +304,27 @@ fn resize_cursor(divider: &Divider) -> CursorStyle {
 
 impl Workspace {
     /// Reopens the nodes saved as open; with none and no servers, the
-    /// full-window add-server form.
+    /// full-window add-server form. Settings from the user's settings file,
+    /// secrets from the login Keychain.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_env(settings::settings_path(), secret_store(), window, cx)
+    }
+
+    /// [`Self::new`] over the settings file at `settings_path` (`None`:
+    /// nothing is read or saved) and the secrets in `secrets`. Tests pass a
+    /// temporary file and memory secrets.
+    pub fn with_env(
+        settings_path: Option<PathBuf>,
+        secrets: Arc<dyn proxmox_api::SecretStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         window.set_window_title(APP_TITLE);
-        let saved = settings::settings_path()
-            .map(|path| settings::Settings::load_or_default(&path))
+        let saved = settings_path
+            .as_deref()
+            .map(settings::Settings::load_or_default)
             .unwrap_or_default();
-        let servers = cx.new(|cx| Servers::new(settings::settings_path(), secret_store(), cx));
+        let servers = cx.new(|cx| Servers::new(settings_path.clone(), secrets, cx));
         let mut sidebar_settings = saved.sidebar;
         sidebar_settings.width = sidebar_settings.clamped_width();
         let width = px(sidebar_settings.width as f32);
@@ -346,6 +364,7 @@ impl Workspace {
             start_waits: Vec::new(),
             retrust: None,
             retrust_check: None,
+            settings_path,
         };
         ws.sync_sidebar(cx);
         // Only the first server added or the last removed changes what the
@@ -439,8 +458,8 @@ impl Workspace {
         }
         self.sidebar_settings.visible = visible;
         self.sync_sidebar(cx);
-        if let Some(path) = settings::settings_path() {
-            save_sidebar(&path, self.sidebar_settings);
+        if let Some(path) = &self.settings_path {
+            save_sidebar(path, self.sidebar_settings);
         }
         cx.notify();
     }
@@ -766,8 +785,8 @@ impl Workspace {
         self.tasks_expanded = expanded;
         self.tasks_panel
             .update(cx, |p, cx| p.set_expanded(expanded, cx));
-        if let Some(path) = settings::settings_path() {
-            save_tasks_expanded(&path, expanded);
+        if let Some(path) = &self.settings_path {
+            save_tasks_expanded(path, expanded);
         }
         let handle = self.tasks_panel.focus_handle(cx);
         if expanded {
@@ -1230,14 +1249,20 @@ impl Workspace {
                 cx.notify();
             }
             AddServerEvent::SshOnly => {
-                self.overlay = Some(Self::connect_view(None, window, cx));
+                self.overlay = Some(self.connect_view(None, window, cx));
                 cx.notify();
             }
             AddServerEvent::Cancel => self.close_overlay(window, cx),
         }
     }
 
-    fn connect_view(host: Option<&str>, window: &mut Window, cx: &mut Context<Self>) -> Overlay {
+    fn connect_view(
+        &self,
+        host: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Overlay {
+        let settings_path = self.settings_path.clone();
         let this = cx.weak_entity();
         let on_connected: OnConnected = Box::new(move |host, spec, connection, window, cx| {
             let _ = this.update(cx, |ws, cx| ws.add_node(host, spec, connection, window, cx));
@@ -1248,7 +1273,7 @@ impl Workspace {
                 .unwrap_or(false)
         });
         let view = cx.new(|cx| {
-            let mut view = ConnectView::new(settings::settings_path(), on_connected, window, cx);
+            let mut view = ConnectView::new(settings_path, on_connected, window, cx);
             view.set_already_open(already_open);
             view
         });
@@ -1370,9 +1395,9 @@ impl Workspace {
     /// Saves the open nodes (SSH hosts and tree nodes), in tab order, for
     /// the next launch.
     fn save_open_nodes(&self, cx: &App) {
-        if let Some(path) = settings::settings_path() {
+        if let Some(path) = &self.settings_path {
             let nodes = open_nodes(self.nodes.iter().map(|e| &e.node.read(cx).origin));
-            save_open_nodes(&path, &nodes);
+            save_open_nodes(path, &nodes);
         }
     }
 
@@ -1801,7 +1826,7 @@ impl Workspace {
             (Some(Overlay::Connect { view, .. }), Some(host)) => {
                 view.update(cx, |view, cx| view.set_host(host, window, cx));
             }
-            _ => self.overlay = Some(Self::connect_view(host, window, cx)),
+            _ => self.overlay = Some(self.connect_view(host, window, cx)),
         }
         self.last_target = None;
         cx.notify();
@@ -2723,14 +2748,14 @@ fn seed_focus(
 
 /// Where API token secrets live: the login Keychain.
 #[cfg(target_os = "macos")]
-fn secret_store() -> std::sync::Arc<dyn proxmox_api::SecretStore> {
-    std::sync::Arc::new(proxmox_api::KeychainSecrets::new())
+fn secret_store() -> Arc<dyn proxmox_api::SecretStore> {
+    Arc::new(proxmox_api::KeychainSecrets::new())
 }
 
 /// Where API token secrets live: memory only, off macOS.
 #[cfg(not(target_os = "macos"))]
-fn secret_store() -> std::sync::Arc<dyn proxmox_api::SecretStore> {
-    std::sync::Arc::new(proxmox_api::MemorySecrets::new())
+fn secret_store() -> Arc<dyn proxmox_api::SecretStore> {
+    Arc::new(proxmox_api::MemorySecrets::new())
 }
 
 /// Writes the sidebar's settings, keeping the rest of the file.
@@ -2853,5 +2878,345 @@ mod tests {
         std::fs::write(&path, b"{ not json").unwrap();
         save_open_nodes(&path, &[settings::OpenNode::Ssh("pve1".into())]);
         assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+    }
+}
+
+/// The workspace's wiring, over a temporary settings file and memory
+/// secrets: never the user's settings or Keychain. Servers have no secret,
+/// so they never connect; tree nodes get addresses that don't parse, so
+/// opening one fails at once without touching the network.
+#[cfg(test)]
+mod workspace_tests {
+    use std::collections::BTreeMap;
+
+    use gpui::{TestAppContext, VisualTestContext, WindowHandle};
+    use proxmox_api::{ClusterNode, MemorySecrets, SecretStore, Upid};
+
+    use super::*;
+    use crate::settings::{OpenNode, Settings};
+
+    /// No address can be resolved from it: an open fails before any I/O.
+    const NO_SUCH_ADDRESS: &str = "pve2:not-a-port";
+
+    fn lab() -> ServerConfig {
+        ServerConfig {
+            id: "s1".into(),
+            label: "Lab".into(),
+            host: "pve.invalid".into(),
+            port: 8006,
+            token_id: "root@pam!xorp".into(),
+            cert_sha256: None,
+            cert_system_trusted: false,
+            node_overrides: BTreeMap::new(),
+        }
+    }
+
+    struct Env {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        window: WindowHandle<Workspace>,
+        ws: Entity<Workspace>,
+    }
+
+    /// A workspace over `settings`, saved to a temporary file first.
+    fn open(settings: Settings, cx: &mut TestAppContext) -> Env {
+        cx.update(crate::keymap::bind_keys);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        settings.save(&path).unwrap();
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let env_path = Some(path.clone());
+        let window = cx.add_window(|window, cx| Workspace::with_env(env_path, store, window, cx));
+        let ws = window.root(cx).unwrap();
+        cx.run_until_parked();
+        Env {
+            _dir: dir,
+            path,
+            window,
+            ws,
+        }
+    }
+
+    fn with_lab(open_nodes: &[OpenNode]) -> Settings {
+        let mut settings = Settings::default();
+        settings.upsert_server(lab());
+        settings.set_open_nodes(open_nodes);
+        settings
+    }
+
+    fn tree(node: &str) -> OpenNode {
+        OpenNode::Tree {
+            server: "s1".into(),
+            node: node.into(),
+        }
+    }
+
+    fn cluster_node(name: &str, ip: &str) -> ClusterNode {
+        ClusterNode {
+            name: name.into(),
+            ip: Some(ip.into()),
+            local: false,
+            online: true,
+        }
+    }
+
+    fn servers(env: &Env, cx: &mut TestAppContext) -> Entity<Servers> {
+        env.ws.read_with(cx, |ws, _| ws.servers.clone())
+    }
+
+    /// Each node's origin, state and host, in order.
+    fn nodes(env: &Env, cx: &mut TestAppContext) -> Vec<(NodeOrigin, NodeState, String)> {
+        env.ws.read_with(cx, |ws, cx| {
+            ws.nodes
+                .iter()
+                .map(|e| {
+                    let n = e.node.read(cx);
+                    (n.origin.clone(), n.state.clone(), n.host.clone())
+                })
+                .collect()
+        })
+    }
+
+    fn tree_origin(node: &str) -> NodeOrigin {
+        NodeOrigin::Tree {
+            server: "s1".into(),
+            node: node.into(),
+        }
+    }
+
+    #[test]
+    fn a_restored_tree_node_waits_then_opens() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[tree("pve2")]), &mut cx);
+        let restored = nodes(&env, &mut cx);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].0, tree_origin("pve2"));
+        assert!(
+            matches!(&restored[0].1, NodeState::Waiting { reason } if reason.contains("Lab")),
+            "{restored:?}"
+        );
+
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_nodes_for_test("s1", vec![cluster_node("pve2", NO_SUCH_ADDRESS)], cx)
+        });
+        cx.run_until_parked();
+        let opened = nodes(&env, &mut cx);
+        assert_eq!(opened[0].0, tree_origin("pve2"));
+        assert_eq!(opened[0].2, NO_SUCH_ADDRESS, "opened at its address");
+        assert!(!matches!(opened[0].1, NodeState::Waiting { .. }));
+        // Still saved as the tree node.
+        let saved = Settings::load(&env.path).unwrap();
+        assert_eq!(saved.open_nodes, vec![tree("pve2")]);
+    }
+
+    #[test]
+    fn reset_drops_start_waits() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        env.ws.update(&mut cx, |ws, _| {
+            ws.start_waits.push(StartWait {
+                server: "s1".into(),
+                node: "pve2".into(),
+                container: Container {
+                    vmid: 102,
+                    status: "stopped".into(),
+                    name: "db".into(),
+                },
+                upid: None,
+            })
+        });
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.emit_for_test(ServersEvent::Reset("other".into()), cx)
+        });
+        assert_eq!(env.ws.read_with(&cx, |ws, _| ws.start_waits.len()), 1);
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.emit_for_test(ServersEvent::Reset("s1".into()), cx)
+        });
+        assert!(env.ws.read_with(&cx, |ws, _| ws.start_waits.is_empty()));
+    }
+
+    /// Remove keeps a tree tab with a shell as an SSH node at its address
+    /// and closes one still waiting.
+    #[test]
+    fn remove_converts_a_live_tree_tab_and_closes_a_waiting_one() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[tree("pve1"), tree("pve2")]), &mut cx);
+        // pve2 opens at its address; pve1, not listed, has none and waits.
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_nodes_for_test("s1", vec![cluster_node("pve2", NO_SUCH_ADDRESS)], cx)
+        });
+        cx.run_until_parked();
+        let before = nodes(&env, &mut cx);
+        assert!(matches!(before[0].1, NodeState::Waiting { .. }));
+        assert!(!matches!(before[1].1, NodeState::Waiting { .. }));
+
+        env.window
+            .update(&mut cx, |ws, window, cx| ws.remove_server("s1", window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        let after = nodes(&env, &mut cx);
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_eq!(
+            after[0].0,
+            NodeOrigin::Ssh {
+                host: NO_SUCH_ADDRESS.into()
+            }
+        );
+        let saved = Settings::load(&env.path).unwrap();
+        assert!(saved.servers.is_empty());
+        assert_eq!(
+            saved.open_nodes,
+            vec![OpenNode::Ssh(NO_SUCH_ADDRESS.into())]
+        );
+    }
+
+    /// ⌘0 shows and focuses the sidebar, Esc there gives focus back, ⌘B
+    /// hides it (saved) and ⌘0 brings it back.
+    #[test]
+    fn sidebar_focus_keys() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let sidebar_focused = |vcx: &mut VisualTestContext| {
+            env.window
+                .update(vcx, |ws, window, cx| {
+                    ws.sidebar.focus_handle(cx).contains_focused(window, cx)
+                })
+                .unwrap()
+        };
+        assert!(!sidebar_focused(&mut vcx));
+
+        vcx.simulate_keystrokes("cmd-0");
+        assert!(sidebar_focused(&mut vcx));
+        vcx.simulate_keystrokes("escape");
+        assert!(!sidebar_focused(&mut vcx));
+        let status_focused = env
+            .window
+            .update(&mut vcx, |ws, window, _| ws.status_focus.is_focused(window))
+            .unwrap();
+        assert!(status_focused, "the empty content area has focus");
+
+        vcx.simulate_keystrokes("cmd-0 cmd-b");
+        assert!(!sidebar_focused(&mut vcx));
+        assert!(!env.ws.read_with(&vcx, |ws, _| ws.sidebar_shown()));
+        assert!(!Settings::load(&env.path).unwrap().sidebar.visible);
+
+        vcx.simulate_keystrokes("cmd-0");
+        assert!(sidebar_focused(&mut vcx));
+        assert!(Settings::load(&env.path).unwrap().sidebar.visible);
+    }
+
+    fn start_wait(env: &Env, upid: &Upid, cx: &mut TestAppContext) {
+        env.ws.update(cx, |ws, _| {
+            ws.start_waits.push(StartWait {
+                server: "s1".into(),
+                node: "pve1".into(),
+                container: Container {
+                    vmid: 102,
+                    status: "stopped".into(),
+                    name: "db".into(),
+                },
+                upid: Some(upid.clone()),
+            })
+        });
+    }
+
+    fn finished(env: &Env, upid: &Upid, outcome: TaskOutcome, cx: &mut TestAppContext) {
+        servers(env, cx).update(cx, |s, cx| {
+            s.emit_for_test(
+                ServersEvent::TaskFinished {
+                    server: "s1".into(),
+                    upid: upid.clone(),
+                    outcome,
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+    }
+
+    /// "Start and enter": the Start task ending OK opens the node's
+    /// session with the container queued; one that failed opens nothing.
+    #[test]
+    fn start_and_enter_enters_on_its_task_finishing_ok() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let upid = Upid("UPID:pve1:00001234:00000000:00000000:vzstart:102:root@pam!xorp:".into());
+
+        start_wait(&env, &upid, &mut cx);
+        finished(&env, &upid, TaskOutcome::Failed("boom".into()), &mut cx);
+        assert!(nodes(&env, &mut cx).is_empty());
+        assert!(env.ws.read_with(&cx, |ws, _| ws.start_waits.is_empty()));
+
+        start_wait(&env, &upid, &mut cx);
+        finished(&env, &upid, TaskOutcome::Ok, &mut cx);
+        let opened = nodes(&env, &mut cx);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].0, tree_origin("pve1"));
+        // The server's nodes aren't known yet: it waits, the container
+        // queued until it attaches.
+        assert!(matches!(opened[0].1, NodeState::Waiting { .. }));
+        let queued = env.ws.read_with(&cx, |ws, _| ws.nodes[0].queued.clone());
+        assert_eq!(queued.iter().map(|c| c.vmid).collect::<Vec<_>>(), vec![102]);
+        assert!(env.ws.read_with(&cx, |ws, _| ws.start_waits.is_empty()));
+    }
+
+    /// The action menu's Run, sent twice (a double press), runs once: the
+    /// first closes the menu, and the second finds none.
+    #[test]
+    fn a_second_run_from_the_menu_is_dropped() {
+        use crate::action_menu::ActionMenuEvent;
+
+        // Answers nothing: the Start call stays in flight.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = lab();
+        config.host = "127.0.0.1".into();
+        config.port = listener.local_addr().unwrap().port();
+        let mut settings = Settings::default();
+        settings.upsert_server(config);
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        let servers = servers(&env, &mut cx);
+        servers.update(&mut cx, |s, cx| {
+            s.set_client_for_test("s1", cx);
+            s.set_resources_for_test(
+                "s1",
+                vec![proxmox_api::Resource::Guest {
+                    kind: proxmox_api::GuestKind::Lxc,
+                    vmid: 102,
+                    node: "pve1".into(),
+                    name: Some("db".into()),
+                    status: "stopped".into(),
+                    template: false,
+                }],
+                cx,
+            );
+        });
+        let key = RowKey::Guest {
+            server: "s1".into(),
+            vmid: 102,
+        };
+        env.window
+            .update(&mut cx, |ws, window, cx| {
+                ws.open_menu(key, point(px(10.), px(10.)), window, cx)
+            })
+            .unwrap();
+        let menu = env
+            .ws
+            .read_with(&cx, |ws, _| ws.menu.as_ref().map(|m| m.view.clone()))
+            .expect("the menu is open");
+        for _ in 0..2 {
+            menu.update(&mut cx, |_, cx| {
+                cx.emit(ActionMenuEvent::Run(MenuItem::StartAndEnter))
+            });
+        }
+        env.ws.read_with(&cx, |ws, cx| {
+            assert!(ws.menu.is_none());
+            assert_eq!(ws.start_waits.len(), 1, "one Start");
+            // A second Start would have been refused with a notice.
+            assert_eq!(ws.notice, None);
+            assert!(servers.read(cx).state("s1").unwrap().pending.contains(&102));
+        });
+        drop(listener);
     }
 }

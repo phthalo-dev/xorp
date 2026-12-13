@@ -1307,6 +1307,30 @@ impl Servers {
         }
     }
 
+    /// Tests: emits `event` as if the registry had.
+    #[cfg(test)]
+    pub(crate) fn emit_for_test(&mut self, event: ServersEvent, cx: &mut Context<Self>) {
+        cx.emit(event);
+        cx.notify();
+    }
+
+    /// Tests: gives server `id` a client for its configured endpoint
+    /// (which should be a local port), as if it had connected.
+    #[cfg(test)]
+    pub(crate) fn set_client_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(state) = self.state_mut(id) {
+            let (client, _observer) = ApiClient::new(
+                state.config.endpoint(),
+                Secret::new("test-secret"),
+                CertTrust::Unknown,
+            )
+            .expect("a client");
+            state.client = Some(client);
+            state.connecting = false;
+            cx.notify();
+        }
+    }
+
     /// Tests: marks `vmid` of server `id` pending.
     #[cfg(test)]
     pub(crate) fn mark_pending_for_test(&mut self, id: &str, vmid: u32, cx: &mut Context<Self>) {
@@ -3053,5 +3077,66 @@ mod tests {
         servers.update(&mut cx, |s, cx| s.remove("x", cx));
         cx.run_until_parked();
         assert_eq!(resets(&seen), 2);
+    }
+
+    /// `Servers::power` end to end against a local port that refuses: the
+    /// guest is pending while the call is out and a second action is
+    /// refused; the refusal clears the mark and emits `ActionFailed`.
+    #[test]
+    fn power_marks_pending_refuses_a_second_and_reports_a_failure() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let mut c = config("x");
+        c.host = "127.0.0.1".into();
+        c.port = port;
+        let mut cx = gpui::TestAppContext::single();
+        let (_dir, _path, servers) = offline(c, &mut cx);
+        let seen = events(&servers, &mut cx);
+        let guest = Resource::Guest {
+            kind: proxmox_api::GuestKind::Lxc,
+            vmid: 102,
+            node: "pve1".into(),
+            name: Some("db".into()),
+            status: "stopped".into(),
+            template: false,
+        };
+        servers.update(&mut cx, |s, cx| {
+            assert_eq!(
+                s.power("x", 102, PowerAction::Start, cx),
+                Err("Not connected to Lab.".to_owned())
+            );
+            s.set_client_for_test("x", cx);
+            s.set_resources_for_test("x", vec![guest], cx);
+            assert_eq!(
+                s.power("x", 999, PowerAction::Start, cx),
+                Err("999 is no longer on Lab.".to_owned())
+            );
+            assert_eq!(s.power("x", 102, PowerAction::Start, cx), Ok(()));
+            assert!(s.state("x").unwrap().pending.contains(&102));
+            assert_eq!(
+                s.power("x", 102, PowerAction::Stop, cx),
+                Err("An action on 102 is still running.".to_owned())
+            );
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            let failed = seen.borrow().iter().any(|e| {
+                matches!(e, ServersEvent::ActionFailed { server, vmid: 102, .. } if server == "x")
+            });
+            if failed {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the refusal never came back");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        servers.read_with(&cx, |s, _| {
+            let state = s.state("x").unwrap();
+            assert!(state.pending.is_empty());
+            assert!(state.power_requests.is_empty());
+        });
     }
 }
