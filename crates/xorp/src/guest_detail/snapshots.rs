@@ -319,6 +319,25 @@ impl SnapshotsSection {
         cx.notify();
     }
 
+    /// A confirm whose snapshot the list no longer has (deleted elsewhere,
+    /// then reloaded) can't be drawn, answered or cancelled: it goes, and
+    /// the section takes focus back if the confirm had it.
+    fn drop_orphaned_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((ask, _)) = &self.confirm else {
+            return;
+        };
+        if self.rows(cx).iter().any(|r| r.name == ask.snapshot()) {
+            return;
+        }
+        self.confirm = None;
+        let had_focus = self.cancel_focus.is_focused(window)
+            || self.confirm_focus.is_focused(window)
+            || window.focused(cx).is_none();
+        if had_focus {
+            window.focus(&self.focus_handle, cx);
+        }
+    }
+
     /// Enter in the confirm: presses the focused button.
     fn press(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.confirm_focus.is_focused(window) {
@@ -673,6 +692,7 @@ impl Focusable for SnapshotsSection {
 
 impl Render for SnapshotsSection {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drop_orphaned_confirm(window, cx);
         if std::mem::take(&mut self.clear_form) {
             for input in [self.name.clone(), self.description.clone()] {
                 input.update(cx, |i, cx| i.set_text("", window, cx));
@@ -848,6 +868,8 @@ mod tests {
             call: (String, String),
             /// Tracked tasks answer stopped (OK), else running.
             task_done: bool,
+            /// `GET snapshot`'s body, if not [`SNAPSHOTS`].
+            list: Option<String>,
         }
 
         impl Default for Canned {
@@ -855,6 +877,7 @@ mod tests {
                 Canned {
                     call: ("200 OK".into(), r#"{"data":"{upid}"}"#.into()),
                     task_done: false,
+                    list: None,
                 }
             }
         }
@@ -867,7 +890,7 @@ mod tests {
                 reply(status, &body.replace("{upid}", upid))
             };
             if path.ends_with("/snapshot") && r.method == "GET" {
-                ok(SNAPSHOTS)
+                ok(canned.list.as_deref().unwrap_or(SNAPSHOTS))
             } else if path.ends_with("/snapshot") && r.method == "POST" {
                 call(CREATE)
             } else if path.ends_with("/rollback") && r.method == "POST" {
@@ -1206,6 +1229,51 @@ mod tests {
                     && env.gets("/config") > config
             });
             draw(window, &mut cx);
+            env.stop(&mut cx);
+        }
+
+        /// Task 10: a confirm whose snapshot a reload no longer lists (it
+        /// was deleted elsewhere) goes, the section takes focus back, and
+        /// the rows' actions are offered again.
+        #[test]
+        fn reload_without_its_snapshot_drops_the_confirm() {
+            let mut cx = TestAppContext::single();
+            let env = env(Canned::default(), &mut cx);
+            let (window, section) = env.section(&mut cx);
+            let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+            section.update_in(&mut vcx, |s, window, cx| {
+                s.ask(Ask::Delete("pre-upgrade".into()), window, cx)
+            });
+            vcx.run_until_parked();
+            assert!(section.read_with(&vcx, |s, _| s.confirming().is_some()));
+
+            env.canned.lock().unwrap().list = Some(
+                r#"{"data":[
+                    {"name":"base","snaptime":1733000000,"description":"","vmstate":1},
+                    {"name":"current","parent":"base"}
+                ]}"#
+                .into(),
+            );
+            let snapshots = env.gets("/snapshot");
+            env.data.update(&mut cx, |d, cx| d.refresh_all(cx));
+            wait(&mut cx, "the reload", |cx| {
+                env.gets("/snapshot") > snapshots
+                    && env.data.read_with(cx, |d, _| {
+                        d.snapshots.as_ref().is_some_and(|(l, _)| l.len() == 1)
+                    })
+            });
+            draw(window, &mut cx);
+            assert_eq!(
+                section.read_with(&vcx, |s, _| s.confirming().map(str::to_owned)),
+                None
+            );
+            let focus = section.read_with(&vcx, |s, _| s.focus_handle.clone());
+            vcx.update(|window, _| assert!(focus.is_focused(window), "section focused"));
+            // The rows' actions work again.
+            section.update_in(&mut vcx, |s, window, cx| {
+                s.ask(Ask::Rollback("base".into()), window, cx);
+                assert!(s.confirming().is_some());
+            });
             env.stop(&mut cx);
         }
 
