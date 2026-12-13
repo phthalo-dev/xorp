@@ -3,6 +3,8 @@ pub mod client;
 pub mod error;
 pub mod model;
 pub mod secrets;
+#[cfg(feature = "test-util")]
+pub mod test_support;
 pub mod tls;
 pub mod upid;
 

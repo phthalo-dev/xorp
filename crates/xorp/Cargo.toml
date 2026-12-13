@@ -22,6 +22,8 @@ serde_json.workspace = true
 libc.workspace = true
 
 [dev-dependencies]
+# The canned HTTP server (`proxmox_api::test_support`).
+proxmox-api = { path = "../proxmox-api", features = ["test-util"] }
 tempfile.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 russh.workspace = true

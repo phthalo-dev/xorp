@@ -321,6 +321,10 @@ pub struct ServerState {
     endpoint_gen: u64,
     /// When the resources request in flight was sent.
     resources_started: Option<Instant>,
+    /// Counts successful resources answers (changed or not). Never reset,
+    /// so a reader can tell a list fetched after some moment from one
+    /// fetched before.
+    resources_seq: u64,
     /// Tasks Xorp started here, oldest first.
     pub tracked: Vec<TrackedTask>,
     /// Fetched (or loading) logs, by UPID: failed tracked tasks', and those
@@ -367,6 +371,7 @@ impl ServerState {
             next_mark: 0,
             endpoint_gen: 0,
             resources_started: None,
+            resources_seq: 0,
             tracked: Vec::new(),
             logs: HashMap::new(),
             log_queue: Vec::new(),
@@ -406,6 +411,18 @@ impl ServerState {
     /// Not polling: connecting, no client, or a refused certificate.
     pub fn halted(&self) -> bool {
         self.connecting || self.client.is_none() || self.cert_problem.is_some()
+    }
+
+    /// Bumped when an edit points the server elsewhere (see
+    /// [`Servers::client_for`]).
+    pub fn endpoint_gen(&self) -> u64 {
+        self.endpoint_gen
+    }
+
+    /// How many resources answers have been taken so far: a larger value
+    /// means `resources` was fetched since.
+    pub fn resources_seq(&self) -> u64 {
+        self.resources_seq
     }
 
     /// Starts a (re)connect: drops the client and in-flight requests, shuts
@@ -796,7 +813,10 @@ impl ServerState {
         match result {
             Ok(data) => {
                 outcome.changed = match data {
-                    PollData::Resources(v) => replace(&mut self.resources, v),
+                    PollData::Resources(v) => {
+                        self.resources_seq += 1;
+                        replace(&mut self.resources, v)
+                    }
                     PollData::Status(v) => replace(&mut self.nodes, v),
                     PollData::Tasks(v) => {
                         let changed = replace(&mut self.tasks, v);
@@ -923,6 +943,15 @@ impl Servers {
 
     pub fn state(&self, id: &str) -> Option<&ServerState> {
         self.servers.iter().find(|s| s.config.id == id)
+    }
+
+    /// Server `id`'s client and endpoint generation, for requests made
+    /// outside its poller (a guest detail tab). `None` while it isn't
+    /// polling ([`ServerState::halted`]) or once it is removed. An answer
+    /// is for the server as it is only while the generation is unchanged.
+    pub fn client_for(&self, id: &str) -> Option<(ApiClient, u64)> {
+        let state = self.state(id).filter(|s| !s.halted())?;
+        Some((state.client.clone()?, state.endpoint_gen))
     }
 
     /// In settings order.
@@ -1310,6 +1339,7 @@ impl Servers {
     ) {
         if let Some(state) = self.state_mut(id) {
             state.resources = resources;
+            state.resources_seq += 1;
             cx.notify();
         }
     }
@@ -1352,14 +1382,14 @@ impl Servers {
     }
 
     /// Tests: gives server `id` a client for its configured endpoint
-    /// (which should be a local port), as if it had connected.
+    /// (which should be a local port) and trust, as if it had connected.
     #[cfg(test)]
     pub(crate) fn set_client_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(state) = self.state_mut(id) {
             let (client, _observer) = ApiClient::new(
                 state.config.endpoint(),
                 Secret::new("test-secret"),
-                CertTrust::Unknown,
+                state.config.trust(),
             )
             .expect("a client");
             state.client = Some(client);
@@ -1747,7 +1777,7 @@ pub fn retrust_applies(current: Option<&ServerConfig>, endpoint: &Endpoint) -> b
     current.is_some_and(|c| c.endpoint() == *endpoint)
 }
 
-fn task_stopped(host: String) -> ApiError {
+pub(crate) fn task_stopped(host: String) -> ApiError {
     ApiError::Connect {
         host,
         detail: "the request task stopped".into(),
@@ -1757,7 +1787,7 @@ fn task_stopped(host: String) -> ApiError {
 /// Runs `work` on the tokio runtime. The returned future (awaited from a
 /// GPUI task) yields its output, or `None` if it panicked; dropping it
 /// aborts the work.
-fn on_tokio<T: Send + 'static>(
+pub(crate) fn on_tokio<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> impl Future<Output = Option<T>> {
     AbortOnDrop(runtime::tokio().spawn(work))
