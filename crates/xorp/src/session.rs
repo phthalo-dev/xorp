@@ -236,6 +236,7 @@ pub fn error_message(e: &SshError, host: &str) -> String {
             known_fingerprint,
             presented_fingerprint,
             line,
+            ..
         } => format!(
             "The host key for {host} has changed and does not match known_hosts line {line}.\n\
              Known key fingerprint: {known_fingerprint}\n\
@@ -246,6 +247,10 @@ pub fn error_message(e: &SshError, host: &str) -> String {
         SshError::HostKeyRevoked { fingerprint, line } => format!(
             "The host key for {host} ({fingerprint}) is marked @revoked at known_hosts \
              line {line}. Refusing to connect."
+        ),
+        SshError::HostKeyNotReplaceable { line } => format!(
+            "The old key for {host} comes from a wildcard or @revoked entry in \
+             ~/.ssh/known_hosts (line {line}). Edit that line by hand."
         ),
         SshError::AuthFailed {
             user,
@@ -352,6 +357,8 @@ mod tests {
             known_fingerprint: "SHA256:old".into(),
             presented_fingerprint: "SHA256:new".into(),
             line: 3,
+            key: test_key(),
+            key_type: "ssh-ed25519".into(),
         };
         let (text, trust) = node_failure(&changed, "pve1");
         assert_eq!(text, error_message(&changed, "pve1"));
@@ -456,6 +463,8 @@ mod tests {
             known_fingerprint: FP.into(),
             presented_fingerprint: OTHER.into(),
             line: 7,
+            key: test_key(),
+            key_type: "ssh-ed25519".into(),
         };
         let revoked = SshError::HostKeyRevoked {
             fingerprint: FP.into(),
@@ -490,6 +499,8 @@ mod tests {
             known_fingerprint: FP.into(),
             presented_fingerprint: OTHER.into(),
             line: 7,
+            key: test_key(),
+            key_type: "ssh-ed25519".into(),
         };
         let msg = error_message(&e, "pve1");
         assert!(msg.contains(FP) && msg.contains(OTHER), "{msg}");

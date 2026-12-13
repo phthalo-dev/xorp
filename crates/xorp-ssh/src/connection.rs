@@ -12,7 +12,7 @@ use xorp_terminal::TermSize;
 use crate::channel::{self, ExecOutput, PtyChannel};
 use crate::error::SshError;
 use crate::host::{AgentSource, HostSpec};
-use crate::known_hosts::{HostKeyStatus, check_host_key, fingerprint};
+use crate::known_hosts::{HostKeyStatus, check_host_key, fingerprint, host_key_changed};
 
 /// Send a keepalive after this much silence from the server.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
@@ -68,11 +68,7 @@ impl ClientHandler {
             HostKeyStatus::Changed {
                 known_fingerprint,
                 line,
-            } => Err(SshError::HostKeyChanged {
-                known_fingerprint,
-                presented_fingerprint: fingerprint(key),
-                line,
-            }),
+            } => Err(host_key_changed(known_fingerprint, line, key)),
             HostKeyStatus::Revoked { line } => Err(SshError::HostKeyRevoked {
                 fingerprint: fingerprint(key),
                 line,

@@ -9,6 +9,9 @@ pub enum SshError {
         fingerprint: String,
         key: Box<russh::keys::PublicKey>,
     },
+    /// `key` is the presented key and `key_type` its algorithm
+    /// (`ssh-ed25519`), so the caller can pass it to `replace_host_key` once
+    /// the user has compared both fingerprints and accepted it.
     #[error(
         "host key changed (line {line}): known {known_fingerprint}, presented {presented_fingerprint}"
     )]
@@ -16,7 +19,13 @@ pub enum SshError {
         known_fingerprint: String,
         presented_fingerprint: String,
         line: usize,
+        key: Box<russh::keys::PublicKey>,
+        key_type: String,
     },
+    /// The old key comes from a known_hosts line that `replace_host_key`
+    /// will not rewrite: a wildcard or `!`-negated host pattern.
+    #[error("known_hosts line {line} uses a host pattern and must be edited by hand")]
+    HostKeyNotReplaceable { line: usize },
     #[error("host key {fingerprint} is revoked (line {line})")]
     HostKeyRevoked { fingerprint: String, line: usize },
     /// `server_methods` are the methods the server said it accepts after

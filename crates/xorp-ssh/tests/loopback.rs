@@ -322,7 +322,11 @@ async fn loopback_changed_host_errors() {
             known_fingerprint,
             presented_fingerprint,
             line,
+            key,
+            key_type,
         }) => {
+            assert_eq!(*key, fx.host_key);
+            assert_eq!(key_type, fx.host_key.algorithm().as_str());
             assert_eq!(known_fingerprint, xorp_ssh::fingerprint(&other));
             assert_eq!(presented_fingerprint, xorp_ssh::fingerprint(&fx.host_key));
             assert_eq!(line, 1);
