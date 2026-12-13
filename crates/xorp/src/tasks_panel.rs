@@ -342,7 +342,8 @@ impl TasksPanel {
                             .clone()
                             .map(|l| cell(90.).text_color(muted).child(l)),
                     )
-                    .child(cell(90.).child(row.kind.clone()))
+                    // Wide enough for "Delete snapshot of".
+                    .child(cell(120.).child(row.kind.clone()))
                     .child(
                         div()
                             .flex_1()

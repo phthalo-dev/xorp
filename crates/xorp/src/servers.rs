@@ -61,15 +61,15 @@ pub enum ServersEvent {
     /// The server was removed, or edited to another endpoint: its actions
     /// in flight are forgotten and none of its tasks will report again.
     Reset(String),
-    /// A power action for guest `vmid` on server `server` became task
-    /// `upid`, which is now tracked.
+    /// A power or snapshot action for guest `vmid` on server `server`
+    /// became task `upid`, which is now tracked.
     ActionStarted {
         server: String,
         vmid: u32,
         upid: Upid,
     },
-    /// A power action for guest `vmid` on server `server` failed before
-    /// it became a task; `message` is the error's UI text.
+    /// A power or snapshot action for guest `vmid` on server `server`
+    /// failed before it became a task; `message` is the error's UI text.
     ActionFailed {
         server: String,
         vmid: u32,
@@ -225,6 +225,23 @@ pub struct PowerCall {
     pub mark: u64,
     pub node: String,
     pub vmid: u32,
+}
+
+/// A snapshot call on a guest ([`Servers::snapshot_action`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotAction {
+    /// `vmstate`: include RAM (sent only for a VM).
+    Create {
+        name: String,
+        description: String,
+        vmstate: bool,
+    },
+    Rollback {
+        name: String,
+    },
+    Delete {
+        name: String,
+    },
 }
 
 /// Why a server is not up to date.
@@ -1282,6 +1299,70 @@ impl Servers {
         Ok(async move { rx.await.unwrap_or_else(|_| Err(task_stopped(stopped_host))) })
     }
 
+    /// Sends snapshot `action` for guest `vmid` of server `id`, on tokio,
+    /// exactly like [`Self::power`]: the guest is busy from now on; a task
+    /// is tracked (the tasks panel shows it) and keeps it busy until it
+    /// ends and settles; an error clears the mark and emits
+    /// [`ServersEvent::ActionFailed`] (the workspace's notice). The returned
+    /// future gives the caller (the Snapshots section) the task or the
+    /// error's text, so it can reload once the task ends.
+    /// `Err` (nothing sent) as for [`Self::power`].
+    pub fn snapshot_action(
+        &mut self,
+        id: &str,
+        vmid: u32,
+        action: SnapshotAction,
+        cx: &mut Context<Self>,
+    ) -> Result<impl Future<Output = Result<Upid, String>> + use<>, String> {
+        let (client, kind, call) = self.begin_guest_call(id, vmid)?;
+        let node = call.node.clone();
+        let mark = call.mark;
+        let host = client.host().to_owned();
+        let work = on_tokio(async move {
+            match action {
+                SnapshotAction::Create {
+                    name,
+                    description,
+                    vmstate,
+                } => {
+                    client
+                        .create_snapshot(&node, kind, vmid, &name, &description, vmstate)
+                        .await
+                }
+                SnapshotAction::Rollback { name } => {
+                    client.rollback_snapshot(&node, kind, vmid, &name).await
+                }
+                SnapshotAction::Delete { name } => {
+                    client.delete_snapshot(&node, kind, vmid, &name).await
+                }
+            }
+        });
+        let stopped_host = host.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task_id = id.to_owned();
+        let task = cx.spawn(async move |this, cx| {
+            let result = work.await.unwrap_or_else(|| Err(task_stopped(host)));
+            let answer = this
+                .update(cx, |servers, cx| {
+                    servers.on_power(&task_id, &call, result, cx)
+                })
+                .ok()
+                .flatten();
+            if let Some(answer) = answer {
+                let _ = tx.send(answer);
+            }
+        });
+        if let Some(state) = self.state_mut(id) {
+            state.power_requests.insert(mark, task);
+        }
+        cx.emit(ServersEvent::Changed(id.to_owned()));
+        cx.notify();
+        Ok(async move {
+            rx.await
+                .unwrap_or_else(|_| Err(task_stopped(stopped_host).message()))
+        })
+    }
+
     fn on_config(
         &mut self,
         id: &str,
@@ -1310,23 +1391,20 @@ impl Servers {
             .is_some_and(|s| s.tracked.iter().any(|t| t.upid == *upid && t.running()))
     }
 
+    /// Takes a power or snapshot call's answer (see [`Self::power`]);
+    /// `None` if it is for the server's old endpoint.
     fn on_power(
         &mut self,
         id: &str,
         call: &PowerCall,
         result: Result<Upid, ApiError>,
         cx: &mut Context<Self>,
-    ) {
-        let Some(state) = self.state_mut(id) else {
-            return;
-        };
+    ) -> Option<Result<Upid, String>> {
+        let state = self.state_mut(id)?;
         state.power_requests.remove(&call.mark);
-        let Some(answer) = state.apply_power(call, result, SystemTime::now(), Instant::now())
-        else {
-            // For the server's old endpoint: nothing to show.
-            return;
-        };
-        match answer {
+        // `None`: for the server's old endpoint, nothing to show.
+        let answer = state.apply_power(call, result, SystemTime::now(), Instant::now())?;
+        match answer.clone() {
             Ok(upid) => {
                 cx.emit(ServersEvent::ActionStarted {
                     server: id.to_owned(),
@@ -1344,6 +1422,7 @@ impl Servers {
         }
         cx.emit(ServersEvent::Changed(id.to_owned()));
         cx.notify();
+        Some(answer)
     }
 
     /// Follows task `upid` on `node` of server `id` (status every second
@@ -1387,10 +1466,10 @@ impl Servers {
             .map(|t| t.node.as_str())
             .or_else(|| upid.node())
             .unwrap_or_default();
-        let kind = tasks::kind_label(upid.kind().unwrap_or("task"));
-        let target = tasks::target(
+        let (kind, target) = tasks::title_parts(
             id,
             node,
+            upid.kind().unwrap_or("task"),
             vmid.as_deref().or_else(|| upid.id()),
             &|server, vmid| self.guest_name(server, vmid),
         );

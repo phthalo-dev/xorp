@@ -34,6 +34,9 @@ pub const SSH_ADDRESS_CONTEXT: &str = "SshAddress";
 pub const GUEST_DETAIL_CONTEXT: &str = "GuestDetail";
 /// Key context of a detail tab's Config section (focus inside it).
 pub const GUEST_CONFIG_CONTEXT: &str = "GuestConfig";
+/// Key context of a snapshot rollback or delete confirm (focus on its
+/// buttons).
+pub const SNAPSHOT_CONFIRM_CONTEXT: &str = "SnapshotConfirm";
 
 actions!(xorp, [Quit]);
 
@@ -151,6 +154,11 @@ actions!(ssh_address, [SubmitAddress, CancelAddress]);
 
 actions!(guest_config, [DiscardConfig, SaveConfig]);
 
+actions!(
+    guest_snapshots,
+    [SnapshotConfirmPress, SnapshotConfirmCancel]
+);
+
 pub fn bind_keys(cx: &mut App) {
     let terminal = Some(TERMINAL_CONTEXT);
     let find_bar = Some(TERMINAL_FIND_PREDICATE);
@@ -166,6 +174,7 @@ pub fn bind_keys(cx: &mut App) {
     let ssh_address = Some(SSH_ADDRESS_CONTEXT);
     let detail = Some(GUEST_DETAIL_CONTEXT);
     let config = Some(GUEST_CONFIG_CONTEXT);
+    let snapshot_confirm = Some(SNAPSHOT_CONFIRM_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
@@ -224,6 +233,12 @@ pub fn bind_keys(cx: &mut App) {
         // Inside the Config section: Esc discards the edits, ⌘S saves.
         KeyBinding::new("escape", DiscardConfig, config),
         KeyBinding::new("cmd-s", SaveConfig, config),
+        // A snapshot rollback or delete confirm: Enter presses the focused
+        // button (Cancel at first), Esc cancels, Tab moves between them.
+        KeyBinding::new("enter", SnapshotConfirmPress, snapshot_confirm),
+        KeyBinding::new("escape", SnapshotConfirmCancel, snapshot_confirm),
+        KeyBinding::new("tab", FocusNext, snapshot_confirm),
+        KeyBinding::new("shift-tab", FocusPrev, snapshot_confirm),
         KeyBinding::new("up", TasksUp, tasks),
         KeyBinding::new("down", TasksDown, tasks),
         KeyBinding::new("enter", TasksEnter, tasks),

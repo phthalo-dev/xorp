@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod data;
+pub mod snapshots;
 pub mod summary;
 pub mod view;
 

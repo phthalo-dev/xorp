@@ -24,6 +24,7 @@ use gpui::{
 use proxmox_api::GuestKind;
 
 use crate::guest_detail::config::ConfigSection;
+use crate::guest_detail::snapshots::SnapshotsSection;
 use crate::guest_detail::{DetailData, DetailKind};
 use crate::keymap::{
     DetailConfig, DetailRefresh, DetailSnapshots, DetailSummary, GUEST_DETAIL_CONTEXT,
@@ -121,6 +122,8 @@ pub struct GuestDetail {
     pub(super) copied: Option<(IpAddr, Task<()>)>,
     /// The Config section, made when first shown.
     config: Option<Entity<ConfigSection>>,
+    /// The Snapshots section, made when first shown.
+    snapshots: Option<Entity<SnapshotsSection>>,
     _data_observe: Subscription,
     _servers_events: Subscription,
 }
@@ -152,6 +155,7 @@ impl GuestDetail {
             show_all: false,
             copied: None,
             config: None,
+            snapshots: None,
             _data_observe: data_observe,
             _servers_events: servers_events,
         }
@@ -173,6 +177,10 @@ impl GuestDetail {
         if section == Section::Config && self.config.is_none() {
             let (servers, data) = (self.servers.clone(), self.data.clone());
             self.config = Some(cx.new(|cx| ConfigSection::new(servers, data, cx)));
+        }
+        if section == Section::Snapshots && self.snapshots.is_none() {
+            let (servers, data) = (self.servers.clone(), self.data.clone());
+            self.snapshots = Some(cx.new(|cx| SnapshotsSection::new(servers, data, cx)));
         }
         if let (true, Some(kind)) = (first, section.wants()) {
             self.data.update(cx, |d, cx| d.want(kind, cx));
@@ -268,8 +276,12 @@ impl GuestDetail {
         self.config.as_ref()
     }
 
-    /// The shown section's body. Task 10 replaces the Snapshots
-    /// placeholder.
+    /// The Snapshots section, once it has been shown.
+    pub fn snapshots(&self) -> Option<&Entity<SnapshotsSection>> {
+        self.snapshots.as_ref()
+    }
+
+    /// The shown section's body.
     pub fn section_body(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let text = match self.section {
             Section::Summary => return self.summary_body(cx),
@@ -277,7 +289,10 @@ impl GuestDetail {
                 Some(config) => return config.clone().into_any_element(),
                 None => "Config",
             },
-            Section::Snapshots => "Snapshots",
+            Section::Snapshots => match &self.snapshots {
+                Some(snapshots) => return snapshots.clone().into_any_element(),
+                None => "Snapshots",
+            },
         };
         div()
             .text_color(self.theme.ansi[8])
