@@ -7,7 +7,6 @@
 //! drops the timer, so a hidden tab sends nothing. Answers come back through
 //! the entity's weak handle and are kept only if the server still points
 //! where it did when they were sent.
-#![allow(dead_code)] // consumed by later tasks
 
 use std::time::{Duration, Instant, SystemTime};
 
@@ -80,7 +79,8 @@ struct KindClock {
 /// Status and addresses repeat (addresses only while the guest runs);
 /// config and snapshots load only when [`want`](Self::want)ed. Nothing is
 /// due while the tab is hidden, one request per kind is in flight at most,
-/// and failures back off 5, 10, 20, 30, 30… seconds.
+/// and failures back off 5, 10, 20, 30, 30… seconds (never sooner than
+/// the kind's own interval).
 #[derive(Debug, Clone)]
 pub struct DetailClock {
     kinds: [KindClock; 4],
@@ -125,7 +125,8 @@ impl DetailClock {
 
     /// `kind`'s request answered. A success schedules the next one (never,
     /// for config and snapshots) and resets the backoff; a failure waits
-    /// [`backoff`]. Wanted meanwhile: due at once.
+    /// [`backoff`], but at least the kind's interval (addresses: 10, 10,
+    /// 20, 30 s; status: 5, 10, 20, 30 s). Wanted meanwhile: due at once.
     pub fn finished(&mut self, kind: DetailKind, ok: bool, now: Instant) {
         let k = &mut self.kinds[kind.index()];
         k.in_flight = false;
@@ -134,7 +135,12 @@ impl DetailClock {
             k.next = kind.interval().map(|i| now + i);
         } else {
             k.failures = k.failures.saturating_add(1);
-            k.next = Some(now + backoff(k.failures));
+            // Never sooner than a healthy repeat: a failing agent isn't
+            // asked more often than a working one.
+            let wait = kind
+                .interval()
+                .map_or(backoff(k.failures), |i| i.max(backoff(k.failures)));
+            k.next = Some(now + wait);
         }
         if std::mem::take(&mut k.again) {
             k.next = Some(now);
@@ -487,17 +493,12 @@ impl DetailData {
         let now = cx.background_executor().now();
         for kind in self.clock.due(now, true, self.addrs_fetchable()) {
             self.clock.started(kind);
-            let work = fetch(
-                client.clone(),
-                kind,
-                self.node.clone(),
-                self.kind,
-                self.vmid,
-            );
+            let node = self.node.clone();
+            let work = fetch(client.clone(), kind, node.clone(), self.kind, self.vmid);
             let task = cx.spawn(async move |this, cx| {
                 let fetched = work.await;
                 let _ = this.update(cx, |data, cx| {
-                    data.on_fetched(kind, endpoint_gen, fetched, cx)
+                    data.on_fetched(kind, endpoint_gen, &node, fetched, cx)
                 });
             });
             self.requests[kind.index()] = Some(task);
@@ -508,12 +509,13 @@ impl DetailData {
         &mut self,
         kind: DetailKind,
         endpoint_gen: u64,
+        node: &str,
         fetched: Fetched,
         cx: &mut Context<Self>,
     ) {
         self.requests[kind.index()] = None;
-        self.clock
-            .finished(kind, fetched.ok(), cx.background_executor().now());
+        let now = cx.background_executor().now();
+        self.clock.finished(kind, fetched.ok(), now);
         let current = self
             .servers
             .read(cx)
@@ -521,6 +523,12 @@ impl DetailData {
             .map(|s| s.endpoint_gen());
         if current != Some(endpoint_gen) {
             // For a server that was removed or now points elsewhere.
+            return;
+        }
+        if node != self.node {
+            // From the node the guest has left: ask where it is now.
+            self.clock.want(kind, now);
+            self.tick(cx);
             return;
         }
         if self.apply(fetched, SystemTime::now()) {
@@ -739,35 +747,54 @@ mod tests {
         assert_eq!(sent[DetailKind::Snapshots.index()], 3);
     }
 
-    /// Review Focus #1: a guest agent that keeps failing is asked less and
-    /// less often: 5, 10, 20, then 30 s apart.
-    #[test]
-    fn agent_failure_backs_off() {
-        let t0 = Instant::now();
-        let mut clock = DetailClock::new(t0);
-        let a = DetailKind::Addrs;
+    /// When `kind` is sent over 200 s if every request fails, as seconds,
+    /// up to the 5th attempt.
+    fn failing_attempts(clock: &mut DetailClock, t0: Instant, kind: DetailKind) -> Vec<u64> {
         let mut attempts = Vec::new();
         for s in 0..200 {
             let now = t0 + secs(s);
-            if clock.due(now, true, true).contains(&a) {
-                clock.started(a);
+            if clock.due(now, true, true).contains(&kind) {
+                clock.started(kind);
                 attempts.push(s);
-                clock.finished(a, false, now);
+                clock.finished(kind, false, now);
             }
             if attempts.len() == 5 {
                 break;
             }
         }
-        assert_eq!(attempts, vec![0, 5, 15, 35, 65]);
+        attempts
+    }
+
+    /// Review Focus #1: a guest agent that keeps failing is never asked
+    /// more often than a healthy one (10 s), and less and less often:
+    /// 10, 10, 20, then 30 s apart.
+    #[test]
+    fn agent_failure_backs_off() {
+        let t0 = Instant::now();
+        let mut clock = DetailClock::new(t0);
+        let a = DetailKind::Addrs;
+        let attempts = failing_attempts(&mut clock, t0, a);
+        assert_eq!(attempts, vec![0, 10, 20, 40, 70]);
         let gaps: Vec<u64> = attempts.windows(2).map(|w| w[1] - w[0]).collect();
+        assert!(gaps.iter().all(|&g| g >= 10), "never faster than healthy");
         assert!(gaps[3] >= 30, "after 4 failures the next is ≥ 30 s later");
 
         // A success resets it to the 10 s cadence.
-        let now = t0 + secs(65);
+        let now = t0 + secs(70);
         clock.started(a);
         clock.finished(a, true, now);
         assert!(!clock.due(now + secs(9), true, true).contains(&a));
         assert!(clock.due(now + secs(10), true, true).contains(&a));
+    }
+
+    /// A failing status backs off 5, 10, 20, 30 s: its own interval is
+    /// the first wait.
+    #[test]
+    fn status_failure_backs_off() {
+        let t0 = Instant::now();
+        let mut clock = DetailClock::new(t0);
+        let attempts = failing_attempts(&mut clock, t0, DetailKind::Status);
+        assert_eq!(attempts, vec![0, 5, 15, 35, 65]);
     }
 
     #[test]
@@ -812,6 +839,8 @@ mod tests {
         resources: String,
         /// LXC `interfaces` answers 500.
         agent_fails: bool,
+        /// Every guest request to this node answers 500.
+        failing_node: Option<String>,
     }
 
     fn guests_json(vmids: &[u32]) -> String {
@@ -843,7 +872,11 @@ mod tests {
     fn answer(canned: &Mutex<Canned>, r: &HttpRequest) -> Reply {
         let canned = canned.lock().unwrap();
         let path = r.target.split('?').next().unwrap_or_default();
-        if path.ends_with("/version") {
+        if let Some(node) = &canned.failing_node
+            && path.contains(&format!("/nodes/{node}/"))
+        {
+            reply("500 Internal Server Error", r#"{"data":null}"#)
+        } else if path.ends_with("/version") {
             ok(r#"{"data":{"version":"9.0.3","release":"9.0","repoid":"x"}}"#)
         } else if path.ends_with("/cluster/status") || path.ends_with("/cluster/tasks") {
             ok(r#"{"data":[]}"#)
@@ -885,6 +918,7 @@ mod tests {
         let canned = Arc::new(Mutex::new(Canned {
             resources: guests_json(vmids),
             agent_fails: false,
+            failing_node: None,
         }));
         let handler_canned = canned.clone();
         let server =
@@ -1156,6 +1190,46 @@ mod tests {
         assert_eq!(count(&env, "config"), 2);
         assert_eq!(count(&env, "snapshot"), 2);
         assert_eq!(count(&env, "current"), status_before + 1);
+        env.stop(&mut cx);
+    }
+
+    /// The guest migrates while requests to its old node are out: their
+    /// answers (here failures) are dropped, and the new node is asked.
+    #[test]
+    fn answers_from_the_old_node_are_dropped() {
+        let mut cx = TestAppContext::single();
+        let env = env(&[101], &mut cx);
+        env.canned.lock().unwrap().failing_node = Some("pve1".into());
+        let tab = env.tab(101, &mut cx);
+        tab.update(&mut cx, |d, cx| d.set_visible(true, cx));
+        // Sent to pve1; migrated before the answers are taken.
+        env.servers.update(&mut cx, |s, cx| {
+            let mut moved = guests(&[101]);
+            if let Resource::Guest { node, .. } = &mut moved[0] {
+                *node = "pve2".into();
+            }
+            s.set_resources_for_test("s1", moved, cx);
+            s.emit_for_test(ServersEvent::Changed("s1".into()), cx);
+        });
+        settle(std::slice::from_ref(&tab), &mut cx);
+        tab.read_with(&cx, |d, _| {
+            assert_eq!(d.node, "pve2");
+            for kind in DetailKind::ALL {
+                assert_eq!(d.error(kind), None, "{kind:?}");
+            }
+            assert_ne!(d.live, Some(Err(())), "the old node's failure isn't kept");
+        });
+        let seen = env.guest_requests(0);
+        assert!(
+            seen.iter().any(|(_, p)| p == "current")
+                && env
+                    .server
+                    .requests()
+                    .iter()
+                    .any(|r| r.target.contains("/nodes/pve2/lxc/101/status/current")),
+            "the new node is asked at once: {seen:?}"
+        );
+        tab.read_with(&cx, |d, _| assert!(d.status.is_some()));
         env.stop(&mut cx);
     }
 
