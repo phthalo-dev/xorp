@@ -45,7 +45,7 @@ use xorp_tmux::{
 };
 
 use crate::plain_shell::PlainShell;
-use crate::session::{self, NodeOpen, error_message, node_failure, plain_hint};
+use crate::session::{self, NodeOpen, SshEnv, error_message, node_failure, plain_hint};
 use crate::terminal::pump::{Batch, run_pump, yield_to_ui};
 use crate::terminal::{INITIAL_SIZE, PaneIo, TerminalPane, TmuxSink};
 use crate::tree_shell::NodeOrigin;
@@ -739,7 +739,8 @@ impl NodeSession {
         // host is resolved again: a fixed ~/.ssh/config takes effect on
         // Reconnect. If it no longer resolves, the last good spec is used.
         let live = self.connection.as_ref().is_some_and(|c| !c.is_closed());
-        let spec = match spec_for_open(live, self.spec.as_ref(), || session::resolve(&self.host)) {
+        let env = SshEnv::global(cx);
+        let spec = match spec_for_open(live, self.spec.as_ref(), || env.resolve(&self.host)) {
             Ok(spec) => {
                 self.spec = Some(spec.clone());
                 spec
@@ -751,7 +752,8 @@ impl NodeSession {
             }
         };
         self.set_state(NodeState::Connecting, cx);
-        let opening = session::spawn_open_node(self.connection.clone(), spec.clone(), INITIAL_SIZE);
+        let opening =
+            session::spawn_open_node(env, self.connection.clone(), spec.clone(), INITIAL_SIZE);
         self._opening = Some(cx.spawn_in(window, async move |this, cx| {
             let result = opening.await;
             let _ = this.update_in(cx, |node, window, cx| {

@@ -101,6 +101,7 @@ use crate::servers::{
     self, ServerError, Servers, ServersEvent, TaskOutcome, retrust_applies, retrust_pin,
     ssh_address,
 };
+use crate::session::SshEnv;
 use crate::settings::{self, ServerConfig};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::ssh_address_form::{SshAddressEvent, SshAddressForm};
@@ -352,18 +353,28 @@ impl Workspace {
     /// full-window add-server form. Settings from the user's settings file,
     /// secrets from the login Keychain.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_env(settings::settings_path(), secret_store(), window, cx)
+        Self::with_env(
+            settings::settings_path(),
+            secret_store(),
+            SshEnv::system(),
+            window,
+            cx,
+        )
     }
 
     /// [`Self::new`] over the settings file at `settings_path` (`None`:
-    /// nothing is read or saved) and the secrets in `secrets`. Tests pass a
-    /// temporary file and memory secrets.
+    /// nothing is read or saved), the secrets in `secrets`, and `ssh` for
+    /// every SSH session (installed as the app's [`SshEnv`]). Tests pass a
+    /// temporary file, memory secrets, and a temporary known_hosts with a
+    /// fake connector.
     pub fn with_env(
         settings_path: Option<PathBuf>,
         secrets: Arc<dyn proxmox_api::SecretStore>,
+        ssh: SshEnv,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.set_global(ssh);
         window.set_window_title(APP_TITLE);
         let saved = settings_path
             .as_deref()
@@ -3076,6 +3087,7 @@ mod workspace_tests {
     use proxmox_api::{ClusterNode, MemorySecrets, SecretStore, Upid};
 
     use super::*;
+    use crate::session::Connector;
     use crate::settings::{OpenNode, Settings};
 
     /// No address can be resolved from it: an open fails before any I/O.
@@ -3102,15 +3114,31 @@ mod workspace_tests {
         ws: Entity<Workspace>,
     }
 
-    /// A workspace over `settings`, saved to a temporary file first.
+    /// A workspace over `settings`, saved to a temporary file first. SSH
+    /// goes to a temporary known_hosts, and every connect fails at once.
     fn open(settings: Settings, cx: &mut TestAppContext) -> Env {
-        cx.update(crate::keymap::bind_keys);
         let dir = tempfile::tempdir().unwrap();
+        let connector: Connector = Arc::new(|_, _| {
+            Box::pin(async { Err(xorp_ssh::SshError::Protocol("no network in tests".into())) })
+        });
+        let ssh = SshEnv::new(dir.path().join("known_hosts"), None, connector);
+        open_with(settings, dir, ssh, cx)
+    }
+
+    /// [`open`] with `ssh` as the SSH environment; files go in `dir`.
+    fn open_with(
+        settings: Settings,
+        dir: tempfile::TempDir,
+        ssh: SshEnv,
+        cx: &mut TestAppContext,
+    ) -> Env {
+        cx.update(crate::keymap::bind_keys);
         let path = dir.path().join("settings.json");
         settings.save(&path).unwrap();
         let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
         let env_path = Some(path.clone());
-        let window = cx.add_window(|window, cx| Workspace::with_env(env_path, store, window, cx));
+        let window =
+            cx.add_window(|window, cx| Workspace::with_env(env_path, store, ssh, window, cx));
         let ws = window.root(cx).unwrap();
         cx.run_until_parked();
         Env {
@@ -3191,6 +3219,61 @@ mod workspace_tests {
         // Still saved as the tree node.
         let saved = Settings::load(&env.path).unwrap();
         assert_eq!(saved.open_nodes, vec![tree("pve2")]);
+    }
+
+    /// A node restored on launch meets a changed host key: it stays
+    /// disconnected, says to reconnect, and nothing prompts or writes.
+    #[test]
+    fn restored_node_never_prompts_on_changed_key() {
+        const OLD: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICU6C8ZV+/jYFUTdXVoG7KBf4RB5jzH0apaw52DN3wC6";
+        const NEW: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+        let mut cx = TestAppContext::single();
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join("known_hosts");
+        let contents = format!("pve1 {OLD}\n");
+        std::fs::write(&known_hosts, &contents).unwrap();
+        let connector: Connector = Arc::new(|_, _| {
+            let new = xorp_ssh::PublicKey::from_openssh(NEW).unwrap();
+            let old = xorp_ssh::PublicKey::from_openssh(OLD).unwrap();
+            Box::pin(async move {
+                Err(xorp_ssh::SshError::HostKeyChanged {
+                    known_fingerprint: xorp_ssh::fingerprint(&old),
+                    presented_fingerprint: xorp_ssh::fingerprint(&new),
+                    line: 1,
+                    key: Box::new(new),
+                    key_type: "ssh-ed25519".into(),
+                })
+            })
+        });
+        let ssh = SshEnv::new(known_hosts.clone(), None, connector);
+        let mut settings = Settings::default();
+        settings.set_open_nodes(&[OpenNode::Ssh("pve1".into())]);
+        let env = open_with(settings, dir, ssh, &mut cx);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let reason = loop {
+            cx.run_until_parked();
+            if let NodeState::Disconnected { reason } = &nodes(&env, &mut cx)[0].1 {
+                break reason.clone();
+            }
+            assert!(std::time::Instant::now() < deadline, "never disconnected");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(
+            reason,
+            "The host key for pve1 has changed. Reconnect to review the new key."
+        );
+        let (needs_trust, overlay) = env.ws.read_with(&cx, |ws, cx| {
+            (
+                ws.nodes[0].node.read(cx).needs_trust(),
+                ws.overlay.is_some(),
+            )
+        });
+        assert!(needs_trust, "Reconnect goes through the connect view");
+        assert!(!overlay, "no prompt for a restored node");
+        assert_eq!(std::fs::read_to_string(&known_hosts).unwrap(), contents);
     }
 
     #[test]

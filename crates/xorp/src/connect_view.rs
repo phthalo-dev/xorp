@@ -13,9 +13,9 @@ use gpui::{
 };
 use xorp_ssh::{HostSpec, SshConnection, SshError};
 
-use crate::host_key_prompt::{PendingTrust, PromptEvent};
+use crate::host_key_prompt::{HostKeyPrompt, PendingTrust, PromptEvent};
 use crate::keymap::{CONNECT_CONTEXT, CancelConnect, Submit};
-use crate::session::{self, OpenFailure, error_message};
+use crate::session::{self, OpenFailure, SshEnv, error_message};
 use crate::settings::Settings;
 use crate::text_input::TextInput;
 use crate::theme::TerminalTheme;
@@ -118,6 +118,14 @@ impl ConnectView {
         matches!(self.state, State::Prompt(_))
     }
 
+    /// The open host key prompt.
+    pub fn prompt_view(&self) -> Option<Entity<HostKeyPrompt>> {
+        match &self.state {
+            State::Prompt(pending) => Some(pending.prompt()),
+            _ => None,
+        }
+    }
+
     fn busy(&self) -> bool {
         matches!(self.state, State::Connecting { .. } | State::Prompt { .. })
     }
@@ -158,14 +166,26 @@ impl ConnectView {
         {
             return;
         }
-        match session::resolve(&host) {
+        match SshEnv::global(cx).resolve(&host) {
             Ok(spec) => self.start(host, spec, window, cx),
             Err(e) => self.fail(&e, &host, window, cx),
         }
     }
 
     fn start(&mut self, host: String, spec: HostSpec, window: &mut Window, cx: &mut Context<Self>) {
-        let open = session::spawn_connect(spec.clone());
+        let open = session::spawn_connect(SshEnv::global(cx), spec.clone());
+        self.start_with(host, spec, open, window, cx);
+    }
+
+    /// `Connecting` to `host` until `open` (running on tokio) ends.
+    fn start_with(
+        &mut self,
+        host: String,
+        spec: HostSpec,
+        open: impl Future<Output = Result<SshConnection, SshError>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let task_host = host.clone();
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = open.await;
@@ -231,22 +251,17 @@ impl ConnectView {
                 self.state = State::Idle;
                 (self.on_connected)(host, spec, connection, window, cx);
             }
-            Err(e) => match OpenFailure::from_error(e, &host) {
-                OpenFailure::NeedsTrust { fingerprint, key } => {
-                    let pending = PendingTrust::open(
-                        host,
-                        spec,
-                        &fingerprint,
-                        key,
-                        window,
-                        cx,
-                        Self::on_prompt,
-                    );
-                    self.state = State::Prompt(pending);
-                    cx.notify();
+            // An unknown or changed key asks; anything else is shown.
+            Err(e) => {
+                let failure = OpenFailure::from_error(e, &host);
+                match PendingTrust::open(host, spec, failure, window, cx, Self::on_prompt) {
+                    Ok(pending) => {
+                        self.state = State::Prompt(pending);
+                        cx.notify();
+                    }
+                    Err(message) => self.show_error(message, window, cx),
                 }
-                OpenFailure::Failed(message) => self.show_error(message, window, cx),
-            },
+            }
         }
     }
 
@@ -272,10 +287,12 @@ impl ConnectView {
                 });
                 cx.notify();
             }
-            PromptEvent::Trust => match pending.trust() {
-                Ok((host, spec)) => self.start(host, spec, window, cx),
-                Err((host, e)) => self.fail(&e, &host, window, cx),
-            },
+            // Writes known_hosts on tokio, then connects; a file changed
+            // since the prompt comes back to `finish` and asks again.
+            PromptEvent::Trust => {
+                let (host, spec, connecting) = pending.trust(SshEnv::global(cx));
+                self.start_with(host, spec, connecting, window, cx);
+            }
         }
     }
 }
@@ -400,5 +417,247 @@ impl Render for ConnectView {
             .text_size(px(14.))
             .child(form)
             .when_some(prompt, |d, prompt| d.child(prompt))
+    }
+}
+
+/// The connect view over a temporary known_hosts and a fake connector:
+/// never the user's `~/.ssh`, never the network.
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use gpui::{TestAppContext, WindowHandle};
+    use xorp_ssh::{PublicKey, fingerprint};
+
+    use super::*;
+    use crate::session::{Connector, SshEnv};
+
+    const OLD: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICU6C8ZV+/jYFUTdXVoG7KBf4RB5jzH0apaw52DN3wC6";
+    const NEW: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+
+    fn key(line: &str) -> PublicKey {
+        PublicKey::from_openssh(line).unwrap()
+    }
+
+    fn known_hosts_text() -> String {
+        format!("# mine\npve1 {OLD}\nother {OLD}\n")
+    }
+
+    /// The server presents `NEW`; known_hosts' key, as the connect saw it,
+    /// had fingerprint `known`.
+    fn changed(known: &str) -> SshError {
+        SshError::HostKeyChanged {
+            known_fingerprint: known.to_owned(),
+            presented_fingerprint: fingerprint(&key(NEW)),
+            line: 2,
+            key: Box::new(key(NEW)),
+            key_type: "ssh-ed25519".into(),
+        }
+    }
+
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        known_hosts: std::path::PathBuf,
+        calls: Arc<AtomicUsize>,
+        window: WindowHandle<ConnectView>,
+        cancelled: Rc<RefCell<Vec<TrustCancelled>>>,
+    }
+
+    /// The first connect meets the changed key (reported against `known`);
+    /// later ones fail to reach the host.
+    fn fixture(known: &str, cx: &mut TestAppContext) -> Fixture {
+        cx.update(crate::keymap::bind_keys);
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join("known_hosts");
+        std::fs::write(&known_hosts, known_hosts_text()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (counted, known) = (calls.clone(), known.to_owned());
+        let connector: Connector = Arc::new(move |_, _| {
+            let first = counted.fetch_add(1, Ordering::SeqCst) == 0;
+            let known = known.clone();
+            Box::pin(async move {
+                Err(if first {
+                    changed(&known)
+                } else {
+                    SshError::Protocol("unreachable in tests".into())
+                })
+            })
+        });
+        let env = SshEnv::new(known_hosts.clone(), None, connector);
+        cx.update(|cx| cx.set_global(env));
+        let on_connected: OnConnected =
+            Box::new(|_, _, _, _, _| panic!("nothing connects in these tests"));
+        let window = cx.add_window(|window, cx| ConnectView::new(None, on_connected, window, cx));
+        let cancelled = Rc::new(RefCell::new(Vec::new()));
+        let seen = cancelled.clone();
+        let view = window.root(cx).unwrap();
+        cx.update(|cx| {
+            cx.subscribe(&view, move |_, e: &TrustCancelled, _| {
+                seen.borrow_mut().push(e.clone())
+            })
+            .detach()
+        });
+        window
+            .update(cx, |v, window, cx| v.connect_to("pve1", window, cx))
+            .unwrap();
+        Fixture {
+            _dir: dir,
+            known_hosts,
+            calls,
+            window,
+            cancelled,
+        }
+    }
+
+    /// Runs until `done` holds of the view, or fails after 10 s.
+    fn wait_for(
+        f: &Fixture,
+        cx: &mut TestAppContext,
+        what: &str,
+        done: impl Fn(&ConnectView, &App) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if f.window.update(cx, |v, _, cx| done(v, cx)).unwrap() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn prompt(f: &Fixture, cx: &mut TestAppContext) -> Entity<HostKeyPrompt> {
+        f.window
+            .update(cx, |v, _, _| v.prompt_view())
+            .unwrap()
+            .expect("a prompt")
+    }
+
+    /// Presses and releases `key` as the user would, after a draw, so a
+    /// focused button sees it (`simulate_keystrokes` sends no key up, and
+    /// a button's keyboard click fires on the release).
+    fn press(f: &Fixture, cx: &mut TestAppContext, key: &'static str) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        cx.run_until_parked();
+        cx.update_window(f.window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+            window.dispatch_event(
+                gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn file(f: &Fixture) -> String {
+        std::fs::read_to_string(&f.known_hosts).unwrap()
+    }
+
+    #[test]
+    fn changed_key_prompt_starts_on_cancel_and_enter_cancels() {
+        let mut cx = TestAppContext::single();
+        let f = fixture(&fingerprint(&key(OLD)), &mut cx);
+        wait_for(&f, &mut cx, "the prompt", |v, _| v.showing_prompt());
+
+        let p = prompt(&f, &mut cx);
+        let (title, lines) = p.read_with(&cx, |p, _| (p.title().to_owned(), p.fingerprint_lines()));
+        assert_eq!(title, "Host key changed");
+        assert_eq!(
+            lines,
+            vec![
+                format!("Old  {}", fingerprint(&key(OLD))),
+                format!("New  {}", fingerprint(&key(NEW)))
+            ]
+        );
+        let on_cancel = f
+            .window
+            .update(&mut cx, |_, window, cx| p.read(cx).cancel_focused(window))
+            .unwrap();
+        assert!(on_cancel, "Cancel holds focus by default");
+
+        press(&f, &mut cx, "enter");
+        let showing = f
+            .window
+            .update(&mut cx, |v, _, _| v.showing_prompt())
+            .unwrap();
+        assert!(!showing, "Enter on the default focus cancels");
+        assert_eq!(
+            *f.cancelled.borrow(),
+            vec![TrustCancelled {
+                host: "pve1".into()
+            }]
+        );
+        assert_eq!(file(&f), known_hosts_text(), "Cancel writes nothing");
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1, "and connects no more");
+    }
+
+    #[test]
+    fn escape_cancels_the_changed_key_prompt() {
+        let mut cx = TestAppContext::single();
+        let f = fixture(&fingerprint(&key(OLD)), &mut cx);
+        wait_for(&f, &mut cx, "the prompt", |v, _| v.showing_prompt());
+        press(&f, &mut cx, "escape");
+        assert!(
+            !f.window
+                .update(&mut cx, |v, _, _| v.showing_prompt())
+                .unwrap()
+        );
+        assert_eq!(f.cancelled.borrow().len(), 1);
+        assert_eq!(file(&f), known_hosts_text());
+    }
+
+    #[test]
+    fn trust_new_key_replaces_only_that_entry_then_connects() {
+        let mut cx = TestAppContext::single();
+        let f = fixture(&fingerprint(&key(OLD)), &mut cx);
+        wait_for(&f, &mut cx, "the prompt", |v, _| v.showing_prompt());
+        // Tab from Cancel to Trust new key, then press it.
+        press(&f, &mut cx, "tab");
+        press(&f, &mut cx, "enter");
+        wait_for(
+            &f,
+            &mut cx,
+            "the connect after trust",
+            |v, _| matches!(&v.state, State::Error(m) if m.contains("unreachable in tests")),
+        );
+        assert_eq!(f.calls.load(Ordering::SeqCst), 2, "connects again");
+        assert_eq!(file(&f), format!("# mine\nother {OLD}\npve1 {NEW}\n"));
+        assert!(f.cancelled.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_file_changed_since_the_prompt_asks_again_with_its_values() {
+        let mut cx = TestAppContext::single();
+        // The connect saw some other old key than the file holds now.
+        let stale = "SHA256:abcdefghijklmnopqrstuvwxyz0123456789ABCDEFG";
+        let f = fixture(stale, &mut cx);
+        wait_for(&f, &mut cx, "the prompt", |v, _| v.showing_prompt());
+        let p = prompt(&f, &mut cx);
+        let first = p.entity_id();
+        cx.update(|cx| p.update(cx, |_, cx| cx.emit(PromptEvent::Trust)));
+        wait_for(&f, &mut cx, "the prompt again", |v, _| {
+            v.prompt_view().is_some_and(|p| p.entity_id() != first)
+        });
+        let again = prompt(&f, &mut cx);
+        assert_ne!(again.entity_id(), p.entity_id(), "a fresh prompt");
+        let lines = again.read_with(&cx, |p, _| p.fingerprint_lines());
+        assert_eq!(lines[0], format!("Old  {}", fingerprint(&key(OLD))));
+        assert_eq!(file(&f), known_hosts_text(), "nothing written");
+        assert_eq!(f.calls.load(Ordering::SeqCst), 1, "no connect");
     }
 }

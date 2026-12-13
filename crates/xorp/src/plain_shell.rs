@@ -6,11 +6,10 @@
 //! When the session ends the last screen stays visible, dimmed, under a
 //! "Disconnected" banner. Reconnect (⌘R or the banner button) opens a new PTY
 //! to the same `HostSpec` and gives the pane a fresh model and the new
-//! channel. If the host key is now unknown (say the user removed a changed
-//! key's line), the shared host key prompt opens over the terminal for
-//! exactly the presented key. "Back to connect" (⌘⇧N or the banner button)
-//! asks the workspace to drop this node and open the SSH connect overlay,
-//! prefilled with its host.
+//! channel. If the host key is now unknown or changed, the shared host key
+//! prompt opens over the terminal for exactly the presented key. "Back to
+//! connect" (⌘⇧N or the banner button) asks the workspace to drop this node
+//! and open the SSH connect overlay, prefilled with its host.
 //!
 //! Reconnect (⌘R) and add-server (⌘⇧N) are workspace bindings; their
 //! listeners here sit on this view's root, an ancestor of the pane, so the
@@ -30,7 +29,7 @@ use xorp_ssh::{HostSpec, PtyChannel, PtyEvent, SshError};
 
 use crate::host_key_prompt::{PendingTrust, PromptEvent};
 use crate::keymap::{AddServer, Reconnect};
-use crate::session::{self, OpenFailure, error_message};
+use crate::session::{self, OpenFailure, SshEnv, error_message};
 use crate::terminal::pump::{Batch, run_pump, yield_to_ui};
 use crate::terminal::{INITIAL_SIZE, PaneIo, TerminalPane};
 use crate::theme::TerminalTheme;
@@ -135,7 +134,22 @@ impl PlainShell {
         if !self.is_disconnected() {
             return;
         }
-        let open = session::spawn_open(self.spec.clone(), self.pane.read(cx).size());
+        let open = session::spawn_open(
+            SshEnv::global(cx),
+            self.spec.clone(),
+            self.pane.read(cx).size(),
+        );
+        self.await_open(open, window, cx);
+    }
+
+    /// `Connecting` until `open` ends: attached, or back to the banner
+    /// (and the prompt, for a host key).
+    fn await_open(
+        &mut self,
+        open: impl Future<Output = Result<PtyChannel, SshError>> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self._reconnect = Some(cx.spawn_in(window, async move |this, cx| {
             let result = open.await;
             let _ = this.update_in(cx, |shell, window, cx| {
@@ -149,28 +163,29 @@ impl PlainShell {
         self.set_status(TerminalStatus::Connecting, cx);
     }
 
-    /// Back to the Disconnected banner; an unknown host key also opens the
-    /// prompt. Changed and revoked keys only ever get the banner text.
+    /// Back to the Disconnected banner; an unknown or changed host key also
+    /// opens the prompt (a reconnect here is always the user's). A revoked
+    /// key only ever gets the banner text.
     fn reconnect_failed(&mut self, e: SshError, window: &mut Window, cx: &mut Context<Self>) {
         let message = error_message(&e, &self.host);
-        if let OpenFailure::NeedsTrust { fingerprint, key } = OpenFailure::from_error(e, &self.host)
-        {
+        let failure = OpenFailure::from_error(e, &self.host);
+        if !matches!(failure, OpenFailure::Failed(_)) {
             self.pane.update(cx, |pane, cx| pane.dismiss_find(cx));
-            self.host_key = Some(PendingTrust::open(
+            self.host_key = PendingTrust::open(
                 self.host.clone(),
                 self.spec.clone(),
-                &fingerprint,
-                key,
+                failure,
                 window,
                 cx,
                 Self::on_host_key_answer,
-            ));
+            )
+            .ok();
         }
         self.set_status(TerminalStatus::Disconnected(message), cx);
     }
 
-    /// Cancel leaves the Disconnected banner; Trust writes the presented key
-    /// to known_hosts and reconnects.
+    /// Cancel leaves the Disconnected banner and writes nothing; Trust
+    /// writes the presented key to known_hosts (on tokio) and reconnects.
     fn on_host_key_answer(
         &mut self,
         event: PromptEvent,
@@ -183,13 +198,15 @@ impl PlainShell {
         window.focus(&self.focus_handle(cx), cx);
         match event {
             PromptEvent::Cancel => cx.notify(),
-            PromptEvent::Trust => match pending.trust() {
-                Ok(_) => self.start_reconnect(window, cx),
-                Err((host, e)) => {
-                    let message = error_message(&e, &host);
-                    self.set_status(TerminalStatus::Disconnected(message), cx);
-                }
-            },
+            PromptEvent::Trust => {
+                let (_, _, connecting) = pending.trust(SshEnv::global(cx));
+                let size = self.pane.read(cx).size();
+                self.await_open(
+                    async move { session::spawn_open_pty(connecting.await?, size).await },
+                    window,
+                    cx,
+                );
+            }
         }
     }
 
