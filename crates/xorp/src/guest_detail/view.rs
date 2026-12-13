@@ -17,12 +17,13 @@ use std::net::IpAddr;
 use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    AnyElement, App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
     Subscription, Task, Window, div, prelude::FluentBuilder, px,
 };
 use proxmox_api::GuestKind;
 
+use crate::guest_detail::config::ConfigSection;
 use crate::guest_detail::{DetailData, DetailKind};
 use crate::keymap::{
     DetailConfig, DetailRefresh, DetailSnapshots, DetailSummary, GUEST_DETAIL_CONTEXT,
@@ -118,6 +119,8 @@ pub struct GuestDetail {
     pub(super) show_all: bool,
     /// The address just copied, said so until the task clears it.
     pub(super) copied: Option<(IpAddr, Task<()>)>,
+    /// The Config section, made when first shown.
+    config: Option<Entity<ConfigSection>>,
     _data_observe: Subscription,
     _servers_events: Subscription,
 }
@@ -148,6 +151,7 @@ impl GuestDetail {
             theme: TerminalTheme::default_dark(),
             show_all: false,
             copied: None,
+            config: None,
             _data_observe: data_observe,
             _servers_events: servers_events,
         }
@@ -166,6 +170,10 @@ impl GuestDetail {
     /// data is wanted.
     pub fn show_section(&mut self, section: Section, cx: &mut Context<Self>) {
         let first = !std::mem::replace(&mut self.shown[section.index()], true);
+        if section == Section::Config && self.config.is_none() {
+            let (servers, data) = (self.servers.clone(), self.data.clone());
+            self.config = Some(cx.new(|cx| ConfigSection::new(servers, data, cx)));
+        }
         if let (true, Some(kind)) = (first, section.wants()) {
             self.data.update(cx, |d, cx| d.want(kind, cx));
         }
@@ -255,12 +263,20 @@ impl GuestDetail {
             .into_any_element()
     }
 
-    /// The shown section's body. Tasks 9 and 10 replace the Config and
-    /// Snapshots placeholders.
+    /// The Config section, once it has been shown.
+    pub fn config(&self) -> Option<&Entity<ConfigSection>> {
+        self.config.as_ref()
+    }
+
+    /// The shown section's body. Task 10 replaces the Snapshots
+    /// placeholder.
     pub fn section_body(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let text = match self.section {
             Section::Summary => return self.summary_body(cx),
-            Section::Config => "Config",
+            Section::Config => match &self.config {
+                Some(config) => return config.clone().into_any_element(),
+                None => "Config",
+            },
             Section::Snapshots => "Snapshots",
         };
         div()

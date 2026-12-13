@@ -32,6 +32,8 @@ pub const TASKS_CONTEXT: &str = "TasksPanel";
 pub const SSH_ADDRESS_CONTEXT: &str = "SshAddress";
 /// Key context of a focused guest detail tab.
 pub const GUEST_DETAIL_CONTEXT: &str = "GuestDetail";
+/// Key context of a detail tab's Config section (focus inside it).
+pub const GUEST_CONFIG_CONTEXT: &str = "GuestConfig";
 
 actions!(xorp, [Quit]);
 
@@ -147,6 +149,8 @@ actions!(add_server, [SubmitServer, CancelServer]);
 
 actions!(ssh_address, [SubmitAddress, CancelAddress]);
 
+actions!(guest_config, [DiscardConfig, SaveConfig]);
+
 pub fn bind_keys(cx: &mut App) {
     let terminal = Some(TERMINAL_CONTEXT);
     let find_bar = Some(TERMINAL_FIND_PREDICATE);
@@ -161,6 +165,7 @@ pub fn bind_keys(cx: &mut App) {
     let tasks = Some(TASKS_CONTEXT);
     let ssh_address = Some(SSH_ADDRESS_CONTEXT);
     let detail = Some(GUEST_DETAIL_CONTEXT);
+    let config = Some(GUEST_CONFIG_CONTEXT);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
@@ -216,6 +221,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-2", DetailConfig, detail),
         KeyBinding::new("alt-3", DetailSnapshots, detail),
         KeyBinding::new("cmd-shift-r", DetailRefresh, detail),
+        // Inside the Config section: Esc discards the edits, ⌘S saves.
+        KeyBinding::new("escape", DiscardConfig, config),
+        KeyBinding::new("cmd-s", SaveConfig, config),
         KeyBinding::new("up", TasksUp, tasks),
         KeyBinding::new("down", TasksDown, tasks),
         KeyBinding::new("enter", TasksEnter, tasks),

@@ -24,8 +24,8 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui::{AppContext, Context, EventEmitter, Task};
 use proxmox_api::tls::{CertProblem, CertTrust, Fingerprint, ObservedTrust};
 use proxmox_api::{
-    ApiClient, ApiError, ClusterNode, Endpoint, PowerAction, Resource, Secret, SecretError,
-    SecretStore, TaskStatus, TaskSummary, Upid, Version,
+    ApiClient, ApiError, ClusterNode, ConfigApplied, ConfigEdit, Endpoint, GuestKind, PowerAction,
+    Resource, Secret, SecretError, SecretStore, TaskStatus, TaskSummary, Upid, Version,
 };
 
 use crate::poll::{PollClock, PollKind};
@@ -776,6 +776,33 @@ impl ServerState {
         })
     }
 
+    /// Takes a config save's answer (see [`Servers::save_config`]): a
+    /// task (QEMU) is tracked and owns the call's mark like a power
+    /// action's; an at-once answer (LXC) or an error clears the mark.
+    /// `false` (nothing changes) if it is for an endpoint the server no
+    /// longer has.
+    pub fn apply_config(
+        &mut self,
+        call: &PowerCall,
+        result: &Result<ConfigApplied, ApiError>,
+        wall: SystemTime,
+        now: Instant,
+    ) -> bool {
+        if call.endpoint_gen != self.endpoint_gen {
+            return false;
+        }
+        if let Ok(ConfigApplied::Task(upid)) = result {
+            self.apply_power(call, Ok(upid.clone()), wall, now);
+        } else if self
+            .pending_marks
+            .get(&call.vmid)
+            .is_some_and(|m| m.id == call.mark)
+        {
+            self.clear_pending(call.vmid);
+        }
+        true
+    }
+
     /// Stores one finished job.
     pub fn apply_job(
         &mut self,
@@ -1154,6 +1181,36 @@ impl Servers {
         action: PowerAction,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let (client, kind, call) = self.begin_guest_call(id, vmid)?;
+        let node = call.node.clone();
+        let mark = call.mark;
+        let host = client.host().to_owned();
+        let work = on_tokio(async move { client.power(&node, kind, vmid, action).await });
+        let id = id.to_owned();
+        let task_id = id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let result = work.await.unwrap_or_else(|| Err(task_stopped(host)));
+            let _ = this.update(cx, |servers, cx| {
+                servers.on_power(&task_id, &call, result, cx)
+            });
+        });
+        if let Some(state) = self.state_mut(&id) {
+            state.power_requests.insert(mark, task);
+        }
+        cx.emit(ServersEvent::Changed(id.clone()));
+        cx.notify();
+        Ok(())
+    }
+
+    /// The checks before a call on guest `vmid` of server `id`, which then
+    /// marks it pending: its client, kind, and the call (node, mark).
+    /// `Err` (nothing marked) when there is no client, the guest is
+    /// unknown, or an action for it is already pending.
+    fn begin_guest_call(
+        &mut self,
+        id: &str,
+        vmid: u32,
+    ) -> Result<(ApiClient, GuestKind, PowerCall), String> {
         let Some(state) = self.state_mut(id) else {
             return Err("That server was removed.".to_owned());
         };
@@ -1182,23 +1239,75 @@ impl Servers {
         let call = PowerCall {
             endpoint_gen: state.endpoint_gen,
             mark,
-            node: node.clone(),
+            node,
             vmid,
         };
+        Ok((client, kind, call))
+    }
+
+    /// Saves `edit` to guest `vmid`'s config on server `id`, on tokio,
+    /// marking the guest pending (busy) like [`Self::power`]. A QEMU
+    /// answer is a task: it is tracked (the tasks panel shows it) and keeps
+    /// the guest busy until it ends and settles; an LXC answer, or an
+    /// error, clears the mark. The returned future gives the answer to the
+    /// caller (the Config section), which shows errors and reloads.
+    /// `Err` (nothing sent) as for [`Self::power`].
+    pub fn save_config(
+        &mut self,
+        id: &str,
+        vmid: u32,
+        edit: ConfigEdit,
+        cx: &mut Context<Self>,
+    ) -> Result<impl Future<Output = Result<ConfigApplied, ApiError>> + use<>, String> {
+        let (client, kind, call) = self.begin_guest_call(id, vmid)?;
+        let node = call.node.clone();
+        let mark = call.mark;
         let host = client.host().to_owned();
-        let work = on_tokio(async move { client.power(&node, kind, vmid, action).await });
-        let id = id.to_owned();
-        let task_id = id.clone();
+        let work = on_tokio(async move { client.set_guest_config(&node, kind, vmid, &edit).await });
+        let stopped_host = host.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let task_id = id.to_owned();
         let task = cx.spawn(async move |this, cx| {
             let result = work.await.unwrap_or_else(|| Err(task_stopped(host)));
             let _ = this.update(cx, |servers, cx| {
-                servers.on_power(&task_id, &call, result, cx)
+                servers.on_config(&task_id, &call, &result, cx)
             });
+            let _ = tx.send(result);
         });
-        state.power_requests.insert(mark, task);
-        cx.emit(ServersEvent::Changed(id.clone()));
+        if let Some(state) = self.state_mut(id) {
+            state.power_requests.insert(mark, task);
+        }
+        cx.emit(ServersEvent::Changed(id.to_owned()));
         cx.notify();
-        Ok(())
+        Ok(async move { rx.await.unwrap_or_else(|_| Err(task_stopped(stopped_host))) })
+    }
+
+    fn on_config(
+        &mut self,
+        id: &str,
+        call: &PowerCall,
+        result: &Result<ConfigApplied, ApiError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(state) = self.state_mut(id) else {
+            return;
+        };
+        state.power_requests.remove(&call.mark);
+        if !state.apply_config(call, result, SystemTime::now(), Instant::now()) {
+            return;
+        }
+        if matches!(result, Ok(ConfigApplied::Task(_))) {
+            // The task's status is asked for on this tick and the next.
+            self.tick(id, cx);
+        }
+        cx.emit(ServersEvent::Changed(id.to_owned()));
+        cx.notify();
+    }
+
+    /// Whether task `upid` of server `id` is tracked and still running.
+    pub fn task_running(&self, id: &str, upid: &Upid) -> bool {
+        self.state(id)
+            .is_some_and(|s| s.tracked.iter().any(|t| t.upid == *upid && t.running()))
     }
 
     fn on_power(
@@ -2288,6 +2397,44 @@ mod tests {
             s.apply_power(&c, Ok(upid.clone()), SystemTime::now(), now),
             Some(Ok(upid))
         );
+    }
+
+    /// A config save's answer: a QEMU task is tracked and owns the mark
+    /// (the guest stays busy until it settles); LXC's at-once answer and a
+    /// failure clear it; an old endpoint's answer changes nothing.
+    #[test]
+    fn config_save_answer_owns_or_clears_the_mark() {
+        let t0 = Instant::now();
+        let mut s = ServerState::new(config("x"), t0);
+        let upid = Upid("UPID:pve1:1:2:3:qmconfig:101:root@pam:".into());
+        let mark = s.mark_pending(101, t0).unwrap();
+        let c = call(&s, mark, 101);
+        let task = Ok(ConfigApplied::Task(upid.clone()));
+        assert!(s.apply_config(&c, &task, SystemTime::now(), t0));
+        assert!(s.pending.contains(&101));
+        assert!(
+            s.tracked
+                .iter()
+                .any(|t| t.upid == upid && t.vmid == Some(101))
+        );
+        assert_eq!(s.pending_marks[&101].owner.as_ref(), Some(&upid));
+
+        let mark = s.mark_pending(200, t0).unwrap();
+        let c = call(&s, mark, 200);
+        assert!(s.apply_config(&c, &Ok(ConfigApplied::Done), SystemTime::now(), t0));
+        assert!(!s.pending.contains(&200));
+
+        let mark = s.mark_pending(201, t0).unwrap();
+        let c = call(&s, mark, 201);
+        let failed = Err(ApiError::Timeout { host: "h".into() });
+        assert!(s.apply_config(&c, &failed, SystemTime::now(), t0));
+        assert!(!s.pending.contains(&201));
+
+        let mark = s.mark_pending(202, t0).unwrap();
+        let mut old = call(&s, mark, 202);
+        old.endpoint_gen += 1;
+        assert!(!s.apply_config(&old, &Ok(ConfigApplied::Done), SystemTime::now(), t0));
+        assert!(s.pending.contains(&202));
     }
 
     /// A resources answer requested at `started`, in at `done`.

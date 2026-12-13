@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui::{Context, Entity, EventEmitter, Subscription, Task};
 use proxmox_api::{
     ApiClient, ApiError, GuestConfig, GuestInterface, GuestKind, GuestStatus, PendingEntry,
-    Resource, Snapshot,
+    Resource, Snapshot, Upid,
 };
 
 use crate::guest_addr::{AddrState, addr_state, config_addrs};
@@ -238,6 +238,9 @@ pub struct DetailData {
     requests: [Option<Task<()>>; 4],
     /// The 1 s timer; only while visible.
     timer: Option<Task<()>>,
+    /// Kinds to load again once a task of this guest's server ends
+    /// ([`Self::reload_when_done`]).
+    reload_on_finish: Vec<(Upid, Vec<DetailKind>)>,
     _servers_sub: Subscription,
 }
 
@@ -280,6 +283,7 @@ impl DetailData {
             clock: DetailClock::new(cx.background_executor().now()),
             requests: Default::default(),
             timer: None,
+            reload_on_finish: Vec::new(),
             _servers_sub: sub,
         };
         data.sync(cx);
@@ -313,6 +317,27 @@ impl DetailData {
     /// Sent at once if the tab is visible, else when it is shown.
     pub fn want(&mut self, kind: DetailKind, cx: &mut Context<Self>) {
         self.clock.want(kind, cx.background_executor().now());
+        self.tick(cx);
+    }
+
+    /// Wants `kinds` again once task `upid` (of this tab's server, tracked
+    /// by [`Servers`]) ends: a QEMU config edit reloads Config, a snapshot
+    /// task Snapshots (a rollback Status and Config too). At once if the
+    /// task isn't running (already ended, or not tracked). Either way the
+    /// guest's own task answers first, so what is loaded is after it.
+    pub fn reload_when_done(&mut self, upid: Upid, kinds: &[DetailKind], cx: &mut Context<Self>) {
+        if self.servers.read(cx).task_running(&self.server, &upid) {
+            self.reload_on_finish.push((upid, kinds.to_vec()));
+        } else {
+            self.want_all(kinds, cx);
+        }
+    }
+
+    fn want_all(&mut self, kinds: &[DetailKind], cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        for &kind in kinds {
+            self.clock.want(kind, now);
+        }
         self.tick(cx);
     }
 
@@ -406,6 +431,20 @@ impl DetailData {
         match event {
             ServersEvent::Reset(id) if *id == self.server => self.reset(cx),
             ServersEvent::Changed(id) if *id == self.server => self.resync(cx),
+            ServersEvent::TaskFinished { server, upid, .. } if *server == self.server => {
+                let mut kinds = Vec::new();
+                self.reload_on_finish.retain(|(u, k)| {
+                    if u == upid {
+                        kinds.extend_from_slice(k);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !kinds.is_empty() {
+                    self.want_all(&kinds, cx);
+                }
+            }
             _ => {}
         }
     }
@@ -427,6 +466,8 @@ impl DetailData {
         }
         self.clock = clock;
         self.requests = Default::default();
+        // The old endpoint's tasks never report again.
+        self.reload_on_finish.clear();
         self.status = None;
         self.live = None;
         self.config = None;
@@ -664,7 +705,9 @@ mod tests {
     use crate::poll::PollKind;
     use crate::runtime;
     use crate::servers::ServersEvent;
+    use crate::servers::TaskOutcome;
     use crate::settings::{ServerConfig, Settings};
+    use proxmox_api::Upid;
 
     fn secs(s: u64) -> Duration {
         Duration::from_secs(s)
@@ -1272,6 +1315,75 @@ mod tests {
             assert!(d.status.is_none() && d.live.is_none());
             assert!(!d.gone && d.stale());
         });
+        env.stop(&mut cx);
+    }
+
+    /// Ruling C: kinds wanted again when a tracked task ends; at once if
+    /// it already did; another task's end, or another server's, does
+    /// nothing.
+    #[test]
+    fn reloads_when_its_task_finishes() {
+        let mut cx = TestAppContext::single();
+        let env = env(&[101], &mut cx);
+        let tab = env.tab(101, &mut cx);
+        let tabs = [tab.clone()];
+        tab.update(&mut cx, |d, cx| {
+            d.set_visible(true, cx);
+            d.want(DetailKind::Config, cx);
+        });
+        settle(&tabs, &mut cx);
+        let configs = |env: &Env| {
+            env.guest_requests(0)
+                .iter()
+                .filter(|(_, p)| p == "config")
+                .count()
+        };
+        assert_eq!(configs(&env), 1);
+        let upid = Upid("UPID:pve1:1:2:3:qmconfig:101:root@pam:".into());
+        let other = Upid("UPID:pve1:1:2:4:qmstart:101:root@pam:".into());
+        env.servers.update(&mut cx, |s, cx| {
+            s.edit_state_for_test(
+                "s1",
+                |state| {
+                    let now = Instant::now();
+                    state.track("pve1", upid.clone(), Some(101), SystemTime::now(), now);
+                    state.track("pve1", other.clone(), Some(101), SystemTime::now(), now);
+                },
+                cx,
+            )
+        });
+        tab.update(&mut cx, |d, cx| {
+            d.reload_when_done(upid.clone(), &[DetailKind::Config], cx)
+        });
+        settle(&tabs, &mut cx);
+        assert_eq!(configs(&env), 1, "not before the task ends");
+        let finished = |server: &str, upid: &Upid| ServersEvent::TaskFinished {
+            server: server.into(),
+            upid: upid.clone(),
+            outcome: TaskOutcome::Ok,
+        };
+        env.servers.update(&mut cx, |s, cx| {
+            s.emit_for_test(finished("s1", &other), cx);
+            s.emit_for_test(finished("s2", &upid), cx);
+        });
+        settle(&tabs, &mut cx);
+        assert_eq!(configs(&env), 1, "another task, another server");
+        env.servers
+            .update(&mut cx, |s, cx| s.emit_for_test(finished("s1", &upid), cx));
+        settle(&tabs, &mut cx);
+        assert_eq!(configs(&env), 2);
+        // Once only.
+        env.servers
+            .update(&mut cx, |s, cx| s.emit_for_test(finished("s1", &upid), cx));
+        settle(&tabs, &mut cx);
+        assert_eq!(configs(&env), 2);
+        // A task not (or no longer) running: at once.
+        let gone = Upid("UPID:pve1:1:2:5:qmconfig:101:root@pam:".into());
+        tab.update(&mut cx, |d, cx| {
+            d.reload_when_done(gone, &[DetailKind::Config], cx)
+        });
+        settle(&tabs, &mut cx);
+        assert_eq!(configs(&env), 3);
         env.stop(&mut cx);
     }
 }

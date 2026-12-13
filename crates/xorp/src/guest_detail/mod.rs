@@ -1,5 +1,6 @@
 //! A guest's detail tab: its data layer ([`data`]) and its view ([`view`]).
 
+pub mod config;
 pub mod data;
 pub mod summary;
 pub mod view;
