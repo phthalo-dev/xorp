@@ -227,9 +227,15 @@ pub struct DetailData {
     servers: Entity<Servers>,
     /// The server isn't up to date (see [`stale`](Self::stale)).
     stale: bool,
-    /// The guest's state in the resources list (`running`, `stopped`…),
-    /// until a status answers.
+    /// The guest's state in the resources list (`running`, `stopped`…).
     resource_status: String,
+    /// When `status` last answered, and when a resources list (one not
+    /// seen before, by its `resources_seq`) last listed the guest: the
+    /// newer says whether it runs. A hidden tab's status grows old while
+    /// the tree's list keeps coming.
+    status_at: Option<Instant>,
+    resources_at: Option<Instant>,
+    resources_seen: u64,
     /// The server's `resources_seq` when the tab opened (or the server was
     /// reset): only a later list can make the guest gone.
     opened_seq: u64,
@@ -279,6 +285,9 @@ impl DetailData {
             servers,
             stale: false,
             resource_status: String::new(),
+            status_at: None,
+            resources_at: None,
+            resources_seen: 0,
             opened_seq,
             clock: DetailClock::new(cx.background_executor().now()),
             requests: Default::default(),
@@ -371,6 +380,7 @@ impl DetailData {
         cx: &mut Context<Self>,
     ) {
         self.status = status;
+        self.status_at = Some(cx.background_executor().now());
         self.live = live;
         self.changed(cx);
     }
@@ -385,12 +395,19 @@ impl DetailData {
         self.errors[kind.index()].as_deref()
     }
 
-    /// The guest runs: by its last status, else the resources list.
+    /// The guest runs: by its last status or the resources list,
+    /// whichever is newer (the status on a tie, or with no list).
     pub fn running(&self) -> bool {
-        self.status
-            .as_ref()
-            .map_or(self.resource_status.as_str(), |s| s.status.as_str())
-            == "running"
+        let listed_newer = match (self.status_at, self.resources_at) {
+            (Some(status), Some(listed)) => listed > status,
+            (Some(_), None) => false,
+            (None, _) => true,
+        };
+        let status = match &self.status {
+            Some(s) if !listed_newer || self.resource_status.is_empty() => s.status.as_str(),
+            _ => self.resource_status.as_str(),
+        };
+        status == "running"
     }
 
     /// What the addresses section shows, from the live addresses and (if
@@ -469,6 +486,7 @@ impl DetailData {
         // The old endpoint's tasks never report again.
         self.reload_on_finish.clear();
         self.status = None;
+        self.status_at = None;
         self.live = None;
         self.config = None;
         self.pending.clear();
@@ -489,6 +507,8 @@ impl DetailData {
     /// Re-reads the server: staleness, and the guest's kind, node, state
     /// and goneness from its resources. Whether anything changed.
     fn sync(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = cx.background_executor().now();
+        let was_running = self.running();
         let servers = self.servers.read(cx);
         let before = (
             self.stale,
@@ -513,6 +533,10 @@ impl DetailData {
                 });
                 match guest {
                     Some((kind, node, status)) => {
+                        if state.resources_seq() != self.resources_seen {
+                            self.resources_seen = state.resources_seq();
+                            self.resources_at = Some(now);
+                        }
                         self.gone = false;
                         self.kind = kind;
                         node.clone_into(&mut self.node);
@@ -532,6 +556,7 @@ impl DetailData {
                 self.node.clone(),
                 self.resource_status.clone(),
             )
+            || self.running() != was_running
     }
 
     /// [`Self::sync`], telling the view if anything changed.
@@ -592,6 +617,9 @@ impl DetailData {
             self.clock.want(kind, now);
             self.tick(cx);
             return;
+        }
+        if matches!(fetched, Fetched::Status(Ok(_))) {
+            self.status_at = Some(now);
         }
         if self.apply(fetched, SystemTime::now()) {
             self.changed(cx);

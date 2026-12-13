@@ -965,11 +965,7 @@ impl Workspace {
                 return;
             };
             let info = GuestInfo::find(&state.resources, vmid);
-            let tab = self.details.iter().find(|d| d.is(server, vmid));
-            let running = match tab {
-                Some(d) => d.data.read(cx).running(),
-                None => info.is_some_and(|g| g.status == "running"),
-            };
+            let running = self.guest_running(server, vmid, cx);
             (running, guest_name(info.and_then(|g| g.name), vmid))
         };
         if !running {
@@ -1183,10 +1179,9 @@ impl Workspace {
             if server.is_some_and(|s| s != id) {
                 continue;
             }
-            let Some((name, listed_running)) = self.servers.read(cx).state(id).map(|s| {
+            let Some(name) = self.servers.read(cx).state(id).map(|s| {
                 let guest = GuestInfo::find(&s.resources, *vmid);
-                let running = guest.is_some_and(|g| g.status == "running");
-                (guest_name(guest.and_then(|g| g.name), *vmid), running)
+                guest_name(guest.and_then(|g| g.name), *vmid)
             }) else {
                 if waiting {
                     removed.push(index);
@@ -1201,11 +1196,7 @@ impl Workspace {
                 n.set_waiting_reason(guest_waiting_text(&name), cx)
             });
             // A stopped guest is waited for until it runs.
-            let running = match self.details.iter().find(|d| d.is(id, *vmid)) {
-                Some(d) => d.data.read(cx).running(),
-                None => listed_running,
-            };
-            if running {
+            if self.guest_running(id, *vmid, cx) {
                 self.connect_guest(index, None, false, window, cx);
             }
         }
@@ -5284,6 +5275,70 @@ mod workspace_tests {
         assert_eq!(opened[0].0, tree_origin("pve1"));
         let queued = env.ws.read_with(&cx, |ws, _| ws.nodes[0].queued.clone());
         assert_eq!(queued.iter().map(|c| c.vmid).collect::<Vec<_>>(), vec![101]);
+    }
+
+    /// M1: a hidden detail tab's last status says stopped, but the guest
+    /// has since started (a later resources list says so): SSH isn't
+    /// refused, and the tab itself counts it running.
+    #[test]
+    fn hidden_tab_stale_stopped_does_not_refuse_ssh() {
+        use proxmox_api::GuestKind::Qemu;
+        let mut cx = TestAppContext::single();
+        let (env, _calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
+        docker_resources(&env, &mut cx);
+        open_detail(&env, 102, &mut cx);
+        let stopped = proxmox_api::GuestStatus {
+            status: "stopped".into(),
+            uptime: None,
+            cpu: None,
+            cpus: Some(2),
+            mem: None,
+            maxmem: None,
+            agent: true,
+        };
+        data(&env, 102, &mut cx).update(&mut cx, |d, cx| {
+            d.set_visible(false, cx);
+            d.set_for_test(Some(stopped), None, cx)
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(30));
+        // Started from the tree: the next resources list has it running.
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_resources_for_test(
+                "s1",
+                vec![
+                    guest_row(Qemu, 101, "docker", "running"),
+                    guest_row(Qemu, 102, "off", "running"),
+                ],
+                cx,
+            );
+            s.emit_for_test(ServersEvent::Changed("s1".into()), cx);
+        });
+        cx.run_until_parked();
+        assert!(data(&env, 102, &mut cx).read_with(&cx, |d, _| d.running()));
+        ssh_to(&env, 102, None, &mut cx);
+        assert_ne!(
+            env.ws.read_with(&cx, |ws, _| ws.notice.clone()).as_deref(),
+            Some("Start the guest first.")
+        );
+        let opened = nodes(&env, &mut cx);
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].0, guest(102));
+
+        // A status newer than the list wins again: stopped once more.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(30));
+        let stopped = proxmox_api::GuestStatus {
+            status: "stopped".into(),
+            uptime: None,
+            cpu: None,
+            cpus: Some(2),
+            mem: None,
+            maxmem: None,
+            agent: true,
+        };
+        data(&env, 102, &mut cx).update(&mut cx, |d, cx| d.set_for_test(Some(stopped), None, cx));
+        assert!(!data(&env, 102, &mut cx).read_with(&cx, |d, _| d.running()));
     }
 
     /// SSH to a guest without its detail tab (the menu): one status,
