@@ -39,10 +39,34 @@ const TICK: Duration = Duration::from_secs(1);
 /// How long a guest stays pending if its task never reports an end (lost
 /// task, unreachable server), so it is never locked for good.
 pub const PENDING_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a snapshot, rollback, snapshot-delete or QEMU config task is
+/// followed, and keeps its guest busy, before it is given up on: a RAM
+/// snapshot of a large VM takes minutes.
+pub const LONG_TASK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The task types followed for [`LONG_TASK_TIMEOUT`].
+const LONG_TASKS: [&str; 7] = [
+    "qmsnapshot",
+    "vzsnapshot",
+    "qmrollback",
+    "vzrollback",
+    "qmdelsnapshot",
+    "vzdelsnapshot",
+    "qmconfig",
+];
+
+/// How long task `upid` is followed (and its guest kept busy) before it is
+/// given up on, by its type: [`LONG_TASK_TIMEOUT`] for the snapshot and
+/// config tasks, [`PENDING_TIMEOUT`] for the rest (power actions).
+pub fn follow_window(upid: &Upid) -> Duration {
+    match upid.kind() {
+        Some(kind) if LONG_TASKS.contains(&kind) => LONG_TASK_TIMEOUT,
+        _ => PENDING_TIMEOUT,
+    }
+}
 /// How many finished tracked tasks a server keeps for the tasks panel.
 pub const FINISHED_KEPT: usize = 20;
 /// A tracked task is given up on (outcome unknown) after this many failed
-/// status requests in a row, or after [`PENDING_TIMEOUT`].
+/// status requests in a row, or after its [`follow_window`].
 pub const MAX_TASK_ERRORS: u32 = 5;
 /// How many of a failed task's last log lines are kept.
 pub const LOG_TAIL: usize = 10;
@@ -96,7 +120,7 @@ pub enum TaskOutcome {
     /// Any other exit status.
     Failed(String),
     /// How it ended is not known: Xorp gave up following it (no end within
-    /// [`PENDING_TIMEOUT`], or [`MAX_TASK_ERRORS`] failed status requests
+    /// its [`follow_window`], or [`MAX_TASK_ERRORS`] failed status requests
     /// in a row), or it ended with no exit status.
     Unknown,
 }
@@ -171,6 +195,7 @@ impl TrackedTask {
         outcome: TaskOutcome,
     ) -> TrackedTask {
         let now = Instant::now();
+        let follow_until = now + follow_window(&upid);
         TrackedTask {
             server: server.to_owned(),
             node: node.to_owned(),
@@ -186,7 +211,7 @@ impl TrackedTask {
             log_tail: Vec::new(),
             errors: 0,
             tracked_at: now,
-            follow_until: now + PENDING_TIMEOUT,
+            follow_until,
         }
     }
 }
@@ -327,7 +352,7 @@ pub struct ServerState {
     pub cert_problem: Option<CertProblem>,
     /// VMIDs with a power action in flight: from the call until its task
     /// ended and resources were read after that, the call fails, or
-    /// [`PENDING_TIMEOUT`].
+    /// [`PENDING_TIMEOUT`] (its task's [`follow_window`] once it has one).
     pub pending: HashSet<u32>,
     /// Each pending VMID's mark (the keys are `pending`).
     pending_marks: HashMap<u32, PendingMark>,
@@ -480,7 +505,8 @@ impl ServerState {
         true
     }
 
-    /// Marks `vmid` pending until `now + PENDING_TIMEOUT` at the latest.
+    /// Marks `vmid` pending until `now + PENDING_TIMEOUT` at the latest
+    /// (until its task's [`follow_window`] once the call answers with one).
     /// The new mark's id, or `None` (nothing changes) if it already was.
     pub fn mark_pending(&mut self, vmid: u32, now: Instant) -> Option<u64> {
         if !self.pending.insert(vmid) {
@@ -542,7 +568,7 @@ impl ServerState {
     }
 
     /// Follows `upid` (once; a repeat is ignored) until it ends, or until
-    /// `now + PENDING_TIMEOUT`.
+    /// `now +` its [`follow_window`].
     pub fn track(
         &mut self,
         node: &str,
@@ -554,6 +580,7 @@ impl ServerState {
         if self.tracked.iter().any(|t| t.upid == upid) {
             return;
         }
+        let follow_until = now + follow_window(&upid);
         self.tracked.push(TrackedTask {
             server: self.config.id.clone(),
             node: node.to_owned(),
@@ -569,7 +596,7 @@ impl ServerState {
             log_tail: Vec::new(),
             errors: 0,
             tracked_at: now,
-            follow_until: now + PENDING_TIMEOUT,
+            follow_until,
         });
     }
 
@@ -780,6 +807,8 @@ impl ServerState {
             Ok(upid) => {
                 self.track(&call.node, upid.clone(), Some(call.vmid), wall, now);
                 if ours && let Some(mark) = self.pending_marks.get_mut(&call.vmid) {
+                    // Busy for as long as its task is followed.
+                    mark.until = mark.until.max(now + follow_window(&upid));
                     mark.owner = Some(upid.clone());
                 }
                 Ok(upid)
@@ -2912,6 +2941,72 @@ mod tests {
         assert!(s.expire_tracked(t0 + PENDING_TIMEOUT * 2).is_empty());
         // A status ended without an exit status is unknown too.
         assert_eq!(TaskOutcome::of(&status(false, None)), TaskOutcome::Unknown);
+    }
+
+    /// I3: snapshot, rollback, snapshot-delete and QEMU config tasks are
+    /// followed (and keep their guest busy) for [`LONG_TASK_TIMEOUT`], not
+    /// the power actions' [`PENDING_TIMEOUT`]; a power action keeps 120 s.
+    #[test]
+    fn long_tasks_are_followed_longer() {
+        let long = |kind: &str| {
+            Upid(format!(
+                "UPID:pve1:00000001:00000000:00000000:{kind}:101:root@pam!xorp:"
+            ))
+        };
+        for kind in [
+            "qmsnapshot",
+            "vzsnapshot",
+            "qmrollback",
+            "vzrollback",
+            "qmdelsnapshot",
+            "vzdelsnapshot",
+            "qmconfig",
+        ] {
+            assert_eq!(follow_window(&long(kind)), LONG_TASK_TIMEOUT, "{kind}");
+        }
+        for kind in ["qmstart", "qmstop", "vzstart", "qmshutdown", "qmreboot"] {
+            assert_eq!(follow_window(&long(kind)), PENDING_TIMEOUT, "{kind}");
+        }
+        assert_eq!(follow_window(&Upid("garbage".into())), PENDING_TIMEOUT);
+        assert!(LONG_TASK_TIMEOUT >= Duration::from_secs(25 * 60));
+
+        let t0 = Instant::now();
+        let mut s = ServerState::new(config("a"), t0);
+        s.clock.opened();
+        // A snapshot of 101 and a power action on 102, both at t0.
+        act(&mut s, 101, long("qmsnapshot"), t0);
+        act(&mut s, 102, upid(1), t0);
+        let past_power = t0 + PENDING_TIMEOUT;
+        assert!(s.expire_pending(past_power), "the power action's mark goes");
+        assert_eq!(s.pending, HashSet::from([101]), "the snapshot's stays");
+        let ends = s.expire_tracked(past_power);
+        assert_eq!(ends.len(), 1);
+        assert_eq!(ends[0].upid, upid(1));
+        assert!(
+            s.tracked
+                .iter()
+                .any(|t| t.upid == long("qmsnapshot") && t.running()),
+            "still followed"
+        );
+
+        // Ending for real at 4 minutes: an OK outcome, not given up on.
+        let real = t0 + secs(240);
+        let end = s
+            .apply_task_status(&long("qmsnapshot"), Ok(status(false, Some("OK"))), real)
+            .unwrap();
+        assert_eq!(end.outcome, TaskOutcome::Ok);
+
+        // One never heard from again is given up on after the long window.
+        s.track("pve1", long("vzrollback"), Some(103), SystemTime::now(), t0);
+        assert!(
+            s.expire_tracked(t0 + LONG_TASK_TIMEOUT - secs(1))
+                .is_empty()
+        );
+        assert_eq!(s.expire_tracked(t0 + LONG_TASK_TIMEOUT).len(), 1);
+        act(&mut s, 104, long("qmconfig"), t0);
+        assert!(!s.expire_pending(t0 + LONG_TASK_TIMEOUT - secs(1)));
+        assert!(s.expire_pending(t0 + LONG_TASK_TIMEOUT));
+        assert!(!s.pending.contains(&104));
     }
 
     /// M3: a mark belongs to its own call's task. After it expires and a
