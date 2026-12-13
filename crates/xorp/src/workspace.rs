@@ -108,6 +108,7 @@ use crate::container_picker::{Container, ContainerPicker, PickerEvent};
 use crate::guest_addr::{
     AddrFailure, AddrState, GuestAddr, addr_state, config_addrs, ssh_candidates,
 };
+use crate::guest_detail::summary::why_line;
 use crate::guest_detail::view::detail_label;
 use crate::guest_detail::{DetailData, GuestDetail, GuestDetailEvent};
 use crate::host_key_prompt::{HostKeyPrompt, PromptEvent};
@@ -1246,11 +1247,49 @@ impl Workspace {
         };
         match event {
             GuestDetailEvent::Ssh(clicked) => {
-                self.ssh_to_guest(&server, vmid, *clicked, window, cx)
+                match self.detail_ssh_refusal(&server, vmid, *clicked, cx) {
+                    Some(why) => self.show_window_notice(why, cx),
+                    None => self.ssh_to_guest(&server, vmid, *clicked, window, cx),
+                }
             }
             GuestDetailEvent::LoginAs => self.open_guest_form(&server, vmid, true, window, cx),
             GuestDetailEvent::SetAddress => self.open_guest_form(&server, vmid, false, window, cx),
             GuestDetailEvent::PctEnter => self.pct_enter(&server, vmid, window, cx),
+        }
+    }
+
+    /// Why the Summary's SSH opens nothing: no session for the guest yet,
+    /// no address clicked, overridden or known, and the tab's address line
+    /// says none will come (no agent, none found, stopped, refused). Its
+    /// why-line. `None` (go ahead) otherwise, and while addresses load.
+    fn detail_ssh_refusal(
+        &self,
+        server: &str,
+        vmid: u32,
+        clicked: Option<IpAddr>,
+        cx: &App,
+    ) -> Option<String> {
+        if clicked.is_some()
+            || self.guest_index(server, vmid, cx).is_some()
+            || !self
+                .guest_hosts_now(server, vmid, None, None, cx)
+                .is_empty()
+        {
+            return None;
+        }
+        let state = self
+            .details
+            .iter()
+            .find(|d| d.is(server, vmid))?
+            .data
+            .read(cx)
+            .addrs();
+        match state {
+            AddrState::NoAgent
+            | AddrState::NoneFound
+            | AddrState::Stopped
+            | AddrState::Forbidden(_) => why_line(&state).map(str::to_owned),
+            AddrState::Addrs(_) | AddrState::Loading => None,
         }
     }
 
@@ -5411,6 +5450,97 @@ mod workspace_tests {
         servers(&env, &mut cx).update(&mut cx, |s, cx| s.remove("s1", cx));
         cx.run_until_parked();
         crate::runtime::tokio().block_on(server.stop());
+    }
+
+    /// M2: "SSH to this guest" in the Summary with no address known and
+    /// none to come (no agent, a refusal) shows the why-line as a notice
+    /// and opens no session. With an override, or an address clicked, it
+    /// opens.
+    #[test]
+    fn detail_ssh_without_address_shows_why() {
+        use crate::guest_addr::AddrFailure;
+        use crate::guest_detail::summary::NO_AGENT_TEXT;
+
+        let mut cx = TestAppContext::single();
+        let (env, _calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
+        docker_resources(&env, &mut cx);
+        open_detail(&env, 101, &mut cx);
+        let status = |agent: bool| proxmox_api::GuestStatus {
+            status: "running".into(),
+            uptime: Some(60),
+            cpu: None,
+            cpus: Some(2),
+            mem: None,
+            maxmem: None,
+            agent,
+        };
+        let click = |cx: &mut TestAppContext| {
+            view(&env, 101, cx).update(cx, |_, cx| cx.emit(GuestDetailEvent::Ssh(None)));
+            cx.run_until_parked();
+        };
+        let notice = |cx: &mut TestAppContext| env.ws.read_with(cx, |ws, _| ws.notice.clone());
+
+        // No agent.
+        data(&env, 101, &mut cx).update(&mut cx, |d, cx| {
+            d.set_for_test(Some(status(false)), None, cx)
+        });
+        click(&mut cx);
+        assert!(nodes(&env, &mut cx).is_empty(), "no session");
+        assert_eq!(notice(&mut cx).as_deref(), Some(NO_AGENT_TEXT));
+
+        // Refused: Proxmox's text.
+        let text = "The API token can't do that on pve.test: Permission check failed \
+                    (/vms/101, VM.GuestAgent.Audit)";
+        env.ws.update(&mut cx, |ws, _| ws.notice = None);
+        data(&env, 101, &mut cx).update(&mut cx, |d, cx| {
+            d.set_for_test(
+                Some(status(true)),
+                Some(Err(AddrFailure::Forbidden(text.into()))),
+                cx,
+            )
+        });
+        click(&mut cx);
+        assert!(nodes(&env, &mut cx).is_empty(), "no session");
+        assert_eq!(notice(&mut cx).as_deref(), Some(text));
+
+        // An address clicked is somewhere to go.
+        view(&env, 101, &mut cx).update(&mut cx, |_, cx| {
+            cx.emit(GuestDetailEvent::Ssh(Some("192.168.1.40".parse().unwrap())))
+        });
+        cx.run_until_parked();
+        assert_eq!(nodes(&env, &mut cx).len(), 1);
+    }
+
+    /// M2: with an override set, the Summary's SSH opens even with no
+    /// address known.
+    #[test]
+    fn detail_ssh_with_override_opens() {
+        let mut cx = TestAppContext::single();
+        let (env, calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
+        docker_resources(&env, &mut cx);
+        open_detail(&env, 101, &mut cx);
+        let status = proxmox_api::GuestStatus {
+            status: "running".into(),
+            uptime: Some(60),
+            cpu: None,
+            cpus: Some(2),
+            mem: None,
+            maxmem: None,
+            agent: false,
+        };
+        data(&env, 101, &mut cx).update(&mut cx, |d, cx| d.set_for_test(Some(status), None, cx));
+        let settings = crate::settings::GuestSettings {
+            user: None,
+            address: Some("10.9.9.9".into()),
+        };
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_guest_settings("s1", 101, settings, cx)
+        });
+        view(&env, 101, &mut cx).update(&mut cx, |_, cx| cx.emit(GuestDetailEvent::Ssh(None)));
+        cx.run_until_parked();
+        assert_eq!(nodes(&env, &mut cx).len(), 1);
+        wait_until(&mut cx, "the override", |_| !calls_now(&calls).is_empty());
+        assert_eq!(calls_now(&calls), ["root@10.9.9.9:22"]);
     }
 
     /// SSH to a guest without its detail tab (the menu): one status,
