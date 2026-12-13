@@ -714,7 +714,8 @@ impl Workspace {
     }
 
     /// Opens the waiting tree nodes (of server `server`, or all) whose
-    /// address is known now; one whose server knows it has none says so.
+    /// address is known now; one whose server knows it has none says so,
+    /// and the rest say they wait for the server under its current label.
     /// A waiting node whose server was removed is closed.
     fn resolve_waiting(
         &mut self,
@@ -748,7 +749,12 @@ impl Workspace {
                 WaitStep::NoAddress => {
                     session.update(cx, |n, cx| n.set_waiting_reason(no_address_text(node), cx))
                 }
-                WaitStep::Stay => {}
+                // Still waiting: under the server's current label (a
+                // relabel since); unchanged text changes nothing.
+                WaitStep::Stay => {
+                    let text = waiting_text(&s.config.label);
+                    session.update(cx, |n, cx| n.set_waiting_reason(text, cx))
+                }
             }
         }
         for index in removed.into_iter().rev() {
@@ -3494,5 +3500,22 @@ mod workspace_tests {
         });
         emit(&untrusted, &mut cx);
         assert!(notice(&mut cx).is_some());
+    }
+
+    /// A relabelled server's waiting tree nodes say its new name.
+    #[test]
+    fn waiting_text_follows_a_relabel() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[tree("pve2")]), &mut cx);
+        let reason = |cx: &mut TestAppContext| match &nodes(&env, cx)[0].1 {
+            NodeState::Waiting { reason } => reason.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(reason(&mut cx), waiting_text("Lab"));
+        let mut relabelled = lab();
+        relabelled.label = "Lab 2".into();
+        servers(&env, &mut cx).update(&mut cx, |s, cx| s.update(relabelled, None, cx));
+        cx.run_until_parked();
+        assert_eq!(reason(&mut cx), waiting_text("Lab 2"));
     }
 }

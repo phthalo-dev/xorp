@@ -998,8 +998,10 @@ impl Servers {
         cx.notify();
     }
 
-    /// Replaces a server's config (and its secret, if given), saves, and
-    /// reconnects. Resumes polling after a certificate problem.
+    /// Replaces a server's config (and its secret, if given) and saves.
+    /// Reconnects only when the endpoint, token, secret or trust changed
+    /// ([`needs_reconnect`]), which also resumes polling after a
+    /// certificate problem; a label edit keeps the connection.
     pub fn update(&mut self, config: ServerConfig, secret: Option<Secret>, cx: &mut Context<Self>) {
         let id = config.id.clone();
         let Some(state) = self.state_mut(&id) else {

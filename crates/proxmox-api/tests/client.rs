@@ -337,6 +337,16 @@ async fn probe_has_its_own_trust_record() {
     api.version().await.unwrap();
     assert_eq!(observer.snapshot(), seen);
     server.stop().await;
+    // The same client meets an untrusted certificate at the same address:
+    // its ordinary call is refused and records that, the probe's record
+    // stays as its own handshake left it.
+    let port = server.addr.port();
+    let untrusted = self_signed(&["localhost", HOST]);
+    let swapped = serve_http_on(port, &untrusted, |_| ok(&fx("version_handwritten.json"))).await;
+    assert!(matches!(api.version().await, Err(ApiError::Cert { .. })));
+    assert!(observer.snapshot().problem.is_some());
+    assert_eq!(api.probe_record(), seen, "the probe's record is untouched");
+    swapped.stop().await;
     let s = self_signed(&["localhost", HOST]);
     let bad = serve_http(&s, |_| ok(&fx("version_handwritten.json"))).await;
     let (other, other_observer) = ApiClient::with_base_verifier(

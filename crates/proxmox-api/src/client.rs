@@ -281,6 +281,12 @@ impl ApiClient {
         Ok((version, self.probe_observer.snapshot()))
     }
 
+    /// What the last probe's handshake recorded. Test-only.
+    #[cfg(feature = "test-util")]
+    pub fn probe_record(&self) -> ObservedTrust {
+        self.probe_observer.snapshot()
+    }
+
     /// `GET /cluster/resources`.
     pub async fn cluster_resources(&self) -> Result<Vec<Resource>, ApiError> {
         let body = self
@@ -456,6 +462,17 @@ impl ApiClient {
 /// True when `err`'s chain holds a `rustls::Error::InvalidCertificate`.
 /// `io::Error::source()` skips its custom payload, so each `io::Error` link's
 /// payload is searched too (tokio-rustls wraps the rustls error there).
+///
+/// Matching `InvalidCertificate` alone is enough: on macOS,
+/// rustls-platform-verifier 0.7 (`src/verification/apple.rs`,
+/// `verify_certificate`) maps every trust-evaluation failure to it, the
+/// known codes to specific `CertificateError`s (host name mismatch →
+/// `NotValidForName`, no chain → `UnknownIssuer`, revoked, bad EKU) and
+/// every other one, untrusted, self-signed and expired included, to
+/// `InvalidCertificate(Other(..))` through `invalid_certificate`. Our own
+/// `TrustVerifier` refuses with `InvalidCertificate` too. Its other errors
+/// (`General`, `Other`, `FailedToGetCurrentTime`) are setup failures, not
+/// a refused certificate.
 fn certificate_refused(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut next = Some(err);
     while let Some(link) = next {

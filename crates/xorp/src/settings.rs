@@ -132,7 +132,8 @@ pub struct Settings {
     pub recent_hosts: Vec<String>,
     /// The open nodes, in tab order, reopened on launch. Kept on quit; a node
     /// closed by the user leaves it. Files from before it existed load with
-    /// none.
+    /// none. A malformed entry is skipped, not the whole file.
+    #[serde(deserialize_with = "de_open_nodes")]
     pub open_nodes: Vec<OpenNode>,
     /// Configured Proxmox servers. Files from before M3 load with none.
     pub servers: Vec<ServerConfig>,
@@ -150,6 +151,23 @@ pub struct Settings {
     /// [`Settings::save`] refuses so they never overwrite the user's file.
     #[serde(skip)]
     load_failed: bool,
+}
+
+/// The open nodes, each entry on its own: one that isn't a node (a
+/// hand-edit) is logged and skipped, so it can't block loading, and with it
+/// every save, of the whole file. Not a list at all is still an error.
+fn de_open_nodes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<OpenNode>, D::Error> {
+    let entries = Vec::<serde_json::Value>::deserialize(d)?;
+    Ok(entries
+        .into_iter()
+        .filter_map(|entry| match OpenNode::deserialize(&entry) {
+            Ok(node) => Some(node),
+            Err(e) => {
+                eprintln!("xorp: skipping an open node in settings ({entry}): {e}");
+                None
+            }
+        })
+        .collect())
 }
 
 /// `~/Library/Application Support/Xorp/settings.json` on macOS.
@@ -356,6 +374,43 @@ mod tests {
             cert_system_trusted: false,
             node_overrides: BTreeMap::new(),
         }
+    }
+
+    /// A hand-edited bad entry in `open_nodes` is skipped (logged); the
+    /// rest of the file, its other entries and servers included, loads and
+    /// saves as before.
+    #[test]
+    fn a_malformed_open_node_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"recent_hosts": ["pve1"], "open_nodes": ["pve1", 7, {"server": "s1"},
+                {"server": "s1", "node": "pve2"}, null],
+                "servers": [{"id": "s1", "label": "Lab", "host": "pve.lan", "port": 8006,
+                "token_id": "root@pam!xorp"}]}"#,
+        )
+        .unwrap();
+        let mut s = Settings::load(&path).unwrap();
+        assert_eq!(
+            s.open_nodes,
+            vec![
+                OpenNode::Ssh("pve1".into()),
+                OpenNode::Tree {
+                    server: "s1".into(),
+                    node: "pve2".into()
+                }
+            ]
+        );
+        assert_eq!(s.servers.len(), 1);
+        s.push_recent("pve3");
+        s.save(&path).unwrap();
+        let again = Settings::load(&path).unwrap();
+        assert_eq!(again.open_nodes, s.open_nodes);
+        assert_eq!(again.recent_hosts, vec!["pve3", "pve1"]);
+        // Not a list at all is still an error: the file is left alone.
+        std::fs::write(&path, br#"{"open_nodes": "pve1"}"#).unwrap();
+        assert!(Settings::load(&path).is_err());
     }
 
     #[test]

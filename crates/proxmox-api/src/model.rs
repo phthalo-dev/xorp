@@ -61,9 +61,11 @@ int_num!(u32);
 int_num!(u64);
 int_num!(i64);
 
+/// Only finite values: a numeric string like "NaN" or "inf" parses as f64
+/// but is no number to show.
 impl FromNum for f64 {
     fn from_f64(v: f64) -> Option<Self> {
-        Some(v)
+        Some(v).filter(|v| v.is_finite())
     }
     fn from_u64(v: u64) -> Option<Self> {
         Some(v as f64)
@@ -72,7 +74,7 @@ impl FromNum for f64 {
         Some(v as f64)
     }
     fn from_str(s: &str) -> Option<Self> {
-        s.trim().parse().ok()
+        s.trim().parse().ok().and_then(Self::from_f64)
     }
 }
 

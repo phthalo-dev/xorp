@@ -266,6 +266,26 @@ fn resources_display_fields_are_lenient() {
     );
 }
 
+/// "NaN" and "inf" parse as f64 but aren't numbers a node can show: they
+/// read as absent, never as `NaN%`.
+#[test]
+fn non_finite_numeric_strings_are_absent() {
+    for cpu in ["NaN", "inf", "-inf", "infinity"] {
+        let j = format!(
+            r#"{{"data":[{{"type":"node","node":"pve1","status":"online","cpu":"{cpu}"}}]}}"#
+        );
+        match &parse_resources(&j).unwrap()[0] {
+            Resource::Node { cpu, .. } => assert_eq!(*cpu, None, "{j}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    let ok = r#"{"data":[{"type":"node","node":"pve1","status":"online","cpu":" 0.25 "}]}"#;
+    assert!(matches!(
+        &parse_resources(ok).unwrap()[0],
+        Resource::Node { cpu: Some(c), .. } if *c == 0.25
+    ));
+}
+
 #[test]
 fn cluster_tasks_missing_fields_and_string_starttime() {
     let j = r#"{"data":[

@@ -261,6 +261,15 @@ pub async fn serve_http<F>(leaf: &Leaf, handler: F) -> HttpServer
 where
     F: Fn(&HttpRequest) -> Reply + Send + Sync + 'static,
 {
+    serve_http_on(0, leaf, handler).await
+}
+
+/// [`serve_http`] on local port `port` (0: any), e.g. a stopped server's,
+/// so a client already pointed there meets another certificate.
+pub async fn serve_http_on<F>(port: u16, leaf: &Leaf, handler: F) -> HttpServer
+where
+    F: Fn(&HttpRequest) -> Reply + Send + Sync + 'static,
+{
     let provider = provider();
     let key = provider
         .key_provider
@@ -274,7 +283,7 @@ where
         .with_cert_resolver(Arc::new(FixedResolver(certified)));
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", port)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let handler = Arc::new(handler);
