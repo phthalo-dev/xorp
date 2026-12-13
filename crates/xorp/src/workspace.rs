@@ -10,7 +10,8 @@
 //!
 //! While a server is configured the sidebar's resource tree sits left of
 //! the tabs (⌘B hides it, ⌘0 focuses it, Esc there returns focus to the
-//! active tab); its visibility is saved. The sidebar observes the servers
+//! active tab); its visibility is saved, and dragging its right edge resizes
+//! it (saved on release). The sidebar observes the servers
 //! itself; the workspace's own observer acts (and notifies) only when the
 //! first server is added or the last removed. A poll that changes the
 //! sidebar's rows still re-renders the workspace (GPUI marks a notified
@@ -131,6 +132,8 @@ const SSH_ADDRESS_HEIGHT: f32 = 170.;
 const FOCUS_BORDER_ALPHA: f32 = 0.45;
 /// The veil over a split window's other panes, in the background color.
 const INACTIVE_VEIL_ALPHA: f32 = 0.25;
+/// The sidebar's resize handle, straddling its right edge.
+const SIDEBAR_HANDLE_WIDTH: f32 = 6.;
 /// How long a notice (a failed ⌘T or ⌘D, a failed power action) stays up.
 const NOTICE_DURATION: Duration = Duration::from_secs(4);
 
@@ -254,6 +257,28 @@ pub struct Workspace {
     retrust_check: Option<(String, Task<()>)>,
     /// The settings file every save goes to; `None`: nothing is saved.
     settings_path: Option<PathBuf>,
+    /// The sidebar's edge being dragged, if it is.
+    sidebar_drag: Option<SidebarDrag>,
+}
+
+/// A sidebar resize in progress: the width follows the pointer's travel
+/// since the press.
+#[derive(Clone, Copy, Debug)]
+struct SidebarDrag {
+    start_x: Pixels,
+    start_width: u32,
+}
+
+/// The sidebar's width after dragging its edge `delta` logical pixels from
+/// `start_width`, within [`settings::SIDEBAR_MIN_WIDTH`]..=
+/// [`settings::SIDEBAR_MAX_WIDTH`].
+fn dragged_width(start_width: u32, delta: f32) -> u32 {
+    let width = (start_width as f32 + delta).round();
+    let (min, max) = (settings::SIDEBAR_MIN_WIDTH, settings::SIDEBAR_MAX_WIDTH);
+    if width.is_nan() {
+        return start_width.clamp(min, max);
+    }
+    (width.max(min as f32).min(max as f32)) as u32
 }
 
 /// The changed-certificate prompt for server `server`, showing `presented`:
@@ -365,6 +390,7 @@ impl Workspace {
             retrust: None,
             retrust_check: None,
             settings_path,
+            sidebar_drag: None,
         };
         ws.sync_sidebar(cx);
         // Only the first server added or the last removed changes what the
@@ -461,6 +487,44 @@ impl Workspace {
         if let Some(path) = &self.settings_path {
             save_sidebar(path, self.sidebar_settings);
         }
+        cx.notify();
+    }
+
+    /// A press on the sidebar's edge at `x`.
+    fn start_sidebar_drag(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        if !self.sidebar_shown() {
+            return;
+        }
+        self.sidebar_drag = Some(SidebarDrag {
+            start_x: x,
+            start_width: self.sidebar_settings.width,
+        });
+        cx.notify();
+    }
+
+    /// The pointer at `x` mid-resize (`released`: the resize is over). The
+    /// width is saved only on release.
+    fn sidebar_drag_to(&mut self, x: Pixels, released: bool, cx: &mut Context<Self>) {
+        let Some(drag) = self.sidebar_drag else {
+            return;
+        };
+        let width = dragged_width(drag.start_width, f32::from(x - drag.start_x));
+        if width != self.sidebar_settings.width {
+            self.set_sidebar_width(width, cx);
+        }
+        if released {
+            self.sidebar_drag = None;
+            if let Some(path) = &self.settings_path {
+                save_sidebar(path, self.sidebar_settings);
+            }
+            cx.notify();
+        }
+    }
+
+    fn set_sidebar_width(&mut self, width: u32, cx: &mut Context<Self>) {
+        self.sidebar_settings.width = width;
+        self.sidebar
+            .update(cx, |s, cx| s.set_width(px(width as f32), cx));
         cx.notify();
     }
 
@@ -2522,8 +2586,10 @@ impl Workspace {
         sidebar: Option<Entity<Sidebar>>,
         main: impl IntoElement,
         window: &Window,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let width = px(self.sidebar_settings.width as f32);
+        let handle = sidebar.is_some().then(|| self.sidebar_handle(width, cx));
         let sidebar =
             sidebar.map(|s| s.cached(StyleRefinement::default().flex_none().w(width).h_full()));
         let height = if self.tasks_expanded {
@@ -2546,13 +2612,71 @@ impl Workspace {
             .flex_col()
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .children(sidebar)
-                    .child(div().flex_1().min_w_0().h_full().child(main)),
+                    .child(div().flex_1().min_w_0().h_full().child(main))
+                    .children(handle),
             )
             .children(tasks)
+            .children(
+                self.sidebar_drag
+                    .is_some()
+                    .then(|| self.sidebar_drag_tracker(cx)),
+            )
+    }
+
+    /// The sidebar's right edge, `width` from the left: a press there
+    /// starts a resize.
+    fn sidebar_handle(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("sidebar-resize")
+            .absolute()
+            .top_0()
+            .h_full()
+            .left(width - px(SIDEBAR_HANDLE_WIDTH / 2.))
+            .w(px(SIDEBAR_HANDLE_WIDTH))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    ws.start_sidebar_drag(e.position.x, cx);
+                }),
+            )
+    }
+
+    /// While resizing the sidebar: follows the pointer anywhere in the
+    /// window until the button is released (as [`Self::drag_tracker`]).
+    fn sidebar_drag_tracker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |_, (), window, _| {
+                window.set_window_cursor_style(CursorStyle::ResizeLeftRight);
+                let on_move = this.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let released = e.pressed_button != Some(MouseButton::Left);
+                        let _ = on_move
+                            .update(cx, |ws, cx| ws.sidebar_drag_to(e.position.x, released, cx));
+                    }
+                });
+                let on_up = this.clone();
+                window.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                        let _ =
+                            on_up.update(cx, |ws, cx| ws.sidebar_drag_to(e.position.x, true, cx));
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
     }
 
     /// The open action menu at its anchor, kept inside the window, over a
@@ -2664,7 +2788,7 @@ impl Render for Workspace {
                 .child(EMPTY_TEXT)
                 .children(self.notice());
             return root
-                .child(self.frame(sidebar, empty.relative(), window))
+                .child(self.frame(sidebar, empty.relative(), window, cx))
                 .children(
                     self.overlay
                         .as_ref()
@@ -2713,7 +2837,7 @@ impl Render for Workspace {
             .flex_col()
             .child(tab_bar)
             .child(content);
-        root.child(self.frame(sidebar, main, window))
+        root.child(self.frame(sidebar, main, window, cx))
             .children(
                 self.overlay
                     .as_ref()
@@ -2869,6 +2993,16 @@ mod tests {
                 .open_nodes
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn dragged_width_is_clamped() {
+        use settings::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH};
+        assert_eq!(dragged_width(260, 40.4), 300);
+        assert_eq!(dragged_width(260, -30.), 230);
+        assert_eq!(dragged_width(260, -1000.), SIDEBAR_MIN_WIDTH);
+        assert_eq!(dragged_width(260, 1000.), SIDEBAR_MAX_WIDTH);
+        assert_eq!(dragged_width(260, f32::NAN), 260);
     }
 
     #[test]
@@ -3218,5 +3352,43 @@ mod workspace_tests {
             assert!(servers.read(cx).state("s1").unwrap().pending.contains(&102));
         });
         drop(listener);
+    }
+
+    /// Dragging the sidebar's edge resizes it as the pointer moves, within
+    /// the limits, and saves the width only on release.
+    #[test]
+    fn dragging_the_sidebar_edge_resizes_and_saves_on_release() {
+        use gpui::Modifiers;
+
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let width = |vcx: &mut VisualTestContext| {
+            env.ws.read_with(vcx, |ws, cx| {
+                (ws.sidebar_settings.width, ws.sidebar.read(cx).width())
+            })
+        };
+        let saved = || Settings::load(&env.path).unwrap().sidebar.width;
+        assert_eq!(width(&mut vcx), (260, px(260.)));
+        let at = |x: f32| point(px(x), px(100.));
+        let left = Some(MouseButton::Left);
+
+        vcx.simulate_mouse_down(at(260.), MouseButton::Left, Modifiers::none());
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.sidebar_drag.is_some()));
+        vcx.simulate_mouse_move(at(330.), left, Modifiers::none());
+        assert_eq!(width(&mut vcx), (330, px(330.)));
+        assert_eq!(saved(), settings::SIDEBAR_WIDTH, "not saved mid-drag");
+        vcx.simulate_mouse_move(at(5.), left, Modifiers::none());
+        assert_eq!(width(&mut vcx).0, settings::SIDEBAR_MIN_WIDTH);
+        vcx.simulate_mouse_move(at(2000.), left, Modifiers::none());
+        assert_eq!(width(&mut vcx).0, settings::SIDEBAR_MAX_WIDTH);
+        vcx.simulate_mouse_up(at(300.), MouseButton::Left, Modifiers::none());
+        assert_eq!(width(&mut vcx), (300, px(300.)));
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.sidebar_drag.is_none()));
+        assert_eq!(saved(), 300);
+
+        // A move after release changes nothing.
+        vcx.simulate_mouse_move(at(400.), None, Modifiers::none());
+        assert_eq!(width(&mut vcx).0, 300);
     }
 }

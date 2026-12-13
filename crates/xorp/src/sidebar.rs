@@ -168,6 +168,14 @@ impl Sidebar {
         self.width
     }
 
+    /// The width it draws at (the workspace clamps it).
+    pub fn set_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
+        if width != self.width {
+            self.width = width;
+            cx.notify();
+        }
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus_handle, cx);
     }
