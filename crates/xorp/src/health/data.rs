@@ -7,7 +7,7 @@
 //! [`HEALTH_INTERVAL`] after its last answer. Answers are kept only if the
 //! server still points where it did when they were sent.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use gpui::{App, Context, Entity, EventEmitter, Subscription, Task};
@@ -143,6 +143,8 @@ pub struct HealthData {
     next_due: BTreeMap<String, Instant>,
     /// The request in flight per node. Dropping one aborts it.
     requests: BTreeMap<String, Task<()>>,
+    /// Nodes refreshed while in flight: due again as soon as they answer.
+    again: BTreeSet<String>,
     /// The 1 s timer; only while visible.
     timer: Option<Task<()>>,
     /// What was last told as shown.
@@ -172,6 +174,7 @@ impl HealthData {
             endpoint_gen: endpoint,
             next_due: BTreeMap::new(),
             requests: BTreeMap::new(),
+            again: BTreeSet::new(),
             timer: None,
             shown: None,
             _servers_sub: sub,
@@ -198,14 +201,15 @@ impl HealthData {
         self.tick(cx);
     }
 
-    /// ⌘⇧R: every node again, at once. A node in flight is asked again.
+    /// ⌘⇧R: every node again, at once; one in flight as soon as it
+    /// answers (it isn't restarted, so key repeat sends nothing more).
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         {
             self.refreshes += 1;
         }
         self.next_due.clear();
-        self.requests.clear();
+        self.again.extend(self.requests.keys().cloned());
         self.tick(cx);
     }
 
@@ -303,6 +307,7 @@ impl HealthData {
     /// fetched and what is in flight, and wait for fresh answers.
     fn reset(&mut self, cx: &mut Context<Self>) {
         self.requests.clear();
+        self.again.clear();
         self.next_due.clear();
         self.per_node.clear();
         self.access.clear();
@@ -322,6 +327,7 @@ impl HealthData {
         self.access.retain(|node, _| keep(node));
         self.next_due.retain(|node, _| keep(node));
         self.requests.retain(|node, _| keep(node));
+        self.again.retain(|node| keep(node));
         online
     }
 
@@ -375,8 +381,11 @@ impl HealthData {
         if !online_nodes(self.servers.read(cx).state(&self.server)).contains(&node) {
             return;
         }
-        let now = cx.background_executor().now();
-        self.next_due.insert(node.clone(), now + HEALTH_INTERVAL);
+        let again = self.again.remove(&node);
+        if !again {
+            let now = cx.background_executor().now();
+            self.next_due.insert(node.clone(), now + HEALTH_INTERVAL);
+        }
         let access = DiskAccess::Ok
             .worst(&fetched.zfs)
             .worst(&fetched.disks)
@@ -388,14 +397,20 @@ impl HealthData {
         };
         self.per_node.insert(node.clone(), health);
         self.access.insert(node, access);
-        self.tell(cx);
+        if again {
+            // Refreshed while in flight: ask now (if visible), not on the
+            // next tick.
+            self.tick(cx);
+        } else {
+            self.tell(cx);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Instant, SystemTime};
 
     use gpui::{AppContext, TestAppContext};
@@ -408,7 +423,6 @@ mod tests {
     use super::*;
     use crate::health::problems::ProblemKind;
     use crate::poll::PollKind;
-    use crate::runtime;
     use crate::servers::{Job, PollData};
     use crate::settings::{ServerConfig, Settings};
 
@@ -477,9 +491,45 @@ mod tests {
         }
     }
 
+    /// Holds back the canned server's answer to one path until released
+    /// (or 15 s, so a failed test can't hang the run). Waits on a thread of
+    /// the canned server's own runtime, never the app's.
+    #[derive(Default)]
+    struct Gate {
+        held: Mutex<Option<&'static str>>,
+        open: Condvar,
+    }
+
+    impl Gate {
+        fn hold(&self, path: &'static str) {
+            *self.held.lock().unwrap() = Some(path);
+        }
+
+        fn release(&self) {
+            *self.held.lock().unwrap() = None;
+            self.open.notify_all();
+        }
+
+        fn pass(&self, target: &str) {
+            let deadline = Instant::now() + secs(15);
+            let mut held = self.held.lock().unwrap();
+            while held.is_some_and(|path| target.contains(path)) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return;
+                }
+                held = self.open.wait_timeout(held, left).unwrap().0;
+            }
+        }
+    }
+
     struct Env {
         _dir: tempfile::TempDir,
+        gate: Arc<Gate>,
         server: HttpServer,
+        /// The canned server's own runtime, so a held answer can't starve
+        /// the app's.
+        server_rt: tokio::runtime::Runtime,
         canned: Arc<Mutex<Canned>>,
         servers: Entity<Servers>,
     }
@@ -494,8 +544,19 @@ mod tests {
             failed_disks: Vec::new(),
         }));
         let handler_canned = canned.clone();
-        let server =
-            runtime::tokio().block_on(serve_http(&leaf, move |r| answer(&handler_canned, r)));
+        let gate = Arc::new(Gate::default());
+        let handler_gate = gate.clone();
+        let server_rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = server_rt.block_on(serve_http(&leaf, move |r| {
+            // Off the worker: tasks queued on it (a new connection's) must
+            // still run while this waits.
+            tokio::task::block_in_place(|| handler_gate.pass(&r.target));
+            answer(&handler_canned, r)
+        }));
         let mut config = ServerConfig {
             id: "s1".into(),
             label: "Lab".into(),
@@ -522,7 +583,9 @@ mod tests {
         });
         Env {
             _dir: dir,
+            gate,
             server,
+            server_rt,
             canned,
             servers,
         }
@@ -602,9 +665,10 @@ mod tests {
         }
 
         fn stop(self, cx: &mut TestAppContext) {
+            self.gate.release();
             self.servers.update(cx, |s, cx| s.remove("s1", cx));
             cx.run_until_parked();
-            runtime::tokio().block_on(self.server.stop());
+            self.server_rt.block_on(self.server.stop());
         }
     }
 
@@ -881,31 +945,76 @@ mod tests {
         });
         assert_eq!(*changed.lock().unwrap(), 1);
 
-        // Sent before a reset, answered after it: ignored.
-        data.update(&mut cx, |d, cx| {
-            d.set_visible(true, cx);
-            assert!(d.busy());
-            d.set_visible(false, cx);
-        });
-        env.servers.update(&mut cx, |s, cx| {
-            s.emit_for_test(ServersEvent::Reset("s1".into()), cx)
-        });
-        // Dropping the requests aborts them; any answer that still comes
-        // has nowhere to go.
-        std::thread::sleep(Duration::from_millis(100));
-        cx.run_until_parked();
-        data.read_with(&cx, |d, _| assert!(d.per_node.is_empty()));
+        env.stop(&mut cx);
+    }
 
-        // An answer for an endpoint the server no longer points at.
-        data.update(&mut cx, |d, cx| {
-            let sent = d.endpoint_gen.unwrap() + 1;
-            let fetched = Fetched {
-                zfs: Ok(Vec::new()),
-                disks: Ok(Vec::new()),
-                tasks: Ok(Vec::new()),
-            };
-            d.on_fetched("pve1".into(), sent, fetched, cx);
-            assert!(d.per_node.is_empty());
+    /// ⌘⇧R on a node in flight (key repeat included) sends no duplicate;
+    /// it is asked again once, as soon as its answer lands.
+    #[test]
+    fn refresh_all_reasks_in_flight_after_answer() {
+        let mut cx = TestAppContext::single();
+        let env = env(&mut cx);
+        env.gate.hold("/nodes/pve1/disks/zfs");
+        let data = env.data(&mut cx);
+        data.update(&mut cx, |d, cx| d.set_visible(true, cx));
+        wait(&mut cx, "pve1 in flight, pve2 answered", |cx| {
+            env.count(0, "/nodes/pve1/disks/zfs") == 1
+                && data.read_with(cx, |d, _| d.per_node.contains_key("pve2"))
+        });
+        let mark = env.mark();
+        for _ in 0..3 {
+            data.update(&mut cx, |d, cx| d.refresh_all(cx));
+        }
+        wait(&mut cx, "pve2 asked again", |_| {
+            env.count(mark, "/nodes/pve2/tasks?") > 0
+        });
+        assert_eq!(env.count(0, "/nodes/pve1/"), 3, "no duplicate in flight");
+        assert!(!data.read_with(&cx, |d, _| d.per_node.contains_key("pve1")));
+
+        env.gate.release();
+        settle(&data, &mut cx);
+        advance(&data, 5, &mut cx);
+        assert!(env.one_round(mark, "pve1"), "exactly one more round");
+        // pve2 was sent by the first refresh and in flight for the next
+        // two: sent once more after that answer, not twice.
+        for path in ["/disks/zfs", "/disks/list", "/tasks?"] {
+            assert_eq!(env.count(mark, &format!("/nodes/pve2{path}")), 2, "{path}");
+        }
+        env.stop(&mut cx);
+    }
+
+    /// The server now points elsewhere: `sync` notices, drops what was
+    /// fetched, and an answer to a request sent before is ignored.
+    #[test]
+    fn new_endpoint_drops_old_answers() {
+        let mut cx = TestAppContext::single();
+        let env = env(&mut cx);
+        let data = env.data(&mut cx);
+        show(&data, &mut cx);
+        data.update(&mut cx, |d, cx| d.set_visible(false, cx));
+        assert!(data.read_with(&cx, |d, _| !d.per_node.is_empty()));
+        env.servers.update(&mut cx, |s, cx| {
+            s.bump_endpoint_gen_for_test("s1", cx);
+            s.emit_for_test(ServersEvent::Changed("s1".into()), cx);
+        });
+        data.read_with(&cx, |d, _| {
+            assert!(d.per_node.is_empty() && d.access.is_empty());
+        });
+
+        // Sent before the next bump, answered after it.
+        env.gate.hold("/nodes/pve1/disks/zfs");
+        data.update(&mut cx, |d, cx| d.set_visible(true, cx));
+        wait(&mut cx, "pve1 in flight, pve2 answered", |cx| {
+            env.count(0, "/nodes/pve1/disks/zfs") == 2
+                && data.read_with(cx, |d, _| d.per_node.contains_key("pve2"))
+        });
+        data.update(&mut cx, |d, cx| d.set_visible(false, cx));
+        env.servers
+            .update(&mut cx, |s, cx| s.bump_endpoint_gen_for_test("s1", cx));
+        env.gate.release();
+        settle(&data, &mut cx);
+        data.read_with(&cx, |d, _| {
+            assert!(!d.per_node.contains_key("pve1") && !d.access.contains_key("pve1"));
         });
         env.stop(&mut cx);
     }

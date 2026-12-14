@@ -1629,6 +1629,13 @@ impl Servers {
         }
     }
 
+    /// Tests: server `id` now points elsewhere, as an edit would, without
+    /// the `Reset` event.
+    #[cfg(test)]
+    pub(crate) fn bump_endpoint_gen_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.edit_state_for_test(id, |state| state.endpoint_gen += 1, cx);
+    }
+
     /// Tests: emits `event` as if the registry had.
     #[cfg(test)]
     pub(crate) fn emit_for_test(&mut self, event: ServersEvent, cx: &mut Context<Self>) {
