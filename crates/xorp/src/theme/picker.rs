@@ -46,25 +46,34 @@ pub struct ThemePicker {
     highlighted: Option<SharedString>,
     last_query: String,
     _input_changed: Subscription,
+    _theme_changed: Subscription,
 }
 
 impl EventEmitter<ThemePickerEvent> for ThemePicker {}
 
 impl ThemePicker {
-    /// The picker, focused on its filter, highlighting the active theme.
+    /// The picker, focused on its filter, highlighting the active theme and
+    /// scrolled to it.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| TextInput::new(PLACEHOLDER, cx));
         let input_changed =
             cx.observe(&input, |picker: &mut Self, _, cx| picker.filter_changed(cx));
+        // A rescan changes the list even when the active theme stays put.
+        let theme_changed = cx.observe_global::<ThemeState>(|_, cx| cx.notify());
         window.focus(&input.focus_handle(cx), cx);
-        Self {
+        let picker = Self {
             input,
             focus_handle: cx.focus_handle(),
             scroll: ScrollHandle::new(),
             highlighted: Some(cx.theme().name.clone()),
             last_query: String::new(),
             _input_changed: input_changed,
+            _theme_changed: theme_changed,
+        };
+        if let Some(i) = picker.highlighted_index(&picker.rows(cx)) {
+            picker.scroll.scroll_to_item(i);
         }
+        picker
     }
 
     fn query(&self, cx: &App) -> String {
@@ -171,8 +180,10 @@ impl Render for ThemePicker {
                 .enumerate()
                 .map(|(i, (name, source))| {
                     let chosen = name.clone();
+                    let selector = format!("theme-row:{name}");
                     div()
                         .id(("theme", i))
+                        .debug_selector(move || selector.clone())
                         .flex()
                         .gap(px(12.))
                         .px(px(8.))
@@ -180,8 +191,15 @@ impl Render for ThemePicker {
                         .rounded(px(4.))
                         .cursor_pointer()
                         .text_color(colors.text)
-                        .when(highlighted == Some(i), |d| d.bg(colors.element_selected))
-                        .hover(|s| s.bg(colors.element_selected))
+                        // The keyboard highlight is the selection; the
+                        // mouse only hovers, and never hides the highlight.
+                        .map(|d| {
+                            if highlighted == Some(i) {
+                                d.bg(colors.element_selected)
+                            } else {
+                                d.hover(|s| s.bg(colors.ghost_element_hover))
+                            }
+                        })
                         .on_click(cx.listener(move |picker, _, _, cx| {
                             picker.highlight(chosen.clone(), cx);
                             cx.emit(ThemePickerEvent::Confirmed(chosen.clone()));
@@ -198,6 +216,7 @@ impl Render for ThemePicker {
                 .collect();
             div()
                 .id("theme-list")
+                .debug_selector(|| "theme-list".into())
                 .flex()
                 .flex_col()
                 .gap(px(2.))

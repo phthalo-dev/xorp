@@ -4405,6 +4405,80 @@ mod workspace_tests {
         assert_eq!(saved_theme(&env), None);
     }
 
+    /// A catalog of the built-ins and `names`, all from one family file.
+    fn catalog_with(names: &[String]) -> Catalog {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = ThemeDirs::for_home(tmp.path());
+        std::fs::create_dir_all(&dirs.xorp).unwrap();
+        let themes: Vec<String> = names
+            .iter()
+            .map(|n| {
+                format!(
+                    r##"{{"name":"{n}","appearance":"dark","style":{{"background":"#112233"}}}}"##
+                )
+            })
+            .collect();
+        std::fs::write(
+            dirs.xorp.join("family.json"),
+            format!(r#"{{"name":"F","themes":[{}]}}"#, themes.join(",")),
+        )
+        .unwrap();
+        let (catalog, errors) = scan(&dirs, &Catalog::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        catalog
+    }
+
+    /// A rescan that adds a theme shows it in an open picker at once, though
+    /// the active theme is unchanged.
+    #[test]
+    fn open_picker_lists_a_theme_added_by_rescan() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        init_themes(ThemeSetting::default(), Appearance::Dark, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.simulate_keystrokes("cmd-k cmd-t");
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("theme-row:Xorp Dark").is_some());
+        assert!(vcx.debug_bounds("theme-row:Added").is_none());
+        let before = active_theme(&mut vcx);
+
+        let catalog = catalog_with(&["Added".into(), "Custom".into()]);
+        vcx.update(|_, cx| theme_global::set_catalog(catalog, Vec::new(), cx));
+        vcx.run_until_parked();
+        assert_eq!(active_theme(&mut vcx), before, "unchanged");
+        assert!(vcx.debug_bounds("theme-row:Added").is_some(), "drawn");
+    }
+
+    /// The picker opens scrolled to the active theme, here far down a long
+    /// list.
+    #[test]
+    fn picker_opens_scrolled_to_active_theme() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let names: Vec<String> = (0..40).map(|i| format!("Theme {i:02}")).collect();
+        let catalog = catalog_with(&names);
+        cx.update(|cx| {
+            theme_global::init(
+                catalog,
+                Vec::new(),
+                ThemeSetting::Static("Xorp Light".into()),
+                Appearance::Dark,
+                cx,
+            )
+        });
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.simulate_keystrokes("cmd-k cmd-t");
+        vcx.run_until_parked();
+        let list = vcx.debug_bounds("theme-list").expect("list drawn");
+        let first = vcx.debug_bounds("theme-row:Theme 00").expect("row drawn");
+        let active = vcx.debug_bounds("theme-row:Xorp Light").expect("row drawn");
+        assert!(first.top() < list.top(), "scrolled: {first:?} {list:?}");
+        assert!(
+            active.top() >= list.top() && active.bottom() <= list.bottom(),
+            "active row visible: {active:?} in {list:?}"
+        );
+    }
+
     /// Opening the picker closes an open menu first; with an overlay open,
     /// ⌘K ⌘T does nothing.
     #[test]
