@@ -9,6 +9,7 @@ pub mod container_picker;
 pub mod dock;
 pub mod guest_addr;
 pub mod guest_detail;
+pub mod health;
 pub mod host_key_prompt;
 pub mod keymap;
 pub mod node;
