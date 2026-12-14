@@ -38,6 +38,15 @@ pub const GUEST_CONFIG_CONTEXT: &str = "GuestConfig";
 /// buttons).
 pub const SNAPSHOT_CONFIRM_CONTEXT: &str = "SnapshotConfirm";
 
+/// Key context of a focused node detail tab.
+pub const NODE_DETAIL_CONTEXT: &str = "NodeDetail";
+/// Key context of anything with a chart range switch (the node detail tab,
+/// a guest tab's Charts section): `1`…`5` pick the range.
+pub const CHART_RANGE_CONTEXT: &str = "ChartRange";
+/// Binding predicate for the range keys: never while a text field has
+/// focus, where the digits are typing.
+const CHART_RANGE_PREDICATE: &str = "ChartRange && !TextInput";
+
 actions!(xorp, [Quit]);
 
 actions!(
@@ -94,8 +103,16 @@ actions!(
 );
 
 actions!(
+    chart_range,
+    [RangeHour, RangeDay, RangeWeek, RangeMonth, RangeYear]
+);
+
+actions!(node_detail, [NodeDetailRefresh]);
+
+actions!(
     sidebar,
     [
+        SidebarDetails,
         SidebarUp,
         SidebarDown,
         SidebarCollapse,
@@ -175,6 +192,8 @@ pub fn bind_keys(cx: &mut App) {
     let detail = Some(GUEST_DETAIL_CONTEXT);
     let config = Some(GUEST_CONFIG_CONTEXT);
     let snapshot_confirm = Some(SNAPSHOT_CONFIRM_CONTEXT);
+    let node_detail = Some(NODE_DETAIL_CONTEXT);
+    let range = Some(CHART_RANGE_PREDICATE);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-c", Copy, terminal),
@@ -225,11 +244,19 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", SidebarEscape, sidebar),
         KeyBinding::new("backspace", SidebarBackspace, sidebar),
         KeyBinding::new("cmd-enter", OpenActionMenu, sidebar),
+        KeyBinding::new("cmd-i", SidebarDetails, sidebar),
         // A detail tab's sections and refresh.
         KeyBinding::new("alt-1", DetailSummary, detail),
         KeyBinding::new("alt-2", DetailConfig, detail),
         KeyBinding::new("alt-3", DetailSnapshots, detail),
         KeyBinding::new("cmd-shift-r", DetailRefresh, detail),
+        // A node detail tab's refresh, and any chart range switch's keys.
+        KeyBinding::new("cmd-shift-r", NodeDetailRefresh, node_detail),
+        KeyBinding::new("1", RangeHour, range),
+        KeyBinding::new("2", RangeDay, range),
+        KeyBinding::new("3", RangeWeek, range),
+        KeyBinding::new("4", RangeMonth, range),
+        KeyBinding::new("5", RangeYear, range),
         // Inside the Config section: Esc discards the edits, ⌘S saves.
         KeyBinding::new("escape", DiscardConfig, config),
         KeyBinding::new("cmd-s", SaveConfig, config),
@@ -306,5 +333,18 @@ mod tests {
         let plain = KeyContext::parse(TERMINAL_CONTEXT).unwrap();
         assert!(pred.eval(&[find]));
         assert!(!pred.eval(&[plain]));
+    }
+
+    /// The range keys match in a chart range context, not with a text
+    /// field focused inside it.
+    #[test]
+    fn range_keys_not_in_text_input() {
+        let pred = KeyBindingContextPredicate::parse(CHART_RANGE_PREDICATE).unwrap();
+        let tab = KeyContext::parse("NodeDetail ChartRange").unwrap();
+        let input = KeyContext::parse(TEXT_INPUT_CONTEXT).unwrap();
+        let ws = KeyContext::parse(WORKSPACE_CONTEXT).unwrap();
+        assert!(pred.depth_of(&[ws.clone(), tab.clone()]).is_some());
+        assert!(pred.depth_of(&[ws.clone(), tab, input]).is_none());
+        assert!(pred.depth_of(&[ws]).is_none());
     }
 }

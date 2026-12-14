@@ -141,6 +141,9 @@ pub enum OpenNode {
     Guest { server: String, guest: u32 },
     /// A guest's detail tab.
     Detail { server: String, detail: u32 },
+    /// A node's detail tab. `node_detail` (the node's name) is disjoint
+    /// from every other variant's fields.
+    NodeDetail { server: String, node_detail: String },
 }
 
 /// The sidebar's width and visibility. It shows only while a server is
@@ -324,6 +327,7 @@ impl Settings {
         let mut seen_tree = std::collections::HashSet::new();
         let mut seen_guest = std::collections::HashSet::new();
         let mut seen_detail = std::collections::HashSet::new();
+        let mut seen_node_detail = std::collections::HashSet::new();
         self.open_nodes = nodes
             .iter()
             .filter_map(|n| match n {
@@ -340,6 +344,12 @@ impl Settings {
                     .then(|| n.clone()),
                 OpenNode::Detail { server, detail } => seen_detail
                     .insert((server.clone(), *detail))
+                    .then(|| n.clone()),
+                OpenNode::NodeDetail {
+                    server,
+                    node_detail,
+                } => seen_node_detail
+                    .insert((server.clone(), node_detail.clone()))
                     .then(|| n.clone()),
             })
             .collect();
@@ -542,6 +552,68 @@ mod tests {
         let v = serde_json::to_value(&s.open_nodes).unwrap();
         assert_eq!(v[0], serde_json::json!({"server":"a","guest":101}));
         assert_eq!(v[1], serde_json::json!({"server":"a","detail":101}));
+    }
+
+    /// An M4 file (every entry shape it could hold) loads exactly as
+    /// before; a node detail entry is its own shape, and round-trips.
+    #[test]
+    fn m4_settings_load_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"recent_hosts": ["pve1"], "open_nodes": ["pve1",
+                {"server":"a","node":"pve1"}, {"server":"a","guest":101},
+                {"server":"a","detail":102}],
+                "sidebar": {"visible": false, "width": 300}, "tasks_expanded": true}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(
+            s.open_nodes,
+            vec![
+                OpenNode::Ssh("pve1".into()),
+                OpenNode::Tree {
+                    server: "a".into(),
+                    node: "pve1".into()
+                },
+                OpenNode::Guest {
+                    server: "a".into(),
+                    guest: 101
+                },
+                OpenNode::Detail {
+                    server: "a".into(),
+                    detail: 102
+                },
+            ]
+        );
+        assert_eq!(s.recent_hosts, vec!["pve1".to_owned()]);
+        assert!(!s.sidebar.visible);
+        assert_eq!(s.sidebar.width, 300);
+        assert!(s.tasks_expanded);
+
+        let entry: OpenNode =
+            serde_json::from_str(r#"{"server":"a","node_detail":"pve1"}"#).unwrap();
+        assert_eq!(
+            entry,
+            OpenNode::NodeDetail {
+                server: "a".into(),
+                node_detail: "pve1".into()
+            }
+        );
+        let mut s = s;
+        let mut nodes = s.open_nodes.clone();
+        nodes.push(entry.clone());
+        nodes.push(entry.clone());
+        s.set_open_nodes(&nodes);
+        assert_eq!(s.open_nodes.len(), 5, "a repeat is dropped");
+        s.save(&path).unwrap();
+        let again = Settings::load(&path).unwrap();
+        assert_eq!(again.open_nodes, s.open_nodes);
+        assert_eq!(
+            serde_json::to_value(&again.open_nodes[4]).unwrap(),
+            serde_json::json!({"server":"a","node_detail":"pve1"})
+        );
     }
 
     #[test]

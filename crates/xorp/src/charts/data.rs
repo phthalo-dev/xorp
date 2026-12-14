@@ -519,6 +519,23 @@ impl NodeData {
         !self.requests.is_empty()
     }
 
+    /// Tests: `rows` as `source`'s answer for the selected range, and
+    /// `volumes` as a pool's content, told as a change.
+    #[cfg(test)]
+    pub(crate) fn set_rows_for_test(
+        &mut self,
+        source: HistorySource,
+        rows: CachedRows,
+        volumes: Option<Vec<StorageVolume>>,
+        cx: &mut Context<Self>,
+    ) {
+        if let (HistorySource::Storage(storage), Some(volumes)) = (&source, volumes) {
+            self.volumes.insert(storage.clone(), Ok(volumes));
+        }
+        self.cache.insert((source, self.range), rows);
+        self.changed(cx);
+    }
+
     fn changed(&mut self, cx: &mut Context<Self>) {
         cx.emit(NodeDataEvent::Changed);
         cx.notify();

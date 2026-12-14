@@ -102,6 +102,12 @@ impl Chart {
         self.hover
     }
 
+    /// Tests: how many times it was rendered.
+    #[cfg(test)]
+    pub(crate) fn renders(&self) -> usize {
+        self.renders
+    }
+
     /// A refresh (`Loading` with data already here) keeps drawing the data;
     /// the skeleton is only for a first load.
     fn show(&self) -> Show {

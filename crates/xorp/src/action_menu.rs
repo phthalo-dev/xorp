@@ -97,7 +97,7 @@ impl MenuItem {
 ///   status none. A stopped container offers Start and enter before them.
 ///   While a power action is `pending` for it, every power and start item
 ///   is disabled.
-/// - A node: Shell and Set SSH address….
+/// - A node: Open details, Shell and Set SSH address….
 /// - A server: Edit, Trust new certificate… (enabled only when
 ///   `cert_mismatch`) and Remove.
 /// - Storage rows: nothing.
@@ -136,7 +136,11 @@ pub fn menu_items(
             );
             items
         }
-        RowKey::Node { .. } => vec![(MenuItem::Shell, true), (MenuItem::SetSshAddress, true)],
+        RowKey::Node { .. } => vec![
+            (MenuItem::OpenDetails, true),
+            (MenuItem::Shell, true),
+            (MenuItem::SetSshAddress, true),
+        ],
         RowKey::Server(_) => vec![
             (MenuItem::EditServer, true),
             (MenuItem::TrustNewCertificate, cert_mismatch),
@@ -551,6 +555,21 @@ mod tests {
         items[2..].to_vec()
     }
 
+    /// ⌘↩ on a node: Open details first, then the M3 items.
+    #[test]
+    fn node_menu_open_details_first() {
+        let node = RowKey::Node {
+            server: "s1".into(),
+            node: "pve1".into(),
+        };
+        let items = menu_items(&node, None, false, false, false, false);
+        assert_eq!(items[0], (MenuItem::OpenDetails, true));
+        assert_eq!(
+            &items[1..],
+            &[(MenuItem::Shell, true), (MenuItem::SetSshAddress, true)]
+        );
+    }
+
     #[test]
     fn menu_items_by_status() {
         use PowerAction::*;
@@ -585,7 +604,11 @@ mod tests {
         };
         assert_eq!(
             menu_items(&node, None, false, false, false, false),
-            vec![(MenuItem::Shell, true), (MenuItem::SetSshAddress, true)]
+            vec![
+                (MenuItem::OpenDetails, true),
+                (MenuItem::Shell, true),
+                (MenuItem::SetSshAddress, true)
+            ]
         );
         let storage = RowKey::Storage {
             server: "s1".into(),
