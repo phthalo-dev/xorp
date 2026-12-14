@@ -75,15 +75,15 @@ pub fn size_text(used: Option<u64>, total: Option<u64>) -> String {
     }
 }
 
-/// `93%`, rounded down as the server page's problems are; empty without
-/// the figures.
-pub fn pct_text(used: Option<u64>, total: Option<u64>) -> String {
-    used_pct(used, total).map_or_else(String::new, |p| format!("{p}%"))
+/// `93%` for a pool's [`used_pct`] (rounded down, as the server page's
+/// problems are); empty without one.
+pub fn pct_text(pct: Option<u64>) -> String {
+    pct.map_or_else(String::new, |p| format!("{p}%"))
 }
 
-/// The pool is at [`FULL_PCT`] or more.
-pub fn warn(used: Option<u64>, total: Option<u64>) -> bool {
-    used_pct(used, total).is_some_and(|p| p >= FULL_PCT)
+/// A pool's [`used_pct`] is [`FULL_PCT`] or more.
+pub fn warn(pct: Option<u64>) -> bool {
+    pct.is_some_and(|p| p >= FULL_PCT)
 }
 
 /// The usage bar's fill for a pool `pct` full: the warning colour at
@@ -186,11 +186,7 @@ impl StorageGroup {
         let name = row.storage.clone();
         let pct = used_pct(row.used, row.total);
         let fill = bar_fill(pct.unwrap_or(0), c);
-        let pct_color = if warn(row.used, row.total) {
-            c.warning.color
-        } else {
-            c.text
-        };
+        let pct_color = if warn(pct) { c.warning.color } else { c.text };
         let cell = |width: f32| div().flex_none().w(px(width)).font_features(tabular());
         div()
             .id(("pool-row", i))
@@ -238,7 +234,7 @@ impl StorageGroup {
                     .flex()
                     .justify_end()
                     .text_color(pct_color)
-                    .child(pct_text(row.used, row.total)),
+                    .child(pct_text(pct)),
             )
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(StorageGroupEvent::Open(key.clone()))))
             .into_any_element()
@@ -348,22 +344,24 @@ mod tests {
         );
         assert_eq!(size_text(Some(GIB), None), "—");
         assert_eq!(size_text(None, Some(GIB)), "—");
-        assert_eq!(pct_text(Some(93 * GIB), Some(100 * GIB)), "93%");
-        assert_eq!(pct_text(Some(GIB), None), "");
+        assert_eq!(pct_text(used_pct(Some(93 * GIB), Some(100 * GIB))), "93%");
+        assert_eq!(pct_text(used_pct(Some(GIB), None)), "");
     }
 
     #[test]
     fn warn_at_ninety() {
-        assert!(warn(Some(90), Some(100)));
-        assert!(!warn(Some(89), Some(100)));
-        assert!(!warn(None, Some(100)));
-        assert!(!warn(Some(90), Some(0)));
+        assert!(warn(used_pct(Some(90), Some(100))));
+        assert!(!warn(used_pct(Some(89), Some(100))));
+        assert!(!warn(used_pct(None, Some(100))));
+        assert!(!warn(used_pct(Some(90), Some(0))));
     }
 
     #[test]
     fn warn_bar_uses_meter_warning() {
         let colors = &crate::theme::resolve::xorp_dark().colors;
         assert_eq!(bar_fill(93, colors), colors.meter_warning);
+        assert_eq!(bar_fill(90, colors), colors.meter_warning, "the edge");
+        assert_eq!(bar_fill(89, colors), colors.meter_fill, "just under");
         assert_eq!(bar_fill(50, colors), colors.meter_fill);
     }
 }

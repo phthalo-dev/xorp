@@ -560,6 +560,13 @@ fn label(text: impl Into<SharedString>, color: Hsla) -> gpui::Div {
         .child(text.into())
 }
 
+/// The band's swatch in the readout: the band, translucent as drawn, over
+/// the readout's background. Made opaque instead, a band derived from
+/// series 0 would match series 0's swatch.
+fn band_swatch(th: &ChartTheme) -> Hsla {
+    th.readout_bg.blend(th.band)
+}
+
 /// A sample's time for the readout, in local time.
 fn readout_time(t: i64, tf: Timeframe) -> String {
     const DAY: i64 = 86_400;
@@ -661,7 +668,7 @@ impl Chart {
             rows.push(row(*color.next()?, s.name, value(s)));
         }
         if let Some(band) = &data.band {
-            rows.push(row(Hsla { a: 1.0, ..th.band }, band.name, value(band)));
+            rows.push(row(band_swatch(th), band.name, value(band)));
         }
         let panel = div()
             .absolute()
@@ -780,6 +787,36 @@ mod tests {
 
     use super::super::series::Series;
     use super::*;
+
+    /// A dark theme with only `style`, over Xorp Dark.
+    fn dark_theme(style: &str) -> crate::theme::resolve::Theme {
+        use crate::theme::resolve::{resolve, xorp_dark};
+        use crate::theme::schema::parse_family;
+        let json = format!(
+            r#"{{"name":"F","themes":[{{"name":"T","appearance":"dark","style":{style}}}]}}"#
+        );
+        let mut family = parse_family(&json).unwrap();
+        resolve(&family.themes.remove(0), &xorp_dark())
+    }
+
+    /// The band's swatch stands apart from series 0's even when the band is
+    /// derived from it (no `xorp.chart.band`), and in Xorp Dark it is the
+    /// band over the readout.
+    #[test]
+    fn band_swatch_differs_from_series_zero() {
+        let th = ChartTheme::from_theme(&dark_theme(r##"{"accents": ["#ff0000"]}"##));
+        assert_eq!(th.band, th.series[0].opacity(0.32), "derived band");
+        let swatch = band_swatch(&th);
+        assert_ne!(swatch, th.series[0]);
+        assert_eq!(swatch, th.readout_bg.blend(th.band));
+
+        let dark = ChartTheme::from_theme(&crate::theme::resolve::xorp_dark());
+        let swatch = band_swatch(&dark);
+        assert_eq!(swatch, dark.readout_bg.blend(dark.band));
+        assert_ne!(swatch, dark.readout_bg);
+        assert_ne!(swatch, dark.series[0]);
+        assert_eq!(swatch.a, dark.readout_bg.a, "as opaque as the readout");
+    }
 
     fn bounds(w: f32, h: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(0.), px(0.)), size(px(w), px(h)))

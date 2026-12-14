@@ -538,9 +538,27 @@ pub(crate) mod tests {
 
     #[test]
     fn chain_uses_own_keys_not_base() {
-        let base = xorp_dark();
+        // A base whose series 0 differs from its own ANSI blue, so a chain
+        // that fell through to the base's blue would show.
+        let base = resolve(
+            &content(
+                "dark",
+                r##"{"xorp.chart.series.0": "#aa0000", "terminal.ansi.blue": "#0000aa"}"##,
+            ),
+            &xorp_dark(),
+        );
+        assert_close(base.colors.chart_series[0], lit(0xaa0000, 1.));
+        assert_close(base.colors.terminal_ansi[4], lit(0x0000aa, 1.));
+
+        // No accents, no blue of its own: the base's series 0.
         let t = resolve(&content("dark", "{}"), &base);
         assert_eq!(t.colors.chart_series[0], base.colors.chart_series[0]);
+        // Its own blue only: that blue.
+        let t = resolve(
+            &content("dark", r##"{"terminal.ansi.blue": "#00aa00"}"##),
+            &base,
+        );
+        assert_close(t.colors.chart_series[0], lit(0x00aa00, 1.));
     }
 
     #[test]
