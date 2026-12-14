@@ -181,11 +181,13 @@ impl Default for SidebarSettings {
     }
 }
 
-/// One dock as saved.
+/// One dock as saved. A panel this build doesn't know is skipped.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockSettings {
+    #[serde(deserialize_with = "de_panels")]
     pub panels: Vec<PanelId>,
+    #[serde(deserialize_with = "de_active")]
     pub active: Option<PanelId>,
     /// Logical pixels; `None`: the default.
     pub size: Option<u32>,
@@ -251,8 +253,9 @@ pub struct Settings {
     /// Configured Proxmox servers. Files from before M3 load with none.
     pub servers: Vec<ServerConfig>,
     /// The dock layout. A file from before docks has none: it is built from
-    /// that file's `sidebar`. Its `tasks_expanded` and `tasks_height` are
-    /// dropped.
+    /// that file's `sidebar`, as is one that doesn't parse (logged; the
+    /// rest of the file still loads). Its `tasks_expanded` and
+    /// `tasks_height` are dropped.
     pub layout: LayoutSettings,
     /// Set by [`Settings::load_or_default`] when the file existed but could
     /// not be read or parsed: these are then stand-in defaults, and
@@ -270,14 +273,24 @@ struct SettingsWire {
     #[serde(deserialize_with = "de_open_nodes")]
     open_nodes: Vec<OpenNode>,
     servers: Vec<ServerConfig>,
-    layout: Option<LayoutSettings>,
+    /// Parsed on its own: a malformed one costs only the layout.
+    layout: Option<serde_json::Value>,
     sidebar: SidebarSettings,
 }
 
 impl From<SettingsWire> for Settings {
     fn from(w: SettingsWire) -> Settings {
+        // The layout is cosmetic: one that doesn't parse is logged and
+        // replaced, never the reason the servers don't load.
         let layout = w
             .layout
+            .and_then(|v| match LayoutSettings::deserialize(&v) {
+                Ok(layout) => Some(layout),
+                Err(e) => {
+                    eprintln!("xorp: using the default layout, not the one in settings ({v}): {e}");
+                    None
+                }
+            })
             .unwrap_or_else(|| LayoutSettings::from_sidebar(&w.sidebar));
         Settings {
             recent_hosts: w.recent_hosts,
@@ -304,6 +317,25 @@ fn de_open_nodes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<OpenNode>
             }
         })
         .collect())
+}
+
+/// A dock's panels, each on its own: one this build doesn't know (a later
+/// build's) is logged and skipped.
+fn de_panels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PanelId>, D::Error> {
+    let entries = Vec::<serde_json::Value>::deserialize(d)?;
+    Ok(entries.iter().filter_map(panel).collect())
+}
+
+/// A dock's active panel; one this build doesn't know is none.
+fn de_active<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PanelId>, D::Error> {
+    let entry = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(entry.as_ref().and_then(panel))
+}
+
+fn panel(entry: &serde_json::Value) -> Option<PanelId> {
+    PanelId::deserialize(entry)
+        .map_err(|e| eprintln!("xorp: skipping a panel in settings ({entry}): {e}"))
+        .ok()
 }
 
 /// `~/Library/Application Support/Xorp/settings.json` on macOS.
@@ -1018,5 +1050,59 @@ mod tests {
         assert!(!o.contains_key("sidebar"));
         assert!(!o.contains_key("tasks_expanded"));
         assert!(!o.contains_key("tasks_height"));
+    }
+
+    /// A `layout` that isn't one (a hand-edit, a later build's) is logged
+    /// and replaced by the default, migrated from `sidebar`: the servers
+    /// still load and the file can still be saved.
+    #[test]
+    fn a_malformed_layout_loads_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"servers": [{"id":"a","label":"Lab","host":"h","port":8006,
+                "token_id":"u@pam!t"}],
+                "sidebar": {"visible": false, "width": 300},
+                "layout": {"left": 7, "selection": {"nope": true}}}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(s.servers.len(), 1);
+        let mut expected = LayoutSettings::default();
+        expected.left.visible = false;
+        expected.left.size = Some(300);
+        assert_eq!(s.layout, expected, "the sidebar's migration");
+
+        std::fs::write(&path, br#"{"servers": [], "layout": "garbage"}"#).unwrap();
+        let s = Settings::load_or_default(&path);
+        assert_eq!(s.layout, LayoutSettings::default());
+        s.save(&path).expect("loaded: saves are allowed");
+    }
+
+    /// A panel this build doesn't know (a later milestone's) is skipped,
+    /// as an active panel and in a dock's list; the rest of the layout
+    /// stands.
+    #[test]
+    fn an_unknown_panel_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"layout": {"right": {"panels": ["future", "tasks"], "active": "future",
+                "size": 320, "visible": true}, "bottom_maximized": true}}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(
+            s.layout.right,
+            DockSettings {
+                panels: vec![PanelId::Tasks],
+                active: None,
+                size: Some(320),
+                visible: true,
+            }
+        );
+        assert!(s.layout.bottom_maximized);
     }
 }
