@@ -37,6 +37,8 @@ pub(super) struct DockDrag {
     side: DockSide,
     start: Point<Pixels>,
     start_size: f32,
+    /// The dock's stored size at the press (`None`: the default).
+    saved_size: Option<f32>,
 }
 
 /// The size of the dock on `side` after dragging its inner edge by `delta`
@@ -300,6 +302,23 @@ impl Workspace {
         self.update_layout(|l| l.move_panel(panel, side), cx);
     }
 
+    /// A click on `panel`'s tab: it becomes its dock's shown panel, and
+    /// takes focus (the panel it replaces is no longer drawn).
+    pub(super) fn activate_panel(
+        &mut self,
+        panel: PanelId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.update_layout(|l| l.activate(panel), cx);
+        let handle = match panel {
+            PanelId::Resources => self.sidebar.focus_handle(cx),
+            PanelId::Tasks => self.tasks_panel.focus_handle(cx),
+            PanelId::Terminal => return,
+        };
+        window.focus(&handle, cx);
+    }
+
     // ---- the panel menu ----
 
     /// The panel's menu at `anchor`, focused. Not over another modal.
@@ -404,12 +423,14 @@ impl Workspace {
             side,
             start: at,
             start_size: self.layout.size(side, height),
+            saved_size: self.layout.dock(side).size,
         });
         cx.notify();
     }
 
     /// The pointer at `at` mid-resize (`released`: the resize is over). The
-    /// size is saved only on release.
+    /// size is saved only on release, and only if it differs from the size
+    /// at the press.
     fn dock_drag_to(
         &mut self,
         at: Point<Pixels>,
@@ -427,14 +448,19 @@ impl Workspace {
         );
         let size = dragged_size(drag.side, drag.start_size, delta);
         let before = self.layout.dock(drag.side).size;
-        self.layout.set_size(drag.side, size, height);
+        // Still at the start: a default size stays the default.
+        if size != drag.start_size || before != drag.saved_size {
+            self.layout.set_size(drag.side, size, height);
+        }
         if self.layout.dock(drag.side).size != before {
             self.sync_sidebar(cx);
             cx.notify();
         }
         if released {
             self.dock_drag = None;
-            self.save_layout(cx);
+            if self.layout.size(drag.side, height) != drag.start_size {
+                self.save_layout(cx);
+            }
             cx.notify();
         }
     }
@@ -591,8 +617,8 @@ impl Workspace {
                 .when(active, |d| d.font_weight(FontWeight::MEDIUM))
                 .when(!active, |d| d.hover(|s| s.text_color(theme.foreground)))
                 .child(self.panel_label(panel, cx))
-                .on_click(cx.listener(move |ws, _, _, cx| {
-                    ws.update_layout(|l| l.activate(panel), cx);
+                .on_click(cx.listener(move |ws, _, window, cx| {
+                    ws.activate_panel(panel, window, cx);
                 }))
                 .on_mouse_down(
                     MouseButton::Right,

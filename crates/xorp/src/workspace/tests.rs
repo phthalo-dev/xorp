@@ -483,6 +483,94 @@ mod workspace_tests {
         assert_eq!(saved.bottom.panels, vec![PanelId::Terminal]);
     }
 
+    /// ⌘⇧N with the panel menu open opens the add-server form and closes
+    /// the menu: one overlay at a time.
+    #[test]
+    fn another_overlay_closes_the_panel_menu() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.open_panel_menu(PanelId::Tasks, point(px(400.), px(400.)), window, cx)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.panel_menu.is_some()));
+
+        vcx.simulate_keystrokes("cmd-shift-n");
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(matches!(ws.overlay, Some(Overlay::AddServer { .. })));
+            assert!(ws.panel_menu.is_none(), "only one open");
+        });
+    }
+
+    /// Clicking another panel's tab in the same dock shows it and gives it
+    /// focus.
+    #[test]
+    fn tab_click_focuses_the_shown_panel() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.move_panel(PanelId::Tasks, DockSide::Left, cx);
+                ws.sidebar.focus_handle(cx).focus(window, cx);
+                ws.activate_panel(PanelId::Tasks, window, cx);
+            })
+            .unwrap();
+        let (shown, focused) = env
+            .window
+            .update(&mut vcx, |ws, window, cx| {
+                (
+                    ws.panel_shown(PanelId::Tasks),
+                    ws.tasks_panel.focus_handle(cx).contains_focused(window, cx),
+                )
+            })
+            .unwrap();
+        assert!(shown);
+        assert!(focused);
+    }
+
+    /// A press and release on a resize handle without moving saves
+    /// nothing.
+    #[test]
+    fn handle_click_without_resize_does_not_save() {
+        use gpui::Modifiers;
+
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let bytes = std::fs::read(&env.path).unwrap();
+        std::fs::remove_file(&env.path).unwrap();
+        let at = point(px(260.), px(100.));
+        vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.dock_drag.is_some()));
+        vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.dock_drag.is_none()));
+        // The bottom dock, at its default size.
+        let (height, size) = env
+            .window
+            .update(&mut vcx, |ws, window, _| {
+                let h = f32::from(window.viewport_size().height);
+                (h, ws.layout.size(DockSide::Bottom, h))
+            })
+            .unwrap();
+        let at = point(px(600.), px(height - size));
+        vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.dock_drag.is_some()));
+        vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.dock_drag.is_none()));
+        assert_eq!(
+            env.ws
+                .read_with(&vcx, |ws, _| ws.layout.dock(DockSide::Bottom).size),
+            None,
+            "still the default"
+        );
+        assert!(!env.path.exists(), "nothing was written");
+        std::fs::write(&env.path, bytes).unwrap();
+    }
+
     /// The Tasks tab counts the tasks Xorp started that still run, not
     /// the cluster's others.
     #[test]

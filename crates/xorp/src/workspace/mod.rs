@@ -826,7 +826,7 @@ impl Workspace {
         });
         let events = cx.subscribe_in(&view, window, Self::on_address_event);
         self.picker = None;
-        self.menu = None;
+        self.close_menus();
         self.overlay = Some(Overlay::SshAddress {
             view,
             server: server.to_owned(),
@@ -970,6 +970,13 @@ impl Workspace {
         }
         self.focus_sidebar_or_active(window, cx);
         cx.notify();
+    }
+
+    /// Drops the action menu and the panel menu without moving focus: for
+    /// an overlay about to open in their place (one at a time).
+    fn close_menus(&mut self) {
+        self.menu = None;
+        self.panel_menu = None;
     }
 
     fn focus_sidebar_or_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1293,7 +1300,7 @@ impl Workspace {
     /// The SSH connect view, with `host` in its input if given.
     fn open_connect(&mut self, host: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
-        self.menu = None;
+        self.close_menus();
         match (&self.overlay, host) {
             // Never pull focus off an open host key prompt.
             (Some(Overlay::Connect { view, .. }), None) => view.update(cx, |view, cx| {
@@ -1313,7 +1320,7 @@ impl Workspace {
     /// The add-server form. An open host key prompt keeps the connect view.
     fn open_add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
-        self.menu = None;
+        self.close_menus();
         match &self.overlay {
             Some(Overlay::AddServer { view, .. }) => {
                 view.update(cx, |view, cx| view.focus_form(window, cx));

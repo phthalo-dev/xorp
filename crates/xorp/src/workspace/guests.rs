@@ -417,7 +417,7 @@ impl Workspace {
         });
         let events = cx.subscribe_in(&view, window, Self::on_guest_form_event);
         self.picker = None;
-        self.menu = None;
+        self.close_menus();
         self.overlay = Some(Overlay::GuestSsh {
             view,
             server: server.to_owned(),

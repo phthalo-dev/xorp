@@ -145,7 +145,7 @@ impl Workspace {
             return;
         }
         self.picker = None;
-        self.menu = None;
+        self.close_menus();
         let servers = self.servers.clone();
         let view = cx.new(|cx| AddServer::new(servers, Some(config), window, cx));
         let events = cx.subscribe_in(&view, window, Self::on_add_server_event);
@@ -172,7 +172,7 @@ impl Workspace {
         if self.overlay.is_some() || self.picker.is_some() {
             return;
         }
-        self.menu = None;
+        self.close_menus();
         let prompt = cx.new(|cx| {
             HostKeyPrompt::changed_certificate(
                 host,
