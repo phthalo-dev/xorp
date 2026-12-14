@@ -41,6 +41,8 @@ impl Workspace {
     /// The docks' frame's height: the window less the title bar and, when
     /// drawn, the status bar.
     pub(super) fn frame_height(&self, window: &Window) -> f32 {
+        // The full-window form draws no docks, so nothing reads this branch;
+        // it keeps the answer true if one ever does.
         let bars = if self.full_window() {
             TITLE_BAR_HEIGHT
         } else {
@@ -87,7 +89,15 @@ impl Workspace {
                                 .map_or(point(px(LEFT_INSET), px(TITLE_BAR_HEIGHT)), |b| {
                                     b.bottom_left()
                                 });
-                            ws.open_menu(RowKey::Server(server_id.clone()), anchor, window, cx);
+                            // Focus goes back to where the press found it.
+                            let back = window.focused(cx);
+                            ws.open_menu_returning(
+                                RowKey::Server(server_id.clone()),
+                                anchor,
+                                back,
+                                window,
+                                cx,
+                            );
                         }),
                     );
                 let mut tail = String::new();

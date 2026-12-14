@@ -556,7 +556,7 @@ mod workspace_tests {
     /// Activating another panel in the same dock shows it and gives it
     /// focus.
     #[test]
-    fn tab_click_focuses_the_shown_panel() {
+    fn activate_panel_focuses_the_shown_panel() {
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
@@ -671,6 +671,8 @@ mod workspace_tests {
         assert_eq!(count(&mut cx), 2, "the vzdump is not Xorp's");
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("status-tasks-badge").is_some());
+        // The badge's text is the count.
+        assert!(vcx.debug_bounds("status-tasks-count-2").is_some());
     }
 
     /// ⌘J hides and shows the bottom dock (Terminal, its active panel),
@@ -1373,6 +1375,99 @@ mod workspace_tests {
         let crumb =
             servers(&env, &mut cx).read_with(&cx, |s, _| title_bar::breadcrumb(s, Some(&gone)));
         assert!(crumb.is_empty());
+    }
+
+    /// A poll that renames a guest redraws the title bar's breadcrumb: the
+    /// workspace is notified even though no server came or went.
+    #[test]
+    fn servers_change_notifies_the_workspace() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_guests(&env, "s1", &mut cx);
+        let notified = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = notified.clone();
+        cx.update(|cx| {
+            cx.observe(&env.ws, move |_, _| seen.set(seen.get() + 1))
+                .detach()
+        });
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_resources_for_test(
+                "s1",
+                vec![guest_row(
+                    proxmox_api::GuestKind::Lxc,
+                    101,
+                    "renamed",
+                    "running",
+                )],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(notified.get() > 0, "the title bar redraws");
+    }
+
+    /// The menu opened from the title bar gives focus back to where it was,
+    /// not the sidebar; one opened from the sidebar still focuses the sidebar.
+    #[test]
+    fn title_menu_returns_focus_where_it_was() {
+        use gpui::Modifiers;
+
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        // Focus somewhere other than the sidebar: the tasks panel's.
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.tasks_panel.focus_handle(cx).focus(window, cx);
+            })
+            .unwrap();
+        let seg = vcx.debug_bounds("title-server").expect("server segment");
+        vcx.simulate_click(seg.center(), Modifiers::none());
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.menu.is_some()));
+        env.window
+            .update(&mut vcx, |ws, window, cx| ws.close_menu(window, cx))
+            .unwrap();
+        let (tasks, sidebar) = env
+            .window
+            .update(&mut vcx, |ws, window, cx| {
+                (
+                    ws.tasks_panel.focus_handle(cx).is_focused(window),
+                    ws.sidebar.focus_handle(cx).contains_focused(window, cx),
+                )
+            })
+            .unwrap();
+        assert!(tasks, "focus went back");
+        assert!(!sidebar);
+        // From the sidebar's own open: the sidebar.
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.tasks_panel.focus_handle(cx).focus(window, cx);
+                ws.open_menu(server_key("s1"), point(px(10.), px(10.)), window, cx);
+                ws.close_menu(window, cx);
+            })
+            .unwrap();
+        let sidebar = env
+            .window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.sidebar.focus_handle(cx).contains_focused(window, cx)
+            })
+            .unwrap();
+        assert!(sidebar);
+    }
+
+    /// The full-window form draws the title bar, reading "Xorp", and no
+    /// status bar.
+    #[test]
+    fn full_window_form_has_title_bar_and_no_status_bar() {
+        let mut cx = TestAppContext::single();
+        let env = open(Settings::default(), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        env.ws.read_with(&vcx, |ws, _| assert!(ws.full_window()));
+        assert!(vcx.debug_bounds("title-bar").is_some());
+        assert!(vcx.debug_bounds("title-server").is_none(), "reads Xorp");
+        assert!(vcx.debug_bounds("status-bar").is_none());
     }
 
     /// The window is a column: the title bar at the top, then the frame,

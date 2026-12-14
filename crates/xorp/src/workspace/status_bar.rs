@@ -165,7 +165,11 @@ impl Workspace {
                         .bg(c.element_selected)
                         .text_color(c.text)
                         .text_size(px(11.))
-                        .child(running.to_string()),
+                        .child(
+                            div()
+                                .debug_selector(move || format!("status-tasks-count-{running}"))
+                                .child(running.to_string()),
+                        ),
                 )
             })
             .into_any_element()

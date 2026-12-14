@@ -1,9 +1,10 @@
 use super::*;
-use gpui::EventEmitter;
+use gpui::{EventEmitter, SharedString};
 
 use super::status_bar;
 use crate::icons::{Icon, icon};
 use crate::keymap::{MenuClose, SESSION_MENU_CONTEXT};
+use crate::sidebar::Tooltip;
 
 /// The session menu's last item.
 pub(super) const CONNECT_VIA_SSH: &str = "Connect via SSH…";
@@ -1473,15 +1474,21 @@ impl Workspace {
                 .child(icon(glyph, c.icon_muted))
         };
         let plus = strip_button("terminal-plus", Icon::Plus)
+            .tooltip(|_, cx| {
+                cx.new(|_| Tooltip(SharedString::from("New terminal")))
+                    .into()
+            })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|ws, _, window, cx| ws.plus(window, cx)));
-        let more = strip_button("terminal-sessions", Icon::ChevronDown).on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|ws, e: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                ws.open_session_menu(e.position, window, cx);
-            }),
-        );
+        let more = strip_button("terminal-sessions", Icon::ChevronDown)
+            .tooltip(|_, cx| cx.new(|_| Tooltip(SharedString::from("Sessions"))).into())
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ws, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    ws.open_session_menu(e.position, window, cx);
+                }),
+            );
         // The row's background and its one line run the full width, under
         // the buttons too.
         let strip = div()

@@ -435,6 +435,9 @@ struct MenuState {
     view: Entity<ActionMenu>,
     key: RowKey,
     anchor: Point<Pixels>,
+    /// Where focus goes when the menu closes; none: the sidebar (or, if it
+    /// is gone, the active tab). Set when opened from the title bar.
+    return_focus: Option<FocusHandle>,
     _events: Subscription,
 }
 
@@ -599,6 +602,10 @@ impl Workspace {
                 cx.observe_in(&ws.servers, window, |ws, servers, window, cx| {
                     let has_servers = servers.read(cx).iter().next().is_some();
                     if has_servers == ws.has_servers {
+                        // The title bar's breadcrumb reads the servers (a
+                        // guest renamed or moved by a poll); the sidebar is
+                        // cached, so nothing else redraws it.
+                        cx.notify();
                         return;
                     }
                     // Asked before the sidebar and tasks panel go from the
@@ -1065,6 +1072,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_menu_returning(key, anchor, None, window, cx);
+    }
+
+    /// `open_menu`, with focus going back to `return_focus` on close (none:
+    /// the sidebar).
+    pub(super) fn open_menu_returning(
+        &mut self,
+        key: RowKey,
+        anchor: Point<Pixels>,
+        return_focus: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.overlay.is_some()
             || self.picker.is_some()
             || self.theme_picker.is_some()
@@ -1084,6 +1104,7 @@ impl Workspace {
             view,
             key,
             anchor,
+            return_focus,
             _events: events,
         });
         self.last_target = None;
@@ -1106,13 +1127,16 @@ impl Workspace {
         }
     }
 
-    /// Closes the menu and gives focus back to the sidebar (or, if it is
-    /// gone, the active tab).
+    /// Closes the menu and gives focus back to where it was opened from, or
+    /// the sidebar (or, if it is gone, the active tab).
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.menu.take().is_none() {
+        let Some(menu) = self.menu.take() else {
             return;
+        };
+        match menu.return_focus {
+            Some(handle) => window.focus(&handle, cx),
+            None => self.focus_sidebar_or_active(window, cx),
         }
-        self.focus_sidebar_or_active(window, cx);
         cx.notify();
     }
 
@@ -1203,8 +1227,11 @@ impl Workspace {
         if let Some(menu) = &self.session_menu {
             return menu.return_focus.clone();
         }
-        if self.menu.is_some() {
+        if let Some(menu) = &self.menu {
             // Where closing the action menu would put it.
+            if menu.return_focus.is_some() {
+                return menu.return_focus.clone();
+            }
             return self.sidebar_shown().then(|| self.sidebar.focus_handle(cx));
         }
         window.focused(cx)
