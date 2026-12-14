@@ -80,6 +80,7 @@ pub struct ThemeColors {
 
     pub status_bar_background: Hsla,
     pub title_bar_background: Hsla,
+    pub title_bar_inactive_background: Hsla,
     pub toolbar_background: Hsla,
 
     pub scrollbar_thumb_background: Hsla,
@@ -173,6 +174,8 @@ pub fn resolve(content: &ThemeContent, base: &Theme) -> Theme {
         )
     });
 
+    let title_bar_background = zed("title_bar.background", b.title_bar_background);
+
     Theme {
         name: content.name.clone().into(),
         appearance: content.appearance,
@@ -220,7 +223,11 @@ pub fn resolve(content: &ThemeContent, base: &Theme) -> Theme {
             tab_inactive_background: zed("tab.inactive_background", b.tab_inactive_background),
 
             status_bar_background: zed("status_bar.background", b.status_bar_background),
-            title_bar_background: zed("title_bar.background", b.title_bar_background),
+            title_bar_background,
+            title_bar_inactive_background: zed(
+                "title_bar.inactive_background",
+                title_bar_background,
+            ),
             toolbar_background: zed("toolbar.background", b.toolbar_background),
 
             scrollbar_thumb_background: zed(
@@ -354,6 +361,7 @@ fn placeholder(c: Hsla) -> Theme {
             tab_inactive_background: c,
             status_bar_background: c,
             title_bar_background: c,
+            title_bar_inactive_background: c,
             toolbar_background: c,
             scrollbar_thumb_background: c,
             scrollbar_thumb_hover_background: c,
@@ -611,6 +619,30 @@ pub(crate) mod tests {
         assert_eq!(t.colors.status_other, base.colors.status_other);
         // Today's sidebar dot for a guest in another state: ANSI magenta.
         assert_close(base.colors.status_other, lit(TERMINAL_ANSI[5], 1.));
+    }
+
+    #[test]
+    fn inactive_title_bar_falls_back_to_title_bar() {
+        let t = resolve(
+            &content("dark", r##"{"title_bar.background": "#112233"}"##),
+            &xorp_dark(),
+        );
+        assert_eq!(
+            t.colors.title_bar_inactive_background,
+            t.colors.title_bar_background
+        );
+        let t = resolve(
+            &content(
+                "dark",
+                r##"{"title_bar.background": "#112233", "title_bar.inactive_background": "#445566"}"##,
+            ),
+            &xorp_dark(),
+        );
+        assert_ne!(
+            t.colors.title_bar_inactive_background,
+            t.colors.title_bar_background
+        );
+        assert_close(t.colors.title_bar_inactive_background, lit(0x445566, 1.));
     }
 
     #[test]

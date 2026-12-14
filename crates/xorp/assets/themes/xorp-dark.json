@@ -15,6 +15,7 @@
         "tab.inactive_background": "#363a45",
         "status_bar.background": "#282c34",
         "title_bar.background": "#282c34",
+        "title_bar.inactive_background": "#282c34",
         "toolbar.background": "#282c34",
         "terminal.background": "#282c34",
         "elevated_surface.background": "#3e4451",

@@ -18,6 +18,7 @@
         "tab.inactive_background": "#ebecee",
         "status_bar.background": "#ebecee",
         "title_bar.background": "#ebecee",
+        "title_bar.inactive_background": "#e5e5e6",
         "elevated_surface.background": "#ffffff",
         "border": "#d4d5d9",
         "border.variant": "#e3e4e7",
