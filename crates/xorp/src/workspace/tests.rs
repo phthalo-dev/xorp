@@ -152,6 +152,10 @@ mod workspace_tests {
         let window =
             cx.add_window(|window, cx| Workspace::with_env(env_path, store, ssh, window, cx));
         let ws = window.root(cx).unwrap();
+        // Active, as the app's window is: focus events fire only then.
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
         cx.run_until_parked();
         Env {
             _dir: dir,
@@ -2896,5 +2900,172 @@ mod workspace_tests {
             ws.overlay,
             Some(Overlay::Connect { .. })
         )));
+    }
+
+    /// A press on a bare spot of the Terminal panel's strip leaves focus
+    /// on the pane (the panel div takes it, then hands it on); the same
+    /// for the centre's tab bar and its detail tab.
+    #[test]
+    fn strip_click_keeps_pane_focused() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_guests(&env, "s1", &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.settle(&mut vcx);
+        assert!(pane_focused(&env, &mut vcx));
+        let strip = vcx.debug_bounds("terminal-strip").expect("strip drawn");
+        // Past the one tab, before `+` and `⌄`.
+        let at = point(strip.right() - px(100.), strip.center().y);
+        vcx.simulate_click(at, gpui::Modifiers::none());
+        tmux.settle(&mut vcx);
+        assert!(pane_focused(&env, &mut vcx), "the pane keeps focus");
+        vcx.simulate_keystrokes("x");
+        let written = tmux.settle(&mut vcx);
+        assert!(
+            written.iter().any(|l| l == "send-keys -H -t %0 78"),
+            "{written:?}"
+        );
+
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.open_detail("s1", 101, window, cx)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        let detail_focused = |vcx: &mut VisualTestContext| {
+            env.window
+                .update(vcx, |ws, window, cx| {
+                    ws.details[0].view.focus_handle(cx).is_focused(window)
+                })
+                .unwrap()
+        };
+        assert!(detail_focused(&mut vcx));
+        let tabs = vcx.debug_bounds("centre-tabs").expect("centre tabs drawn");
+        let at = point(tabs.right() - px(20.), tabs.center().y);
+        vcx.simulate_click(at, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(detail_focused(&mut vcx), "the detail tab keeps focus");
+    }
+
+    /// Dragging the bottom dock's edge across several cells sizes tmux
+    /// once, on release, at the final size.
+    #[test]
+    fn dock_drag_resizes_tmux_once_on_release() {
+        use gpui::Modifiers;
+
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.settle(&mut vcx);
+        size_calls(&env, &mut vcx);
+        let before = env.ws.read_with(&vcx, |ws, _| ws.content_size).unwrap();
+        let top = env
+            .window
+            .update(&mut vcx, |ws, window, _| {
+                let h = f32::from(window.viewport_size().height);
+                h - ws.layout.size(DockSide::Bottom, h)
+            })
+            .unwrap();
+        let at = |y: f32| point(px(600.), px(y));
+        let left = Some(MouseButton::Left);
+
+        vcx.simulate_mouse_down(at(top), MouseButton::Left, Modifiers::none());
+        let mut written = Vec::new();
+        for step in 1..=4 {
+            vcx.simulate_mouse_move(at(top - 40. * step as f32), left, Modifiers::none());
+            written.extend(tmux.settle(&mut vcx));
+        }
+        assert_ne!(
+            env.ws.read_with(&vcx, |ws, _| ws.content_size).unwrap(),
+            before,
+            "the body grew"
+        );
+        assert_eq!(size_calls(&env, &mut vcx), vec![], "held mid-drag");
+        assert_eq!(resizes(&written), Vec::<String>::new());
+
+        vcx.simulate_mouse_up(at(top - 160.), MouseButton::Left, Modifiers::none());
+        let written = tmux.settle(&mut vcx);
+        let size = env.ws.read_with(&vcx, |ws, _| ws.content_size).unwrap();
+        assert_eq!(size_calls(&env, &mut vcx), vec![size]);
+        assert_eq!(
+            resizes(&written),
+            vec![format!("refresh-client -C {}x{}", size.cols, size.rows)]
+        );
+    }
+
+    /// Tasks docked into Terminal's dock hides Terminal: the focus the
+    /// panel menu gives back, on the pane, moves out of the hidden panel.
+    #[test]
+    fn panel_menu_move_hiding_focused_panel_gives_focus_back() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        env.window
+            .update(&mut vcx, |ws, _, cx| {
+                ws.move_panel(PanelId::Tasks, DockSide::Right, cx)
+            })
+            .unwrap();
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.show_terminal(true, window, cx)
+            })
+            .unwrap();
+        tmux.settle(&mut vcx);
+        assert!(pane_focused(&env, &mut vcx));
+
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.open_panel_menu(PanelId::Tasks, point(px(400.), px(400.)), window, cx)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        vcx.dispatch_action(DockBottom);
+        tmux.settle(&mut vcx);
+        assert!(
+            env.ws
+                .read_with(&vcx, |ws, _| ws.panel_shown(PanelId::Tasks))
+        );
+        assert!(!env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()));
+        let (in_terminal, in_centre) = env
+            .window
+            .update(&mut vcx, |ws, window, cx| {
+                (
+                    ws.terminal_focus.contains_focused(window, cx),
+                    ws.centre_focus.is_focused(window),
+                )
+            })
+            .unwrap();
+        assert!(!in_terminal, "not left in the hidden panel");
+        assert!(in_centre);
+    }
+
+    /// A node added while Terminal is hidden is given no size, but its
+    /// attach will start at the panel's last size.
+    #[test]
+    fn node_added_while_hidden_attaches_at_last_size() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        let size = env
+            .ws
+            .read_with(&vcx, |ws, _| ws.content_size)
+            .expect("measured");
+        vcx.simulate_keystrokes("cmd-j");
+        let node = env
+            .window
+            .update(&mut vcx, |ws, window, cx| {
+                let node = cx.new(|_| NodeSession::waiting(tree_origin("pve1"), String::new()));
+                ws.push_node(node.clone(), false, window, cx);
+                node
+            })
+            .unwrap();
+        node.read_with(&vcx, |n, _| {
+            assert_eq!(n.client_size(), size);
+            assert!(n.size_calls.is_empty(), "nothing sent");
+        });
     }
 }

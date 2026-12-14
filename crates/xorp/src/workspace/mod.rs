@@ -525,6 +525,21 @@ impl Workspace {
                 ws.zone = Zone::Centre;
                 ws.last_target = ws.focus_target(cx);
             }),
+            // A press on a bare spot of the panel (its strip, a banner,
+            // the pixels beside the panes) focuses the panel div itself:
+            // hand focus on to its active tab.
+            cx.on_focus(&terminal_focus, window, |ws, window, cx| {
+                ws.zone = Zone::Terminal;
+                ws.focus_active(true, window, cx);
+            }),
+            // Likewise the centre's tab bar, while a tab is there to focus
+            // (with none, the empty centre is the target itself).
+            cx.on_focus(&centre_focus, window, |ws, window, cx| {
+                if ws.centre_key().is_some() {
+                    ws.zone = Zone::Centre;
+                    ws.focus_active(true, window, cx);
+                }
+            }),
         ];
         // Only the first server added or the last removed changes what the
         // workspace draws. The last one removed with no node open: the
@@ -1582,7 +1597,7 @@ impl Workspace {
             .size_full()
             .flex()
             .flex_col()
-            .children(tab_bar)
+            .children(tab_bar.map(|bar| div().debug_selector(|| "centre-tabs".into()).child(bar)))
             .child(
                 div()
                     .relative()
@@ -1597,9 +1612,9 @@ impl Workspace {
 
     /// The window's layout under any overlay: `main` in the centre, the
     /// left and right docks beside it and the bottom dock below it, each
-    /// with its resize handle. Docks draw only while a server is
-    /// configured; their panels are cached, re-rendered only when they
-    /// notify.
+    /// with its resize handle. A dock draws only the panels it has
+    /// something for (see `drawn_panels`); Resources and Tasks are cached,
+    /// re-rendered only when they notify.
     fn frame(
         &self,
         main: impl IntoElement,

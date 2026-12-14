@@ -264,14 +264,8 @@ impl Workspace {
 
     /// Whether focus is inside a panel of the dock on `side`.
     fn dock_has_focus(&self, side: DockSide, window: &Window, cx: &App) -> bool {
-        self.drawn_panels(side).into_iter().any(|p| {
-            let handle = match p {
-                PanelId::Resources => self.sidebar.focus_handle(cx),
-                PanelId::Tasks => self.tasks_panel.focus_handle(cx),
-                PanelId::Terminal => self.terminal_focus.clone(),
-            };
-            handle.contains_focused(window, cx)
-        })
+        self.focused_panel(window, cx)
+            .is_some_and(|p| self.drawn_panels(side).contains(&p))
     }
 
     /// ⌘B, ⌘J, ⌘⌥B: shows or hides the dock on `side` (an empty one stays
@@ -382,7 +376,26 @@ impl Workspace {
         self.close_panel_menu(window, cx);
         if let PanelMenuEvent::Move(side) = event {
             self.move_panel(panel, *side, cx);
+            // The focus given back may be in a panel the move hid (one
+            // now behind the moved panel's tab).
+            if let Some(focused) = self.focused_panel(window, cx)
+                && !self.panel_shown(focused)
+            {
+                self.focus_from_dock(window, cx);
+            }
         }
+    }
+
+    /// The panel focus is in, if any.
+    fn focused_panel(&self, window: &Window, cx: &App) -> Option<PanelId> {
+        PanelId::ALL.into_iter().find(|p| {
+            let handle = match p {
+                PanelId::Resources => self.sidebar.focus_handle(cx),
+                PanelId::Tasks => self.tasks_panel.focus_handle(cx),
+                PanelId::Terminal => self.terminal_focus.clone(),
+            };
+            handle.contains_focused(window, cx)
+        })
     }
 
     /// Closes the panel menu, giving focus back to where it was.

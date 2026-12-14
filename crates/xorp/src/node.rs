@@ -801,6 +801,18 @@ impl NodeSession {
         }
     }
 
+    /// The size to attach at, sending nothing: for a node added while the
+    /// workspace sizes no tmux client.
+    pub fn seed_client_size(&mut self, size: TermSize) {
+        self.client_size = size;
+    }
+
+    /// The size the next attach starts at, for tests.
+    #[cfg(test)]
+    pub fn client_size(&self) -> TermSize {
+        self.client_size
+    }
+
     /// A new window running `command` (the login shell if `None`).
     /// [`NodeEvent::NewWindow`] follows once it exists.
     pub fn new_window(&mut self, name: Option<&str>, command: Option<&str>) {

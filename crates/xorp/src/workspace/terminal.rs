@@ -239,8 +239,13 @@ impl Workspace {
     ) {
         // tmux is sized only while the panel shows; a hidden one sizes it
         // once shown.
-        if let Some(size) = self.content_size.filter(|_| self.terminal_shown()) {
-            node.update(cx, |node, _| node.set_client_size(size));
+        if let Some(size) = self.content_size {
+            if self.terminal_shown() {
+                node.update(cx, |node, _| node.set_client_size(size));
+            } else {
+                // Not sent: its attach starts at the last size, not 80x24.
+                node.update(cx, |node, _| node.seed_client_size(size));
+            }
         }
         let events = cx.subscribe_in(&node, window, Self::on_node_event);
         // Panes appear on their first output without an event: follow the
@@ -641,6 +646,12 @@ impl Workspace {
     pub(super) fn set_content_size(&mut self, size: TermSize, cx: &mut Context<Self>) {
         let changed = self.content_size != Some(size);
         self.content_size = Some(size);
+        // Mid dock-drag: held back, sent once on release (over SSH, a
+        // resize per cell crossed is a lot of traffic).
+        if self.dock_drag.is_some() {
+            self.resize_pending |= changed;
+            return;
+        }
         if !self.terminal_shown() || !(changed || self.resize_pending) {
             return;
         }
@@ -1470,6 +1481,7 @@ impl Workspace {
         );
         let bar_bg = self.theme.ansi[0].opacity(0.6).blend(self.theme.background);
         let strip = div()
+            .debug_selector(|| "terminal-strip".into())
             .flex_none()
             .h(px(TAB_BAR_HEIGHT))
             .w_full()
