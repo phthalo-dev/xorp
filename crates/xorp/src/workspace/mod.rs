@@ -196,9 +196,9 @@ mod terminal;
 
 use docks::{DockDrag, PanelMenuState};
 use guests::GuestFetch;
-#[cfg(test)]
-use overview::NO_SERVER_TEXT;
 use overview::Overviews;
+#[cfg(test)]
+use overview::{NO_SERVER_TEXT, SELECTION_SAVE_DELAY};
 use server_admin::RetrustPrompt;
 use terminal::{DividerDrag, NodeEntry, PickerState, SessionMenuState};
 
@@ -289,6 +289,11 @@ pub struct Workspace {
     /// The saved selection, until its row exists (the first server stands
     /// in meanwhile) or the user selects another.
     pending_selection: Option<RowKey>,
+    /// The selection's save, waiting for the selection to settle.
+    _selection_save: Option<Task<()>>,
+    /// Tests: how many times the layout was written.
+    #[cfg(test)]
+    layout_saves: std::cell::Cell<usize>,
     /// The window is on screen (GPUI's visibility): an overview polls only
     /// while shown and this holds.
     window_visible: bool,
@@ -434,6 +439,9 @@ impl Workspace {
             nodes: Vec::new(),
             overviews: Overviews::new(),
             pending_selection: saved.layout.selection.clone(),
+            _selection_save: None,
+            #[cfg(test)]
+            layout_saves: Default::default(),
             window_visible: true,
             _visibility: None,
             order: Vec::new(),

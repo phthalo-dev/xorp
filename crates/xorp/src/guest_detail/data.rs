@@ -1,4 +1,4 @@
-//! One guest detail tab's data: status, addresses, config and snapshots,
+//! One guest overview's data: status, addresses, config and snapshots,
 //! fetched only while the tab is visible.
 //!
 //! Each tab owns a [`DetailData`]. While the tab is visible it runs one
@@ -27,7 +27,7 @@ pub const STATUS_EVERY: Duration = Duration::from_secs(5);
 /// How often a visible tab asks for a running guest's addresses.
 pub const ADDRS_EVERY: Duration = Duration::from_secs(10);
 
-/// One kind of request a detail tab makes.
+/// One kind of request a overview makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DetailKind {
     /// `status/current`, every [`STATUS_EVERY`].
@@ -196,7 +196,7 @@ impl Fetched {
     }
 }
 
-/// One guest detail tab's data. Created hidden; the tab calls
+/// One guest overview's data. Created hidden; the tab calls
 /// [`set_visible`](Self::set_visible) as it is shown and hidden.
 ///
 /// The fields are for reading; change them only through the methods.

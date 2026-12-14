@@ -105,7 +105,7 @@ impl Workspace {
                     server,
                     vmid: *vmid,
                 };
-                self.select_row(&key, window, cx);
+                self.select_who_guest(key, window, cx);
             }
         }
     }

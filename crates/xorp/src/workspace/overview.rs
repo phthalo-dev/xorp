@@ -20,6 +20,9 @@ use crate::sidebar::find_row_in;
 
 /// The placeholder's line under the row's name.
 pub(super) const PLACEHOLDER_TEXT: &str = "Overview coming soon";
+/// How long the selection must stay put before it is saved: holding an
+/// arrow key writes the settings file once, not once per row.
+pub(super) const SELECTION_SAVE_DELAY: Duration = Duration::from_millis(500);
 /// The centre's line with no server configured.
 pub(super) const NO_SERVER_TEXT: &str = "Add a Proxmox server to see overviews";
 
@@ -119,11 +122,24 @@ impl Workspace {
     /// Shows `key`'s overview in the centre, making it the first time
     /// (reused after). Only it polls. Focus stays where it is, unless it
     /// was in the centre: then it moves into the new overview. The
-    /// selection is saved. A row of a server that isn't configured shows
-    /// nothing.
+    /// selection is saved once it settles ([`SELECTION_SAVE_DELAY`]). A row
+    /// of a server that isn't configured shows nothing.
     pub(super) fn select(
         &mut self,
         key: Option<RowKey>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let centre_focused = self.centre_focus.contains_focused(window, cx);
+        self.show_row(key, centre_focused, window, cx);
+    }
+
+    /// [`Self::select`], told whether the centre held focus (asked before
+    /// an overview holding it was dropped).
+    fn show_row(
+        &mut self,
+        key: Option<RowKey>,
+        centre_focused: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -142,13 +158,16 @@ impl Workspace {
             };
             self.overviews.cache.insert(key.clone(), overview);
         }
-        if self.overviews.shown() == key.as_ref() {
+        // Unchanged, and still cached: nothing to redo.
+        let cached = key
+            .as_ref()
+            .is_none_or(|k| self.overviews.cache.contains_key(k));
+        if self.overviews.shown() == key.as_ref() && cached {
             return;
         }
-        let centre_focused = self.centre_focus.contains_focused(window, cx);
         self.overviews.set_shown(key);
         self.sync_overview_visibility(cx);
-        self.save_layout(cx);
+        self.save_selection_later(cx);
         self.update_title(window, cx);
         if centre_focused {
             self.zone = Zone::Centre;
@@ -159,6 +178,18 @@ impl Workspace {
             self.last_target = Some(self.centre_target(cx));
         }
         cx.notify();
+    }
+
+    /// Saves the layout (with the selection) once the selection has stayed
+    /// put for [`SELECTION_SAVE_DELAY`]; each change restarts the wait.
+    fn save_selection_later(&mut self, cx: &mut Context<Self>) {
+        self._selection_save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SELECTION_SAVE_DELAY).await;
+            let _ = this.update(cx, |ws, cx| {
+                ws._selection_save = None;
+                ws.save_layout(cx);
+            });
+        }));
     }
 
     /// Selects `key` in the sidebar (opening its ancestors) and shows its
@@ -176,6 +207,20 @@ impl Workspace {
             self.select(Some(key.clone()), window, cx);
         }
         found
+    }
+
+    /// A guest clicked in a who list: its row, or, while the tree doesn't
+    /// have it yet, its overview at once and the row once it is there.
+    pub(super) fn select_who_guest(
+        &mut self,
+        key: RowKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.select_row(&key, window, cx) {
+            self.pending_selection = Some(key.clone());
+            self.select(Some(key), window, cx);
+        }
     }
 
     /// ⌘I and Open details: selects `key` and focuses its overview.
@@ -204,22 +249,35 @@ impl Workspace {
     }
 
     /// The saved selection once its row exists (until then the first
-    /// server stands in), once.
+    /// server stands in), once. Forgotten if its server is gone, or its
+    /// server's resources came without it.
     pub(super) fn apply_pending_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.pending_selection.clone() else {
             return;
         };
-        if self.servers.read(cx).state(key.server()).is_none() {
+        let loaded = match self.servers.read(cx).state(key.server()) {
+            None => {
+                self.pending_selection = None;
+                return;
+            }
+            Some(state) => state.resources_seq() > 0,
+        };
+        if !self.select_row(&key, window, cx) && loaded {
             self.pending_selection = None;
-            return;
         }
-        self.select_row(&key, window, cx);
     }
 
     /// With nothing shown (or a row of a server gone), the first server's
     /// row; with no server, nothing.
     pub(super) fn ensure_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let servers = self.servers.read(cx);
+        if self
+            .pending_selection
+            .as_ref()
+            .is_some_and(|k| servers.state(k.server()).is_none())
+        {
+            self.pending_selection = None;
+        }
         let ok = self
             .overviews
             .shown()
@@ -238,54 +296,59 @@ impl Workspace {
         }
     }
 
-    /// Drops server `server`'s overviews, hidden first so none polls on.
-    pub(super) fn drop_server_overviews(&mut self, server: &str, cx: &mut Context<Self>) {
-        let shown = self.overviews.shown().cloned();
-        let gone: Vec<RowKey> = self
-            .overviews
-            .cache
-            .keys()
-            .filter(|k| k.server() == server && Some(*k) != shown.as_ref())
-            .cloned()
-            .collect();
-        for key in gone {
-            if let Some(overview) = self.overviews.cache.remove(&key) {
-                overview.set_visible(false, cx);
-            }
-        }
-        if let Some(key) = shown.filter(|k| k.server() == server)
-            && let Some(overview) = self.overviews.cache.remove(&key)
-        {
-            overview.set_visible(false, cx);
-            self.overviews.set_shown(None);
-        }
-    }
-
-    /// Server `server` was reset (removed, or moved to another endpoint):
-    /// its overviews go. The row shown, if its, is made again if the server
-    /// is still there, else the selection moves to `next` (else the first
-    /// server, else none).
-    pub(super) fn server_reset(
+    /// Server `server` was removed: its overviews go, hidden first so none
+    /// polls on. The row shown, if its, gives way to `next` (else the first
+    /// server, else none), with the same title and focus steps as any
+    /// selection: focus held in the centre moves to the new overview. A
+    /// pending selection of its is forgotten. Nothing if it is still
+    /// configured (a reset keeps its overviews: their data refetches, and
+    /// unsaved Config edits are rebased, not lost).
+    pub(super) fn server_removed(
         &mut self,
         server: &str,
         next: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let shown = self.overviews.shown().cloned();
-        self.drop_server_overviews(server, cx);
-        let Some(shown) = shown.filter(|k| k.server() == server) else {
-            return;
-        };
         if self.servers.read(cx).state(server).is_some() {
-            self.select(Some(shown), window, cx);
             return;
         }
-        match next.filter(|id| self.servers.read(cx).state(id).is_some()) {
-            Some(id) => {
-                self.select_row(&RowKey::Server(id), window, cx);
+        if self
+            .pending_selection
+            .as_ref()
+            .is_some_and(|k| k.server() == server)
+        {
+            self.pending_selection = None;
+        }
+        // Asked while the overview holding it is still there.
+        let centre_focused = self.centre_focus.contains_focused(window, cx);
+        if self.overviews.shown().is_some_and(|k| k.server() == server) {
+            let next = next
+                .filter(|id| self.servers.read(cx).state(id).is_some())
+                .or_else(|| {
+                    self.servers
+                        .read(cx)
+                        .iter()
+                        .next()
+                        .map(|s| s.config.id.clone())
+                })
+                .map(RowKey::Server);
+            if let Some(key) = &next {
+                self.sidebar.update(cx, |s, cx| s.select_key(key, cx));
             }
-            None => self.ensure_selection(window, cx),
+            self.show_row(next, centre_focused, window, cx);
+        }
+        let gone: Vec<RowKey> = self
+            .overviews
+            .cache
+            .keys()
+            .filter(|k| k.server() == server)
+            .cloned()
+            .collect();
+        for key in gone {
+            if let Some(overview) = self.overviews.cache.remove(&key) {
+                overview.set_visible(false, cx);
+            }
         }
     }
 
@@ -310,8 +373,9 @@ impl Workspace {
         (self.overview_label(key, cx), PLACEHOLDER_TEXT)
     }
 
-    /// The window's title: the place focus goes to's tab or overview.
-    pub(super) fn update_title(&self, window: &mut Window, cx: &App) {
+    /// The window's title: the tab or overview of the place focus goes
+    /// to, else the other's, else the app's name.
+    pub(super) fn title(&self, cx: &App) -> String {
         let terminal = || self.active_key().map(|key| self.label(&key, cx));
         let overview = || {
             self.overviews
@@ -322,7 +386,11 @@ impl Workspace {
             Zone::Terminal => terminal().or_else(overview),
             Zone::Centre => overview().or_else(terminal),
         };
-        window.set_window_title(title.as_deref().unwrap_or(APP_TITLE));
+        title.unwrap_or_else(|| APP_TITLE.to_owned())
+    }
+
+    pub(super) fn update_title(&self, window: &mut Window, cx: &App) {
+        window.set_window_title(&self.title(cx));
     }
 
     /// The centre's focus target: the shown overview's own focus, else the

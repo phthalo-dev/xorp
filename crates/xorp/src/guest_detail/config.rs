@@ -1,4 +1,4 @@
-//! A guest detail tab's Config section.
+//! A guest overview's Config section.
 //!
 //! [`ConfigForm`] is the pure model: the named fields (name or hostname,
 //! cores, memory in MiB, start at boot, description), then every other
@@ -504,7 +504,7 @@ impl Notice {
 /// The fields with a text input, in [`Field`] order.
 const TEXT_FIELDS: [Field; 4] = [Field::Name, Field::Cores, Field::Memory, Field::Description];
 
-/// A detail tab's Config section.
+/// A overview's Config section.
 pub struct ConfigSection {
     data: Entity<DetailData>,
     servers: Entity<Servers>,

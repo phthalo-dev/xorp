@@ -248,6 +248,8 @@ impl Workspace {
         let Some(path) = &self.settings_path else {
             return;
         };
+        #[cfg(test)]
+        self.layout_saves.set(self.layout_saves.get() + 1);
         let mut settings = match settings::Settings::load(path) {
             Ok(s) => s,
             Err(e) => {

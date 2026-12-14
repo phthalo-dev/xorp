@@ -2,12 +2,12 @@
 //! tab that shows them is visible.
 //!
 //! [`HistoryClock`] is the pure schedule: which (source, range) pairs are
-//! due. [`NodeData`] is a node detail tab's data: the node's and its active
+//! due. [`NodeData`] is a node overview's data: the node's and its active
 //! storage pools' history, each pool's content, and network counter samples
 //! for per-guest rates. [`GuestHistory`] is one guest's history, for the
-//! Charts section of a guest tab.
+//! Charts section of a guest overview.
 //!
-//! Like the guest detail tab (`guest_detail::data`), each entity runs a 1 s
+//! Like the guest overview (`guest_detail::data`), each entity runs a 1 s
 //! timer only while visible; hiding drops the timer, so a hidden tab sends
 //! nothing. Answers are kept only if the server still points where it did
 //! when they were sent, and only for the node they were asked of. An answer
@@ -45,7 +45,7 @@ pub fn history_interval(tf: Timeframe) -> Duration {
     }
 }
 
-/// Where a series comes from. The node is the owner's (a node tab's node,
+/// Where a series comes from. The node is the owner's (a node overview's node,
 /// or the node a guest runs on).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistorySource {
@@ -385,7 +385,7 @@ pub enum NodeDataEvent {
     Changed,
 }
 
-/// One node detail tab's data. Created hidden; the tab calls
+/// One node overview's data. Created hidden; the tab calls
 /// [`set_visible`](Self::set_visible) as it is shown and hidden.
 ///
 /// The fields are for reading; change them only through the methods.
@@ -743,9 +743,9 @@ pub enum GuestHistoryEvent {
     Changed,
 }
 
-/// One guest's history, for the Charts section of a guest tab: a single
+/// One guest's history, for the Charts section of a guest overview: a single
 /// [`HistorySource::Guest`] on the same [`HistoryClock`] schedule as a
-/// node tab. Created hidden; the guest tab makes it visible only while the
+/// node overview. Created hidden; the guest overview makes it visible only while the
 /// tab is visible **and** its Charts section is selected.
 ///
 /// The fields are for reading; change them only through the methods.
@@ -810,7 +810,7 @@ impl GuestHistory {
         history
     }
 
-    /// Shows or hides the series (the guest tab visible and its Charts
+    /// Shows or hides the series (the guest overview visible and its Charts
     /// section selected). Hidden, it sends nothing.
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if visible == self.visible {
@@ -1404,7 +1404,7 @@ mod tests {
         count
     }
 
-    /// Review Focus #4: a hidden node tab sends nothing over an hour.
+    /// Review Focus #4: a hidden node overview sends nothing over an hour.
     #[test]
     fn hidden_node_tab_never_fetches() {
         let mut cx = TestAppContext::single();

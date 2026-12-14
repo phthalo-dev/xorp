@@ -1206,6 +1206,8 @@ mod workspace_tests {
             "focus stays in Resources"
         );
         assert_eq!(saved_details(&env), vec![], "overviews aren't sessions");
+        vcx.executor().advance_clock(SELECTION_SAVE_DELAY);
+        vcx.run_until_parked();
         assert_eq!(
             saved_layout(&env).selection,
             Some(guest_key(101)),
@@ -1279,10 +1281,38 @@ mod workspace_tests {
         assert!(again.read_with(&vcx, |d, _| d.visible));
     }
 
-    /// Review Focus #2: an unsaved Config edit survives selecting another
-    /// row and coming back, and nothing is sent to the server.
-    #[test]
-    fn unsaved_config_survives_selection_change() {
+    /// GETs of `/config` the canned server has seen.
+    fn config_gets(server: &proxmox_api::test_support::HttpServer) -> usize {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.method == "GET" && r.target.ends_with("/config"))
+            .count()
+    }
+
+    /// Every request the canned server saw that isn't a GET.
+    fn writes(server: &proxmox_api::test_support::HttpServer) -> Vec<String> {
+        server
+            .requests()
+            .iter()
+            .filter(|r| r.method != "GET")
+            .map(|r| format!("{} {}", r.method, r.target))
+            .collect()
+    }
+
+    type ConfigSection = crate::guest_detail::config::ConfigSection;
+
+    /// Server s1 on a canned server at 127.0.0.1 with VMs 101 "web"
+    /// (running) and 102: guest 101's overview shown on Config, its form
+    /// loaded and Cores edited to 4, unsaved.
+    fn edited_config(
+        cx: &mut TestAppContext,
+    ) -> (
+        Env,
+        proxmox_api::test_support::HttpServer,
+        Entity<GuestDetail>,
+        Entity<ConfigSection>,
+    ) {
         use crate::guest_detail::Section;
         use crate::guest_detail::config::Field;
         use proxmox_api::test_support::{ok, reply, self_signed, serve_http};
@@ -1316,9 +1346,8 @@ mod workspace_tests {
         config.record_trust(proxmox_api::tls::Fingerprint::of_der(&leaf.cert), false);
         let mut settings = Settings::default();
         settings.upsert_server(config);
-        let mut cx = TestAppContext::single();
-        let env = open(settings, &mut cx);
-        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+        let env = open(settings, cx);
+        servers(&env, cx).update(cx, |s, cx| {
             s.set_client_for_test("s1", cx);
             s.set_resources_for_test(
                 "s1",
@@ -1329,36 +1358,179 @@ mod workspace_tests {
                 cx,
             );
         });
-        show_guest(&env, 101, &mut cx);
-        let detail = view(&env, 101, &mut cx);
-        detail.update(&mut cx, |v, cx| v.show_section(Section::Config, cx));
+        show_guest(&env, 101, cx);
+        let detail = view(&env, 101, cx);
+        detail.update(cx, |v, cx| v.show_section(Section::Config, cx));
         let section = detail
-            .read_with(&cx, |v, _| v.config().cloned())
+            .read_with(cx, |v, _| v.config().cloned())
             .expect("the Config section");
-        wait_until(&mut cx, "the config", |cx| {
+        wait_until(cx, "the config", |cx| {
             section.read_with(cx, |s, _| s.form().is_some())
         });
-        section.update(&mut cx, |s, cx| {
+        section.update(cx, |s, cx| {
             s.edit_form(|f| f.set_value(Field::Cores, "4"), cx)
         });
+        (env, server, detail, section)
+    }
 
+    fn cores(section: &Entity<ConfigSection>, cx: &TestAppContext) -> String {
+        use crate::guest_detail::config::Field;
+        section.read_with(cx, |s, _| s.form().unwrap().value(Field::Cores).to_owned())
+    }
+
+    fn stop_canned(
+        env: &Env,
+        server: proxmox_api::test_support::HttpServer,
+        cx: &mut TestAppContext,
+    ) {
+        servers(env, cx).update(cx, |s, cx| s.remove("s1", cx));
+        cx.run_until_parked();
+        crate::runtime::tokio().block_on(server.stop());
+    }
+
+    /// Review Focus #2: an unsaved Config edit survives selecting another
+    /// row and coming back, and nothing is sent to the server.
+    #[test]
+    fn unsaved_config_survives_selection_change() {
+        use crate::guest_detail::Section;
+
+        let mut cx = TestAppContext::single();
+        let (env, server, detail, section) = edited_config(&mut cx);
         show_guest(&env, 102, &mut cx);
         show_guest(&env, 101, &mut cx);
         let back = view(&env, 101, &mut cx);
         assert_eq!(back, detail, "the same overview");
         assert_eq!(back.read_with(&cx, |v, _| v.section()), Section::Config);
-        let cores = section.read_with(&cx, |s, _| s.form().unwrap().value(Field::Cores).to_owned());
-        assert_eq!(cores, "4", "the edit is still there");
-        let writes: Vec<String> = server
-            .requests()
-            .iter()
-            .filter(|r| r.method != "GET")
-            .map(|r| format!("{} {}", r.method, r.target))
-            .collect();
-        assert_eq!(writes, Vec::<String>::new(), "nothing sent");
-        servers(&env, &mut cx).update(&mut cx, |s, cx| s.remove("s1", cx));
+        assert_eq!(cores(&section, &cx), "4", "the edit is still there");
+        // A sentinel: once ⌘⇧R's config GET has arrived, anything sent
+        // before it has too.
+        let gets = config_gets(&server);
+        back.update(&mut cx, |v, cx| v.refresh(cx));
+        wait_until(&mut cx, "the sentinel GET", |_| config_gets(&server) > gets);
+        assert_eq!(writes(&server), Vec::<String>::new(), "nothing sent");
+        assert_eq!(cores(&section, &cx), "4");
+        stop_canned(&env, server, &mut cx);
+    }
+
+    /// Ruling G: a server reset (Edit… to another endpoint) keeps its
+    /// overviews; the guest's data fetches again and the unsaved edit is
+    /// rebased, not lost, and nothing is sent.
+    #[test]
+    fn unsaved_config_survives_reset() {
+        let mut cx = TestAppContext::single();
+        let (env, server, detail, section) = edited_config(&mut cx);
+        let gets = config_gets(&server);
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.emit_for_test(ServersEvent::Reset("s1".into()), cx)
+        });
         cx.run_until_parked();
-        crate::runtime::tokio().block_on(server.stop());
+        assert_eq!(view(&env, 101, &mut cx), detail, "kept");
+        assert_eq!(shown(&env, &mut cx), Some(guest_key(101)));
+        detail.update(&mut cx, |v, cx| v.refresh(cx));
+        wait_until(&mut cx, "the config again", |_| config_gets(&server) > gets);
+        cx.run_until_parked();
+        assert_eq!(cores(&section, &cx), "4", "the edit is still there");
+        assert_eq!(writes(&server), Vec::<String>::new(), "nothing sent");
+        stop_canned(&env, server, &mut cx);
+    }
+
+    /// Several selections within [`SELECTION_SAVE_DELAY`] write the
+    /// settings once, with the last one; a dock action still saves at once.
+    #[test]
+    fn selection_save_is_debounced() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        cx.executor().advance_clock(SELECTION_SAVE_DELAY);
+        cx.run_until_parked();
+        let saves = |cx: &mut TestAppContext| env.ws.read_with(cx, |ws, _| ws.layout_saves.get());
+        let before = saves(&mut cx);
+        select(&env, node_row(), &mut cx);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        show_guest(&env, 101, &mut cx);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        show_guest(&env, 102, &mut cx);
+        cx.executor().advance_clock(Duration::from_millis(400));
+        cx.run_until_parked();
+        assert_eq!(saves(&mut cx), before, "still settling");
+        assert_ne!(saved_layout(&env).selection, Some(guest_key(102)));
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(saves(&mut cx), before + 1, "one write");
+        assert_eq!(saved_layout(&env).selection, Some(guest_key(102)));
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.simulate_keystrokes("cmd-b");
+        assert_eq!(saves(&mut vcx), before + 2, "a dock action: at once");
+    }
+
+    /// A saved selection whose row isn't in its server's first resources
+    /// answer is forgotten; the first server stays shown.
+    #[test]
+    fn pending_selection_forgotten_without_its_row() {
+        let mut settings = with_lab(&[]);
+        settings.layout.selection = Some(guest_key(999));
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        assert!(
+            env.ws
+                .read_with(&cx, |ws, _| ws.pending_selection.is_some())
+        );
+        set_lab(&env, &mut cx);
+        assert!(
+            env.ws
+                .read_with(&cx, |ws, _| ws.pending_selection.is_none())
+        );
+        assert_eq!(shown(&env, &mut cx), Some(server_key("s1")));
+    }
+
+    /// A guest clicked in a who list before the tree has its row shows at
+    /// once; the sidebar selects the row when it arrives.
+    #[test]
+    fn who_guest_not_yet_in_tree_shows_then_selects() {
+        use proxmox_api::GuestKind::Lxc;
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        focus_overview(&env, node_row(), &mut cx);
+        node_view(&env, "pve1", &mut cx).update(&mut cx, |_, cx| {
+            cx.emit(NodeDetailEvent::OpenGuest { vmid: 105 })
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&env, &mut cx), Some(guest_key(105)));
+        assert_eq!(sidebar_selected(&env, &mut cx), Some(node_row()));
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            let mut resources = s.state("s1").unwrap().resources.clone();
+            resources.push(guest_row(Lxc, 105, "new", "running"));
+            s.set_resources_for_test("s1", resources, cx);
+            s.emit_for_test(ServersEvent::Changed("s1".into()), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(sidebar_selected(&env, &mut cx), Some(guest_key(105)));
+        assert_eq!(shown(&env, &mut cx), Some(guest_key(105)));
+    }
+
+    /// Removing the server whose overview holds focus moves focus to the
+    /// next server's overview, and the title with it.
+    #[test]
+    fn removal_moves_focus_and_title() {
+        let mut settings = with_lab(&[]);
+        let mut other = lab();
+        other.id = "s2".into();
+        other.label = "Other".into();
+        settings.upsert_server(other);
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        set_lab(&env, &mut cx);
+        focus_overview(&env, guest_key(101), &mut cx);
+        env.window
+            .update(&mut cx, |ws, window, cx| ws.remove_server("s1", window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown(&env, &mut cx), Some(server_key("s2")));
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let centre = env.ws.read_with(&vcx, |ws, _| ws.centre_focus.clone());
+        assert!(overview_focused(&env, |_| centre.clone(), &mut vcx));
+        assert_eq!(env.ws.read_with(&vcx, |ws, cx| ws.title(cx)), "Other");
     }
 
     /// ⌘I selects the row and focuses its overview; on a node or a server
@@ -1574,6 +1746,8 @@ mod workspace_tests {
         select(&env, node_row(), &mut cx);
         set_lab(&env, &mut cx);
         assert_eq!(shown(&env, &mut cx), Some(node_row()));
+        cx.executor().advance_clock(SELECTION_SAVE_DELAY);
+        cx.run_until_parked();
         assert_eq!(saved_layout(&env).selection, Some(node_row()));
     }
 

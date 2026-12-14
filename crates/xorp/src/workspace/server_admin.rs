@@ -71,10 +71,11 @@ impl Workspace {
             ServersEvent::ActionStarted { server, vmid, upid } => {
                 start_begun(&mut self.start_waits, server, *vmid, upid)
             }
-            // Its overviews show another server's data, or none: they go.
+            // A reset keeps its overviews (their data refetches, unsaved
+            // Config edits are rebased); a removal drops them.
             ServersEvent::Reset(server) => {
                 forget_waits(&mut self.start_waits, server);
-                self.server_reset(server, None, window, cx);
+                self.server_removed(server, None, window, cx);
             }
             ServersEvent::Changed(server) => {
                 let fine = servers.read(cx).state(server).is_none_or(|s| {
@@ -327,7 +328,7 @@ impl Workspace {
         };
         self.servers.update(cx, |s, cx| s.remove(server, cx));
         // Its overviews go, none left polling.
-        self.server_reset(server, next, window, cx);
+        self.server_removed(server, next, window, cx);
         if self.has_tabs() {
             // Converted nodes are labelled by their host now.
             self.rebuild(Some, window, cx);
