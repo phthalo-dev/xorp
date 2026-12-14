@@ -59,6 +59,49 @@ impl PtyChannel {
     pub fn resize(&self, size: TermSize) {
         let _ = self.commands.send(Command::Resize(size));
     }
+
+    /// A channel with no SSH behind it, for tests: the other end
+    /// ([`FakePty`]) reads what is written and feeds output.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn fake() -> (PtyChannel, FakePty) {
+        let (events_tx, events) = async_channel::unbounded();
+        let (commands, commands_rx) = mpsc::unbounded_channel();
+        (
+            PtyChannel { events, commands },
+            FakePty {
+                events: events_tx,
+                commands: commands_rx,
+            },
+        )
+    }
+}
+
+/// The far end of [`PtyChannel::fake`].
+#[cfg(feature = "test-util")]
+#[doc(hidden)]
+pub struct FakePty {
+    events: async_channel::Sender<PtyEvent>,
+    commands: mpsc::UnboundedReceiver<Command>,
+}
+
+#[cfg(feature = "test-util")]
+impl FakePty {
+    /// Everything written since the last call, in order (resizes dropped).
+    pub fn written(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        while let Ok(command) = self.commands.try_recv() {
+            if let Command::Write(bytes) = command {
+                out.extend(bytes);
+            }
+        }
+        out
+    }
+
+    /// Output from the remote side.
+    pub fn output(&self, data: &[u8]) {
+        let _ = self.events.try_send(PtyEvent::Data(data.to_vec()));
+    }
 }
 
 /// Open a session channel. With `pty` a PTY of that size is requested;

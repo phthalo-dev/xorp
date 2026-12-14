@@ -1,4 +1,4 @@
-//! A guest's detail tab: its data layer ([`data`]) and its view ([`view`]).
+//! A guest's overview: its data layer ([`data`]) and its view ([`view`]).
 
 pub mod charts;
 pub mod config;

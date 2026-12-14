@@ -11,6 +11,8 @@ use proxmox_api::Endpoint;
 use proxmox_api::tls::{CertTrust, Fingerprint};
 use serde::{Deserialize, Serialize};
 
+use crate::dock::PanelId;
+use crate::tree::RowKey;
 use crate::tree_shell::host_key;
 
 /// Most recent hosts kept.
@@ -139,10 +141,12 @@ pub enum OpenNode {
     /// An SSH session to a guest. Its fields are disjoint from `Tree`'s and
     /// `Detail`'s, so untagged matching can't confuse them.
     Guest { server: String, guest: u32 },
-    /// A guest's detail tab.
+    /// An M5 guest detail tab. Still read, so an M5 file loads, but never
+    /// restored (the overview of the selected row replaced detail tabs),
+    /// and dropped by the next save.
     Detail { server: String, detail: u32 },
-    /// A node's detail tab. `node_detail` (the node's name) is disjoint
-    /// from every other variant's fields.
+    /// An M5 node detail tab, like `Detail`. `node_detail` (the node's
+    /// name) is disjoint from every other variant's fields.
     NodeDetail { server: String, node_detail: String },
 }
 
@@ -177,39 +181,125 @@ impl Default for SidebarSettings {
     }
 }
 
-/// The expanded tasks panel's default height: its strip and about ten
-/// rows.
-pub const TASKS_HEIGHT: u32 = 260;
-/// The heights a saved (hand-edited) value is clamped to.
-pub const TASKS_MIN_HEIGHT: u32 = 120;
-pub const TASKS_MAX_HEIGHT: u32 = 600;
-
+/// One dock as saved. A panel this build doesn't know is skipped.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct DockSettings {
+    #[serde(deserialize_with = "de_panels")]
+    pub panels: Vec<PanelId>,
+    #[serde(deserialize_with = "de_active")]
+    pub active: Option<PanelId>,
+    /// Logical pixels; `None`: the default.
+    pub size: Option<u32>,
+    pub visible: bool,
+}
+
+/// The dock layout as saved. Repaired by [`crate::dock::DockLayout::from_settings`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutSettings {
+    pub left: DockSettings,
+    pub right: DockSettings,
+    pub bottom: DockSettings,
+    pub bottom_maximized: bool,
+    /// The selected tree row, restored on launch.
+    pub selection: Option<RowKey>,
+}
+
+impl Default for LayoutSettings {
+    /// Left: Resources, shown. Right: empty, hidden. Bottom: Terminal and
+    /// Tasks, Terminal active, shown.
+    fn default() -> Self {
+        LayoutSettings {
+            left: DockSettings {
+                panels: vec![PanelId::Resources],
+                active: Some(PanelId::Resources),
+                size: Some(SIDEBAR_WIDTH),
+                visible: true,
+            },
+            right: DockSettings::default(),
+            bottom: DockSettings {
+                panels: vec![PanelId::Terminal, PanelId::Tasks],
+                active: Some(PanelId::Terminal),
+                size: None,
+                visible: true,
+            },
+            bottom_maximized: false,
+            selection: None,
+        }
+    }
+}
+
+impl LayoutSettings {
+    /// The layout of a file from before docks: the old sidebar is the left
+    /// dock.
+    fn from_sidebar(sidebar: &SidebarSettings) -> LayoutSettings {
+        let mut layout = LayoutSettings::default();
+        layout.left.visible = sidebar.visible;
+        layout.left.size = Some(sidebar.clamped_width());
+        layout
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "SettingsWire")]
 pub struct Settings {
     /// Most recent first.
     pub recent_hosts: Vec<String>,
     /// The open nodes, in tab order, reopened on launch. Kept on quit; a node
     /// closed by the user leaves it. Files from before it existed load with
     /// none. A malformed entry is skipped, not the whole file.
-    #[serde(deserialize_with = "de_open_nodes")]
     pub open_nodes: Vec<OpenNode>,
     /// Configured Proxmox servers. Files from before M3 load with none.
     pub servers: Vec<ServerConfig>,
-    /// Files from before M3 load with the default: shown.
-    pub sidebar: SidebarSettings,
-    /// The tasks panel shows its list, not just its strip (⌘J). Files from
-    /// before it existed load collapsed.
-    pub tasks_expanded: bool,
-    /// The expanded tasks panel's height in logical pixels; only ever
-    /// hand-edited. `None`: [`TASKS_HEIGHT`].
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tasks_height: Option<u32>,
+    /// The dock layout. A file from before docks has none: it is built from
+    /// that file's `sidebar`, as is one that doesn't parse (logged; the
+    /// rest of the file still loads). Its `tasks_expanded` and
+    /// `tasks_height` are dropped.
+    pub layout: LayoutSettings,
     /// Set by [`Settings::load_or_default`] when the file existed but could
     /// not be read or parsed: these are then stand-in defaults, and
     /// [`Settings::save`] refuses so they never overwrite the user's file.
     #[serde(skip)]
     load_failed: bool,
+}
+
+/// What a settings file holds. `layout` is optional here so that a file
+/// without it can be migrated from `sidebar`, which is read only for that.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SettingsWire {
+    recent_hosts: Vec<String>,
+    #[serde(deserialize_with = "de_open_nodes")]
+    open_nodes: Vec<OpenNode>,
+    servers: Vec<ServerConfig>,
+    /// Parsed on its own: a malformed one costs only the layout.
+    layout: Option<serde_json::Value>,
+    sidebar: SidebarSettings,
+}
+
+impl From<SettingsWire> for Settings {
+    fn from(w: SettingsWire) -> Settings {
+        // The layout is cosmetic: one that doesn't parse is logged and
+        // replaced, never the reason the servers don't load.
+        let layout = w
+            .layout
+            .and_then(|v| match LayoutSettings::deserialize(&v) {
+                Ok(layout) => Some(layout),
+                Err(e) => {
+                    eprintln!("xorp: using the default layout, not the one in settings ({v}): {e}");
+                    None
+                }
+            })
+            .unwrap_or_else(|| LayoutSettings::from_sidebar(&w.sidebar));
+        Settings {
+            recent_hosts: w.recent_hosts,
+            open_nodes: w.open_nodes,
+            servers: w.servers,
+            layout,
+            load_failed: false,
+        }
+    }
 }
 
 /// The open nodes, each entry on its own: one that isn't a node (a
@@ -227,6 +317,25 @@ fn de_open_nodes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<OpenNode>
             }
         })
         .collect())
+}
+
+/// A dock's panels, each on its own: one this build doesn't know (a later
+/// build's) is logged and skipped.
+fn de_panels<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<PanelId>, D::Error> {
+    let entries = Vec::<serde_json::Value>::deserialize(d)?;
+    Ok(entries.iter().filter_map(panel).collect())
+}
+
+/// A dock's active panel; one this build doesn't know is none.
+fn de_active<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<PanelId>, D::Error> {
+    let entry = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(entry.as_ref().and_then(panel))
+}
+
+fn panel(entry: &serde_json::Value) -> Option<PanelId> {
+    PanelId::deserialize(entry)
+        .map_err(|e| eprintln!("xorp: skipping a panel in settings ({entry}): {e}"))
+        .ok()
 }
 
 /// `~/Library/Application Support/Xorp/settings.json` on macOS.
@@ -298,14 +407,6 @@ impl Settings {
         let tmp = PathBuf::from(tmp);
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, path)
-    }
-
-    /// The expanded tasks panel's height, within
-    /// [`TASKS_MIN_HEIGHT`]..=[`TASKS_MAX_HEIGHT`].
-    pub fn tasks_panel_height(&self) -> u32 {
-        self.tasks_height
-            .unwrap_or(TASKS_HEIGHT)
-            .clamp(TASKS_MIN_HEIGHT, TASKS_MAX_HEIGHT)
     }
 
     /// Move `host` to the front, dropping any duplicate; keep `MAX_RECENT`.
@@ -514,7 +615,17 @@ mod tests {
         s.save(&path).unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved, m3);
+        // The saved file carries `layout` (migrated from `sidebar`) in place
+        // of `sidebar` and `tasks_expanded`; the rest is unchanged.
+        let mut expected = m3.clone();
+        let o = expected.as_object_mut().unwrap();
+        o.remove("sidebar");
+        o.remove("tasks_expanded");
+        o.insert(
+            "layout".into(),
+            serde_json::to_value(LayoutSettings::default()).unwrap(),
+        );
+        assert_eq!(saved, expected);
     }
 
     #[test]
@@ -588,9 +699,8 @@ mod tests {
             ]
         );
         assert_eq!(s.recent_hosts, vec!["pve1".to_owned()]);
-        assert!(!s.sidebar.visible);
-        assert_eq!(s.sidebar.width, 300);
-        assert!(s.tasks_expanded);
+        assert!(!s.layout.left.visible);
+        assert_eq!(s.layout.left.size, Some(300));
 
         let entry: OpenNode =
             serde_json::from_str(r#"{"server":"a","node_detail":"pve1"}"#).unwrap();
@@ -698,23 +808,20 @@ mod tests {
             ]
         );
         assert!(s.servers.is_empty());
-        assert_eq!(s.sidebar, SidebarSettings::default());
-        assert!(s.sidebar.visible);
+        assert_eq!(s.layout, LayoutSettings::default());
+        assert!(s.layout.left.visible);
     }
 
     #[test]
     fn sidebar_settings_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        let s = Settings {
-            sidebar: SidebarSettings {
-                visible: false,
-                width: 300,
-            },
-            ..Settings::default()
-        };
+        let mut s = Settings::default();
+        s.layout.left.visible = false;
+        s.layout.left.size = Some(300);
         s.save(&path).unwrap();
-        assert_eq!(Settings::load(&path).unwrap().sidebar, s.sidebar);
+        let loaded = Settings::load(&path).unwrap();
+        assert_eq!(loaded.layout.left, s.layout.left);
         let clamp = |width| {
             SidebarSettings {
                 visible: true,
@@ -727,49 +834,25 @@ mod tests {
         assert_eq!(clamp(300), 300);
         // A partial entry fills in the rest.
         std::fs::write(&path, br#"{"sidebar": {"visible": false}}"#).unwrap();
-        assert_eq!(
-            Settings::load(&path).unwrap().sidebar,
-            SidebarSettings {
-                visible: false,
-                width: SIDEBAR_WIDTH
-            }
-        );
+        let migrated = Settings::load(&path).unwrap();
+        assert!(!migrated.layout.left.visible);
+        assert_eq!(migrated.layout.left.size, Some(SIDEBAR_WIDTH));
     }
 
+    /// The old tasks panel's fields load without error and are dropped:
+    /// the bottom dock is the default.
     #[test]
-    fn tasks_panel_settings_round_trip() {
+    fn old_tasks_panel_fields_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        // Files from before Task 9: collapsed, default height.
-        std::fs::write(
-            &path,
-            br#"{"recent_hosts": ["pve1"], "sidebar": {"visible": false}}"#,
-        )
-        .unwrap();
+        std::fs::write(&path, br#"{"tasks_expanded": true, "tasks_height": 300}"#).unwrap();
         let s = Settings::load(&path).unwrap();
-        assert!(!s.tasks_expanded);
-        assert_eq!(s.tasks_height, None);
-        assert_eq!(s.tasks_panel_height(), TASKS_HEIGHT);
-
-        let s = Settings {
-            tasks_expanded: true,
-            ..Settings::default()
-        };
+        assert_eq!(s.layout.bottom, LayoutSettings::default().bottom);
         s.save(&path).unwrap();
-        let loaded = Settings::load(&path).unwrap();
-        assert!(loaded.tasks_expanded);
-        assert_eq!(loaded, s);
-        // A hand-edited height is clamped.
-        let height = |h| {
-            Settings {
-                tasks_height: Some(h),
-                ..Settings::default()
-            }
-            .tasks_panel_height()
-        };
-        assert_eq!(height(0), TASKS_MIN_HEIGHT);
-        assert_eq!(height(100_000), TASKS_MAX_HEIGHT);
-        assert_eq!(height(300), 300);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved.get("tasks_expanded").is_none());
+        assert!(saved.get("tasks_height").is_none());
     }
 
     #[test]
@@ -916,5 +999,110 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, vec!["settings.json"], "no temp file left behind");
+    }
+
+    #[test]
+    fn m5_file_maps_sidebar_to_left_dock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"open_nodes": [{"server":"a","node":"pve1"}, {"server":"a","guest":101},
+                {"server":"a","detail":102}, {"server":"a","node_detail":"pve1"}],
+                "sidebar": {"visible": false, "width": 300}, "tasks_expanded": true}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert!(!s.layout.left.visible);
+        assert_eq!(s.layout.left.size, Some(300));
+        assert_eq!(s.layout.bottom, LayoutSettings::default().bottom);
+        assert_eq!(s.open_nodes.len(), 4);
+    }
+
+    #[test]
+    fn layout_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut s = Settings::default();
+        s.layout.right = DockSettings {
+            panels: vec![PanelId::Tasks],
+            active: Some(PanelId::Tasks),
+            size: Some(320),
+            visible: true,
+        };
+        s.layout.bottom_maximized = true;
+        s.layout.selection = Some(RowKey::Guest {
+            server: "a".into(),
+            vmid: 101,
+        });
+        s.save(&path).unwrap();
+        assert_eq!(Settings::load(&path).unwrap().layout, s.layout);
+    }
+
+    #[test]
+    fn saved_file_has_layout_not_sidebar() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        Settings::default().save(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let o = v.as_object().unwrap();
+        assert!(o.contains_key("layout"));
+        assert!(!o.contains_key("sidebar"));
+        assert!(!o.contains_key("tasks_expanded"));
+        assert!(!o.contains_key("tasks_height"));
+    }
+
+    /// A `layout` that isn't one (a hand-edit, a later build's) is logged
+    /// and replaced by the default, migrated from `sidebar`: the servers
+    /// still load and the file can still be saved.
+    #[test]
+    fn a_malformed_layout_loads_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"servers": [{"id":"a","label":"Lab","host":"h","port":8006,
+                "token_id":"u@pam!t"}],
+                "sidebar": {"visible": false, "width": 300},
+                "layout": {"left": 7, "selection": {"nope": true}}}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(s.servers.len(), 1);
+        let mut expected = LayoutSettings::default();
+        expected.left.visible = false;
+        expected.left.size = Some(300);
+        assert_eq!(s.layout, expected, "the sidebar's migration");
+
+        std::fs::write(&path, br#"{"servers": [], "layout": "garbage"}"#).unwrap();
+        let s = Settings::load_or_default(&path);
+        assert_eq!(s.layout, LayoutSettings::default());
+        s.save(&path).expect("loaded: saves are allowed");
+    }
+
+    /// A panel this build doesn't know (a later milestone's) is skipped,
+    /// as an active panel and in a dock's list; the rest of the layout
+    /// stands.
+    #[test]
+    fn an_unknown_panel_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            br#"{"layout": {"right": {"panels": ["future", "tasks"], "active": "future",
+                "size": 320, "visible": true}, "bottom_maximized": true}}"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(
+            s.layout.right,
+            DockSettings {
+                panels: vec![PanelId::Tasks],
+                active: None,
+                size: Some(320),
+                visible: true,
+            }
+        );
+        assert!(s.layout.bottom_maximized);
     }
 }

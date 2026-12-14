@@ -10,15 +10,21 @@
 //! The selection is kept by [`RowKey`] through refreshes
 //! ([`keep_selection`]). The row the user chose is kept apart from the one
 //! shown: while a filter hides it a nearby row is shown selected, and
-//! clearing the filter brings the user's row back if it still exists.
+//! clearing the filter brings the user's row back if it still exists. Every
+//! change of the row shown selected (a click, an arrow, the filter or a
+//! refresh moving it) emits [`SidebarEvent::Selected`]: the workspace shows
+//! that row's overview in the centre, and focus stays here.
+//! [`Sidebar::select_key`] selects a row for the workspace (a who list's
+//! guest, a restored selection), opening its ancestors, without the event.
 //!
 //! Keys act only while it has focus (the `Sidebar` context): ↑ ↓ move, ← →
 //! collapse and expand (or walk to the parent and first child), Enter opens
 //! and closes a server or storage branch and emits
-//! [`SidebarEvent::Primary`] on any other row, ⌘↩ emits
-//! [`SidebarEvent::Menu`], ⌘I [`SidebarEvent::Details`]. Other typing filters the tree, shown in a small
-//! field at the top; Esc clears the filter first, then emits
-//! [`SidebarEvent::Escape`] (the workspace focuses the active pane).
+//! [`SidebarEvent::Primary`] on a node or guest row (a storage pool has
+//! none), ⌘↩ emits [`SidebarEvent::Menu`], ⌘I [`SidebarEvent::Details`]
+//! (the workspace focuses the row's overview). Other typing filters the
+//! tree, shown in a small field at the top; Esc clears the filter first,
+//! then emits [`SidebarEvent::Escape`] (the workspace focuses the centre).
 //!
 //! Mouse: a click selects (and focuses the sidebar), a double click is
 //! Enter, the disclosure triangle opens and closes, and a right click
@@ -43,8 +49,8 @@ use crate::keymap::{
 use crate::servers::{ServerState, Servers};
 use crate::theme::TerminalTheme;
 use crate::tree::{
-    Row, RowKey, RowStatus, TreeAction, TreeServer, flatten, keep_selection, on_enter, on_left,
-    on_right, seed_expanded, toggle,
+    Row, RowKey, RowStatus, TreeAction, TreeServer, find_row, flatten, keep_selection, on_enter,
+    on_left, on_right, seed_expanded, toggle,
 };
 
 pub const ROW_HEIGHT: f32 = 24.;
@@ -55,13 +61,16 @@ const FILTER_HEIGHT: f32 = 34.;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SidebarEvent {
-    /// Enter or a double click on a row other than a server or storage
-    /// branch: its primary action (Task 10 decides it per row type).
+    /// The row shown selected changed (a click, an arrow, the filter): the
+    /// centre shows its overview.
+    Selected(RowKey),
+    /// Enter or a double click on a node or guest row: its primary action
+    /// (a node's shell, a guest's SSH).
     Primary(RowKey),
     /// ⌘↩ or a right click: the row's action menu, anchored at the point
     /// (window coordinates).
     Menu(RowKey, Point<Pixels>),
-    /// ⌘I: the selected row's detail tab (a node's or a guest's).
+    /// ⌘I: select the row and focus its overview.
     Details(RowKey),
     /// Esc with an empty filter: give focus back.
     Escape,
@@ -109,6 +118,17 @@ pub fn tree_server<'a>(state: &'a ServerState, sessions: &'a HashSet<u32>) -> Tr
         pending: &state.pending,
         sessions,
     }
+}
+
+/// Row `key` of `servers`' whole tree, collapsed rows aside: its label
+/// and its ancestors' keys (see [`find_row`]).
+pub fn find_row_in(servers: &Servers, key: &RowKey) -> Option<(String, Vec<RowKey>)> {
+    let trees: Vec<TreeServer<'_>> = servers
+        .iter()
+        .filter(|s| s.config.id == key.server())
+        .map(|s| tree_server(s, &NO_SESSIONS))
+        .collect();
+    find_row(&trees, key)
 }
 
 /// `hh:mm` in local time.
@@ -179,7 +199,8 @@ impl Sidebar {
         self.width
     }
 
-    /// The width it draws at (the workspace clamps it).
+    /// Its side dock's width (the workspace clamps it): tooltips are
+    /// sized by it. It draws at whatever size its dock gives it.
     pub fn set_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
         if width != self.width {
             self.width = width;
@@ -218,8 +239,52 @@ impl Sidebar {
         }
     }
 
-    /// Rebuilds the rows from the servers, keeping the selection by key.
+    /// Rebuilds the rows from the servers, keeping the selection by key;
+    /// tells a change of the row shown selected.
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        let old = self.selected.clone();
+        self.rebuild(cx);
+        self.tell_selected(old, cx);
+    }
+
+    /// Emits `Selected` if the row shown selected is no longer `old`.
+    fn tell_selected(&self, old: Option<RowKey>, cx: &mut Context<Self>) {
+        if let Some(key) = &self.selected
+            && self.selected != old
+        {
+            cx.emit(SidebarEvent::Selected(key.clone()));
+        }
+    }
+
+    /// Selects row `key`, opening its ancestors (and clearing a filter that
+    /// hides it), without emitting `Selected`: the workspace shows it
+    /// itself. Whether the row exists; if not, nothing changes.
+    pub fn select_key(&mut self, key: &RowKey, cx: &mut Context<Self>) -> bool {
+        let Some((_, ancestors)) = find_row_in(self.servers.read(cx), key) else {
+            return false;
+        };
+        for ancestor in ancestors {
+            self.seen.insert(ancestor.clone());
+            self.expanded.insert(ancestor);
+        }
+        self.selected = Some(key.clone());
+        self.chosen = self.selected.clone();
+        self.rebuild(cx);
+        if self.selected.as_ref() != Some(key) {
+            // A filter hides it.
+            self.filter.clear();
+            self.selected = Some(key.clone());
+            self.rebuild(cx);
+        }
+        if let Some(i) = self.selected_index() {
+            self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Rebuilds the rows from the servers, keeping the selection by key.
+    fn rebuild(&mut self, cx: &mut Context<Self>) {
         let servers = self.servers.read(cx);
         let trees: Vec<TreeServer<'_>> = servers
             .iter()
@@ -260,9 +325,10 @@ impl Sidebar {
 
     fn select(&mut self, i: usize, cx: &mut Context<Self>) {
         if let Some(row) = self.rows.get(i) {
-            self.selected = Some(row.key.clone());
+            let old = self.selected.replace(row.key.clone());
             self.chosen = self.selected.clone();
             self.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+            self.tell_selected(old, cx);
             cx.notify();
         }
     }
@@ -324,7 +390,7 @@ impl Sidebar {
         let list = state.base_handle.bounds();
         let offset = state.base_handle.offset();
         let anchor = point(
-            list.origin.x + self.width - px(12.),
+            list.origin.x + list.size.width - px(12.),
             list.origin.y + offset.y + px(ROW_HEIGHT) * (i + 1) as f32,
         );
         drop(state);
@@ -488,6 +554,7 @@ impl Sidebar {
                 let tooltip = self.server_error(&row.key, cx);
                 let item = div()
                     .id(("sidebar-row", i))
+                    .debug_selector(|| format!("sidebar-row-{i}"))
                     .h(px(ROW_HEIGHT))
                     .w_full()
                     .flex()
@@ -647,15 +714,11 @@ impl Render for Sidebar {
             .on_action(cx.listener(|s, _: &OpenActionMenu, _, cx| s.open_menu(cx)))
             .on_action(cx.listener(|s, _: &SidebarDetails, _, cx| s.details(cx)))
             .on_key_down(cx.listener(|s, e, _, cx| s.key_down(e, cx)))
-            .flex_none()
-            .w(self.width)
-            .h_full()
+            .size_full()
             .flex()
             .flex_col()
             .pt(px(4.))
             .bg(bg)
-            .border_r_1()
-            .border_color(theme.selection.opacity(0.6))
             .text_color(theme.foreground)
             .children(filter)
             .child(body)
@@ -770,6 +833,10 @@ mod view_tests {
             view.read_with(&cx, |s, _| s.selected().cloned()),
             Some(RowKey::Server("s1".into()))
         );
+        assert_eq!(
+            events.borrow_mut().drain(..).collect::<Vec<_>>(),
+            vec![SidebarEvent::Selected(RowKey::Server("s1".into()))]
+        );
 
         cx.simulate_keystrokes(window.into(), "z q");
         view.read_with(&cx, |s, _| {
@@ -877,5 +944,101 @@ mod view_tests {
         assert_eq!(count(&mut cx), 5, "hidden: not rebuilt");
         sidebar.update(&mut cx, |s, cx| s.set_shown(true, cx));
         assert_eq!(count(&mut cx), 4);
+    }
+
+    fn events(
+        sidebar: &Entity<Sidebar>,
+        cx: &mut TestAppContext,
+    ) -> std::rc::Rc<std::cell::RefCell<Vec<SidebarEvent>>> {
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = events.clone();
+        cx.update(|cx| {
+            cx.subscribe(sidebar, move |_, e: &SidebarEvent, _| {
+                seen.borrow_mut().push(e.clone())
+            })
+            .detach()
+        });
+        events
+    }
+
+    /// Every change of the selection the user sees is told: a click or an
+    /// arrow, and the filter moving the shown row; choosing the same row
+    /// again isn't.
+    #[test]
+    fn selection_changes_emit_selected() {
+        let mut cx = TestAppContext::single();
+        let (_servers, sidebar) = lab_sidebar(&mut cx);
+        let events = events(&sidebar, &mut cx);
+        let take = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            std::mem::take(&mut *events.borrow_mut())
+        };
+        sidebar.update(&mut cx, |s, cx| {
+            let i = s.rows().iter().position(|r| r.key == guest(102)).unwrap();
+            s.select(i, cx);
+        });
+        assert_eq!(take(&mut cx), vec![SidebarEvent::Selected(guest(102))]);
+        sidebar.update(&mut cx, |s, cx| {
+            let i = s.rows().iter().position(|r| r.key == guest(102)).unwrap();
+            s.select(i, cx);
+        });
+        assert_eq!(take(&mut cx), vec![]);
+        sidebar.update(&mut cx, |s, cx| s.step(true, cx));
+        assert_eq!(take(&mut cx), vec![SidebarEvent::Selected(guest(104))]);
+        sidebar.update(&mut cx, |s, cx| s.set_filter("web".into(), cx));
+        assert_eq!(take(&mut cx), vec![SidebarEvent::Selected(guest(100))]);
+        sidebar.update(&mut cx, |s, cx| s.set_filter(String::new(), cx));
+        assert_eq!(take(&mut cx), vec![SidebarEvent::Selected(guest(104))]);
+    }
+
+    /// `select_key` opens the row's ancestors and selects it quietly (the
+    /// caller shows it); a row that doesn't exist changes nothing.
+    #[test]
+    fn select_key_expands_ancestors() {
+        let mut cx = TestAppContext::single();
+        let (_servers, sidebar) = lab_sidebar(&mut cx);
+        let node = RowKey::Node {
+            server: "s1".into(),
+            node: "pve1".into(),
+        };
+        sidebar.update(&mut cx, |s, cx| {
+            s.apply(TreeAction::Toggle(node.clone()), cx);
+            assert!(!s.rows().iter().any(|r| r.key == guest(102)), "collapsed");
+        });
+        let events = events(&sidebar, &mut cx);
+        sidebar.update(&mut cx, |s, cx| {
+            assert!(s.select_key(&guest(102), cx));
+            assert_eq!(s.selected(), Some(&guest(102)));
+            assert!(s.rows().iter().any(|r| r.key == guest(102)), "expanded");
+            assert!(!s.select_key(&guest(999), cx));
+            assert_eq!(s.selected(), Some(&guest(102)));
+        });
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty());
+    }
+
+    /// Enter on a guest or node row is its primary action; on a server it
+    /// opens and closes the server, telling nothing.
+    #[test]
+    fn enter_is_primary_on_guests_only_toggles_servers() {
+        let mut cx = TestAppContext::single();
+        let (_servers, sidebar) = lab_sidebar(&mut cx);
+        sidebar.update(&mut cx, |s, cx| {
+            s.select_key(&guest(102), cx);
+        });
+        let events = events(&sidebar, &mut cx);
+        sidebar.update(&mut cx, |s, cx| s.enter(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            events.borrow_mut().drain(..).collect::<Vec<_>>(),
+            vec![SidebarEvent::Primary(guest(102))]
+        );
+        sidebar.update(&mut cx, |s, cx| {
+            s.select_key(&RowKey::Server("s1".into()), cx);
+            s.enter(cx);
+            assert_eq!(s.rows().len(), 1, "closed");
+        });
+        cx.run_until_parked();
+        assert!(events.borrow().is_empty());
     }
 }

@@ -1,4 +1,4 @@
-//! A node's detail tab: is the node full, and who is using it now.
+//! A node's overview: is the node full, and who is using it now.
 //!
 //! - A header: the node's name and a status dot (`/cluster/resources`
 //!   gives no uptime, so none is shown).
@@ -34,7 +34,7 @@ use crate::keymap::{
 use crate::servers::{Servers, ServersEvent};
 use crate::theme::TerminalTheme;
 
-/// How much a stale tab's content is dimmed (as a guest tab's).
+/// How much a stale tab's content is dimmed (as a guest overview's).
 const STALE_OPACITY: f32 = 0.55;
 /// One who row, and the "Show all" line.
 const WHO_ROW_HEIGHT: f32 = 22.;
@@ -184,7 +184,7 @@ fn tabular() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
-// ---- the range switch (shared with a guest tab's Charts section) ----
+// ---- the range switch (shared with a guest overview's Charts section) ----
 
 /// The segmented range switch, `selected` highlighted; a click calls `on`.
 /// The element holding the `ChartRange` key context should also take
@@ -384,7 +384,8 @@ impl Render for WhoList {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeDetailEvent {
-    /// Open or focus a guest's detail tab (clicked in a who list).
+    /// Show a guest's overview (clicked in a who list): its row is
+    /// selected.
     OpenGuest { vmid: u32 },
 }
 
@@ -522,7 +523,7 @@ pub(crate) fn latest(series: Option<&Series>) -> Option<f64> {
     series?.points.iter().rev().find_map(|p| p.v)
 }
 
-/// One node's detail tab.
+/// One node's overview.
 pub struct NodeDetail {
     data: Entity<NodeData>,
     servers: Entity<Servers>,
@@ -1108,7 +1109,7 @@ mod tests {
         vcx: VisualTestContext,
     }
 
-    /// A node tab for pve1 of server s1 (no secret: it never connects),
+    /// A node overview for pve1 of server s1 (no secret: it never connects),
     /// its server's resources set and 300 node rows loaded.
     fn env(cx: &mut TestAppContext) -> Env {
         let dir = tempfile::tempdir().unwrap();
@@ -1301,7 +1302,7 @@ mod tests {
         );
     }
 
-    /// ⌘⇧R in a focused node tab reloads every series.
+    /// ⌘⇧R in a focused node overview reloads every series.
     #[test]
     fn cmd_shift_r_refreshes() {
         let mut cx = TestAppContext::single();

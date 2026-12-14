@@ -1,4 +1,4 @@
-//! A guest's detail tab as drawn: [`GuestDetail`], the shell every section
+//! A guest's overview as drawn: [`GuestDetail`], the shell every section
 //! sits in.
 //!
 //! - A header: the guest's name, VMID, VM or Container, its node and a
@@ -41,7 +41,7 @@ use crate::theme::TerminalTheme;
 /// How much a stale tab's content is dimmed.
 const STALE_OPACITY: f32 = 0.55;
 
-/// A detail tab's section.
+/// An overview's section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Section {
     #[default]
@@ -92,7 +92,7 @@ impl Section {
     }
 }
 
-/// A detail tab's label: the guest's name, else its VMID.
+/// An overview's label: the guest's name, else its VMID.
 pub fn detail_label(servers: &Servers, server: &str, vmid: u32) -> String {
     servers
         .guest_name(server, vmid)
@@ -122,7 +122,7 @@ pub enum GuestDetailEvent {
     PctEnter,
 }
 
-/// One guest's detail tab.
+/// One guest's overview.
 pub struct GuestDetail {
     pub(super) data: Entity<DetailData>,
     pub(super) servers: Entity<Servers>,

@@ -1,10 +1,10 @@
-//! One guest detail tab's data: status, addresses, config and snapshots,
-//! fetched only while the tab is visible.
+//! One guest overview's data: status, addresses, config and snapshots,
+//! fetched only while the overview is visible.
 //!
-//! Each tab owns a [`DetailData`]. While the tab is visible it runs one
+//! Each overview owns a [`DetailData`]. While the overview is visible it runs one
 //! repeating 1 s timer that asks its [`DetailClock`] what is due and sends
-//! each due request on tokio through the server's client; hiding the tab
-//! drops the timer, so a hidden tab sends nothing. Answers come back through
+//! each due request on tokio through the server's client; hiding the overview
+//! drops the timer, so a hidden overview sends nothing. Answers come back through
 //! the entity's weak handle and are kept only if the server still points
 //! where it did when they were sent.
 
@@ -20,14 +20,14 @@ use crate::guest_addr::{AddrFailure, AddrState, addr_state, config_addrs};
 use crate::poll::backoff;
 use crate::servers::{Servers, ServersEvent, on_tokio, task_stopped};
 
-/// How often a visible tab asks its clock what is due.
+/// How often a visible overview asks its clock what is due.
 const TICK: Duration = Duration::from_secs(1);
-/// How often a visible tab asks for the guest's status.
+/// How often a visible overview asks for the guest's status.
 pub const STATUS_EVERY: Duration = Duration::from_secs(5);
-/// How often a visible tab asks for a running guest's addresses.
+/// How often a visible overview asks for a running guest's addresses.
 pub const ADDRS_EVERY: Duration = Duration::from_secs(10);
 
-/// One kind of request a detail tab makes.
+/// One kind of request an overview makes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DetailKind {
     /// `status/current`, every [`STATUS_EVERY`].
@@ -74,11 +74,11 @@ struct KindClock {
     failures: u32,
 }
 
-/// A tab's schedule. Pure; the clock is passed in.
+/// An overview's schedule. Pure; the clock is passed in.
 ///
 /// Status and addresses repeat (addresses only while the guest runs);
 /// config and snapshots load only when [`want`](Self::want)ed. Nothing is
-/// due while the tab is hidden, one request per kind is in flight at most,
+/// due while the overview is hidden, one request per kind is in flight at most,
 /// and failures back off 5, 10, 20, 30, 30… seconds (never sooner than
 /// the kind's own interval).
 #[derive(Debug, Clone)]
@@ -172,7 +172,7 @@ impl DetailClock {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailEvent {
-    /// Something the tab shows changed: data, an error, staleness,
+    /// Something the overview shows changed: data, an error, staleness,
     /// goneness, or the guest's node.
     Changed,
 }
@@ -196,8 +196,8 @@ impl Fetched {
     }
 }
 
-/// One guest detail tab's data. Created hidden; the tab calls
-/// [`set_visible`](Self::set_visible) as it is shown and hidden.
+/// One guest overview's data. Created hidden; the workspace calls
+/// [`set_visible`](Self::set_visible) as its overview is shown and hidden.
 ///
 /// The fields are for reading; change them only through the methods.
 pub struct DetailData {
@@ -222,7 +222,7 @@ pub struct DetailData {
     /// Each kind's failing request's text, by [`DetailKind::index`]. Never
     /// set for `Addrs` (see `live`).
     pub errors: [Option<String>; 4],
-    /// A resources list fetched after the tab opened doesn't have it.
+    /// A resources list fetched after the overview opened doesn't have it.
     pub gone: bool,
     pub visible: bool,
     servers: Entity<Servers>,
@@ -232,12 +232,12 @@ pub struct DetailData {
     resource_status: String,
     /// When `status` last answered, and when a resources list (one not
     /// seen before, by its `resources_seq`) last listed the guest: the
-    /// newer says whether it runs. A hidden tab's status grows old while
+    /// newer says whether it runs. A hidden overview's status grows old while
     /// the tree's list keeps coming.
     status_at: Option<Instant>,
     resources_at: Option<Instant>,
     resources_seen: u64,
-    /// The server's `resources_seq` when the tab opened (or the server was
+    /// The server's `resources_seq` when the overview opened (or the server was
     /// reset): only a later list can make the guest gone.
     opened_seq: u64,
     clock: DetailClock,
@@ -300,7 +300,7 @@ impl DetailData {
         data
     }
 
-    /// Shows or hides the tab. Shown, it fetches what is due at once and
+    /// Shows or hides the overview's data. Shown, it fetches what is due at once and
     /// then every second; hidden, it sends nothing (answers already on the
     /// way are still kept).
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -326,13 +326,13 @@ impl DetailData {
     }
 
     /// Wants `kind` now: a section first shown, after an edit or a task.
-    /// Sent at once if the tab is visible, else when it is shown.
+    /// Sent at once if the overview is visible, else when it is shown.
     pub fn want(&mut self, kind: DetailKind, cx: &mut Context<Self>) {
         self.clock.want(kind, cx.background_executor().now());
         self.tick(cx);
     }
 
-    /// Wants `kinds` again once task `upid` (of this tab's server, tracked
+    /// Wants `kinds` again once task `upid` (of this overview's server, tracked
     /// by [`Servers`]) ends: a QEMU config edit reloads Config, a snapshot
     /// task Snapshots (a rollback Status and Config too). At once if the
     /// task isn't running (already ended, or not tracked). Either way the
@@ -545,7 +545,7 @@ impl DetailData {
                         node.clone_into(&mut self.node);
                         status.clone_into(&mut self.resource_status);
                     }
-                    // Only a list fetched since the tab opened says so.
+                    // Only a list fetched since the overview opened says so.
                     None if state.resources_seq() > self.opened_seq => self.gone = true,
                     None => {}
                 }
@@ -572,7 +572,7 @@ impl DetailData {
     /// Re-reads the server and sends what is due (if visible).
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.resync(cx);
-        // A restored tab doesn't know its guest's node until the server's
+        // An overview made early doesn't know its guest's node until the server's
         // resources arrive: nothing to ask until then.
         if !self.visible || self.gone || self.node.is_empty() {
             return;
@@ -746,7 +746,7 @@ mod tests {
         Duration::from_secs(s)
     }
 
-    /// Steps `clock` a second at a time over `0..span` seconds as the tab's
+    /// Steps `clock` a second at a time over `0..span` seconds as the overview's
     /// timer would, every request answering at once with `ok(kind)`. How
     /// many times each kind was sent.
     fn run(
@@ -1194,7 +1194,7 @@ mod tests {
         env.stop(&mut cx);
     }
 
-    /// A guest missing from a resources list fetched after the tab opened
+    /// A guest missing from a resources list fetched after the overview opened
     /// is gone; one only missing because the server is unreachable is
     /// stale, not gone.
     #[test]
@@ -1381,7 +1381,7 @@ mod tests {
         env.stop(&mut cx);
     }
 
-    /// The server pointed elsewhere: what the tab showed is dropped.
+    /// The server pointed elsewhere: what the overview showed is dropped.
     #[test]
     fn endpoint_change_clears_data() {
         let mut cx = TestAppContext::single();

@@ -1,5 +1,5 @@
-//! A guest tab's Charts section (⌥4): the guest's CPU, Memory, Network
-//! and Disk I/O over the node tab's ranges.
+//! A guest overview's Charts section (⌥4): the guest's CPU, Memory, Network
+//! and Disk I/O over the node overview's ranges.
 //!
 //! - The range switch ([`range_switch`]); `1`…`5` pick a range too while
 //!   the section is shown (the tab adds the `ChartRange` key context).

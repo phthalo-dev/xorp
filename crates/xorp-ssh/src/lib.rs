@@ -6,6 +6,8 @@ pub mod error;
 pub mod host;
 pub mod known_hosts;
 
+#[cfg(feature = "test-util")]
+pub use channel::FakePty;
 pub use channel::{ExecOutput, PtyChannel, PtyEvent};
 pub use connection::{ConnectOptions, SshConnection};
 pub use error::SshError;

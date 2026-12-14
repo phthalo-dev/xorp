@@ -1,0 +1,141 @@
+//! The guest and node overviews' entities: the M4 guest detail and the M5
+//! node page, made when their row is first selected and cached in
+//! [`super::overview::Overviews`].
+
+use super::*;
+
+/// A guest's overview: the M4 detail view.
+pub(super) struct DetailEntry {
+    pub(super) server: String,
+    pub(super) vmid: u32,
+    pub(super) data: Entity<DetailData>,
+    pub(super) view: Entity<GuestDetail>,
+    /// Its addresses may be what a waiting guest session waits for.
+    pub(super) _observe: Subscription,
+    /// Its SSH, "Log in as…" and "Set SSH address…".
+    pub(super) _events: Subscription,
+}
+
+/// A node's overview: the M5 node page.
+pub(super) struct NodeDetailEntry {
+    pub(super) server: String,
+    pub(super) data: Entity<NodeData>,
+    pub(super) view: Entity<NodeDetail>,
+    /// A guest clicked in a who list.
+    pub(super) _events: Subscription,
+}
+
+impl Workspace {
+    /// Guest `vmid`'s overview, hidden (the visibility sync shows it). Its
+    /// kind and node come from the server's resources if known; otherwise
+    /// its data reads them once they arrive.
+    pub(super) fn new_guest_overview(
+        &mut self,
+        server: String,
+        vmid: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DetailEntry {
+        let (kind, node) = self
+            .servers
+            .read(cx)
+            .state(&server)
+            .and_then(|s| GuestInfo::find(&s.resources, vmid))
+            .map(|g| (g.kind, g.node.to_owned()))
+            .unwrap_or((proxmox_api::GuestKind::Qemu, String::new()));
+        let servers = self.servers.clone();
+        let data =
+            cx.new(|cx| DetailData::new(servers.clone(), server.clone(), vmid, kind, node, cx));
+        let view = cx.new(|cx| GuestDetail::new(servers, data.clone(), cx));
+        let id = server.clone();
+        let observe = cx.observe_in(&data, window, move |ws, _, window, cx| {
+            ws.resolve_waiting_guests(Some(&id), window, cx);
+        });
+        let events = cx.subscribe_in(&view, window, Self::on_detail_event);
+        DetailEntry {
+            server,
+            vmid,
+            data,
+            view,
+            _observe: observe,
+            _events: events,
+        }
+    }
+
+    /// Node `node`'s overview, hidden (the visibility sync shows it).
+    pub(super) fn new_node_overview(
+        &mut self,
+        server: String,
+        node: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> NodeDetailEntry {
+        let servers = self.servers.clone();
+        let data = cx.new(|cx| NodeData::new(servers.clone(), server.clone(), node, cx));
+        let view = cx.new(|cx| NodeDetail::new(servers, data.clone(), cx));
+        let events = cx.subscribe_in(&view, window, Self::on_node_detail_event);
+        NodeDetailEntry {
+            server,
+            data,
+            view,
+            _events: events,
+        }
+    }
+
+    /// A guest clicked in a node's who list: its row is selected (its node
+    /// opened in the tree) and its overview shown.
+    pub(super) fn on_node_detail_event(
+        &mut self,
+        view: &Entity<NodeDetail>,
+        event: &NodeDetailEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self
+            .overviews
+            .nodes()
+            .find(|d| d.view == *view)
+            .map(|d| d.server.clone())
+        else {
+            return;
+        };
+        match event {
+            NodeDetailEvent::OpenGuest { vmid } => {
+                let key = RowKey::Guest {
+                    server,
+                    vmid: *vmid,
+                };
+                self.select_who_guest(key, window, cx);
+            }
+        }
+    }
+
+    /// A guest overview's request.
+    pub(super) fn on_detail_event(
+        &mut self,
+        view: &Entity<GuestDetail>,
+        event: &GuestDetailEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((server, vmid)) = self
+            .overviews
+            .guests()
+            .find(|d| d.view == *view)
+            .map(|d| (d.server.clone(), d.vmid))
+        else {
+            return;
+        };
+        match event {
+            GuestDetailEvent::Ssh(clicked) => {
+                match self.detail_ssh_refusal(&server, vmid, *clicked, cx) {
+                    Some(why) => self.show_window_notice(why, cx),
+                    None => self.ssh_to_guest(&server, vmid, *clicked, window, cx),
+                }
+            }
+            GuestDetailEvent::LoginAs => self.open_guest_form(&server, vmid, true, window, cx),
+            GuestDetailEvent::SetAddress => self.open_guest_form(&server, vmid, false, window, cx),
+            GuestDetailEvent::PctEnter => self.pct_enter(&server, vmid, window, cx),
+        }
+    }
+}

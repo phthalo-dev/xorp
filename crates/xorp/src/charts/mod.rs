@@ -1,5 +1,5 @@
 //! Charts: pure series maths, the GPUI chart view that draws them, the
-//! history they draw, the "who" lists, and the node detail tab.
+//! history they draw, the "who" lists, and the node overview.
 
 pub mod chart;
 pub mod data;

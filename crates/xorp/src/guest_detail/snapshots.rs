@@ -1,4 +1,4 @@
-//! A guest detail tab's Snapshots section.
+//! A guest overview's Snapshots section.
 //!
 //! - **Take snapshot:** a name, checked as typed against the copy table's
 //!   rule and the names already taken; a description; and `Include RAM`,
@@ -180,7 +180,7 @@ impl Ask {
     }
 }
 
-/// A detail tab's Snapshots section.
+/// An overview's Snapshots section.
 pub struct SnapshotsSection {
     data: Entity<DetailData>,
     servers: Entity<Servers>,

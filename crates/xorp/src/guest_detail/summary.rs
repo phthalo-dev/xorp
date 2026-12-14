@@ -1,4 +1,4 @@
-//! A guest detail tab's Summary section: its addresses first (each copies
+//! A guest overview's Summary section: its addresses first (each copies
 //! on click and has its own SSH), then SSH to this guest with the user and
 //! address it logs in with, then the guest's status figures.
 //!

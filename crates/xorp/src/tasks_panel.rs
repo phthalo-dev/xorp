@@ -1,15 +1,13 @@
-//! The tasks panel at the bottom of the window: a one-row strip (the newest
-//! running task with its elapsed time, or "No running tasks") and, when
-//! expanded (⌘J or a click on the strip), the merged task list
-//! ([`crate::tasks::merge_tasks`]).
+//! The Tasks panel: the merged task list ([`crate::tasks::merge_tasks`]),
+//! in whichever dock holds it. Its tab, drawn by the workspace, counts the
+//! tasks Xorp started that still run ([`TasksPanel::running_count`]).
 //!
 //! It observes [`Servers`] and rebuilds its rows on every change, notifying
 //! only when they changed. A one-second clock redraws only when the
 //! time-dependent text it would draw ([`drawn_text`]) differs from what was
-//! last drawn: elapsed times are in whole minutes past the first, and the
-//! spinner turns only for tasks Xorp started, so a long backup redraws the
-//! window once a minute. The workspace embeds it cached at a fixed height, so
-//! the workspace's other re-renders don't re-render it.
+//! last drawn: elapsed times are in whole minutes past the first, so a long
+//! backup redraws the window once a minute. The workspace embeds it cached,
+//! so the workspace's other re-renders don't re-render it.
 //!
 //! Keys act only while it has focus (the `TasksPanel` context): ↑ ↓ move,
 //! Enter opens or closes a failed row's log tail (fetched on demand for
@@ -22,10 +20,10 @@ use std::ops::Range;
 use std::time::{Duration, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, ScrollStrategy,
-    StatefulInteractiveElement, Styled, Subscription, Task, UniformListScrollHandle, Window, div,
-    prelude::FluentBuilder, px, uniform_list,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Render, ScrollStrategy, Styled,
+    Subscription, Task, UniformListScrollHandle, Window, div, prelude::FluentBuilder, px,
+    uniform_list,
 };
 
 use crate::keymap::{TASKS_CONTEXT, TasksDown, TasksEnter, TasksEscape, TasksUp};
@@ -33,20 +31,16 @@ use crate::servers::Servers;
 use crate::sidebar::local_hh_mm;
 use crate::tasks::{
     LIMIT, Line, ServerTasks, TaskRow, TaskState, display_lines, drawn_text, elapsed, merge_tasks,
-    spinner, split_rows, strip_text, unix_now,
+    split_rows, unix_now,
 };
 use crate::theme::TerminalTheme;
 
-/// The strip's height: the whole panel while collapsed.
-pub const STRIP_HEIGHT: f32 = 26.;
 pub const ROW_HEIGHT: f32 = 22.;
 /// How often the clock checks whether the drawn times changed.
 const CLOCK: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TasksPanelEvent {
-    /// The strip was clicked: expand or collapse.
-    Toggle,
     /// Esc: give focus back.
     Escape,
 }
@@ -56,7 +50,7 @@ pub struct TasksPanel {
     focus_handle: FocusHandle,
     /// The listed rows, at most [`LIMIT`].
     rows: Vec<TaskRow>,
-    /// Every running row, listed or not: the strip's.
+    /// Every running row, listed or not: the tab's count.
     running: Vec<TaskRow>,
     /// [`drawn_text`] as last rendered.
     drawn: String,
@@ -66,7 +60,6 @@ pub struct TasksPanel {
     open: HashSet<String>,
     /// The selected row's UPID.
     selected: Option<String>,
-    expanded: bool,
     scroll: UniformListScrollHandle,
     theme: TerminalTheme,
     _observe: Subscription,
@@ -76,7 +69,7 @@ pub struct TasksPanel {
 impl EventEmitter<TasksPanelEvent> for TasksPanel {}
 
 impl TasksPanel {
-    pub fn new(servers: Entity<Servers>, expanded: bool, cx: &mut Context<Self>) -> Self {
+    pub fn new(servers: Entity<Servers>, cx: &mut Context<Self>) -> Self {
         let observe = cx.observe(&servers, |panel, _, cx| panel.refresh(cx));
         let clock = cx.spawn(async move |this, cx| {
             loop {
@@ -102,7 +95,6 @@ impl TasksPanel {
             lines: Vec::new(),
             open: HashSet::new(),
             selected: None,
-            expanded,
             scroll: UniformListScrollHandle::new(),
             theme: TerminalTheme::default_dark(),
             _observe: observe,
@@ -121,15 +113,10 @@ impl TasksPanel {
         &self.lines
     }
 
-    pub fn expanded(&self) -> bool {
-        self.expanded
-    }
-
-    pub fn set_expanded(&mut self, expanded: bool, cx: &mut Context<Self>) {
-        if self.expanded != expanded {
-            self.expanded = expanded;
-            cx.notify();
-        }
+    /// The tasks Xorp started (this run) that are still running, listed or
+    /// not.
+    pub fn running_count(&self) -> usize {
+        self.running.iter().filter(|r| r.ours).count()
     }
 
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
@@ -169,7 +156,7 @@ impl TasksPanel {
     }
 
     fn drawn_text(&self, now: i64) -> String {
-        drawn_text(&self.running, &self.rows, self.expanded, now)
+        drawn_text(&self.rows, now)
     }
 
     fn rebuild_lines(&mut self) {
@@ -374,57 +361,6 @@ impl TasksPanel {
             })
             .collect()
     }
-
-    fn strip(&self, now: i64, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = &self.theme;
-        let muted = theme.ansi[8];
-        let running = !self.running.is_empty();
-        let frame = spinner(&self.running, now);
-        div()
-            .id("tasks-strip")
-            .flex_none()
-            .h(px(STRIP_HEIGHT))
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .text_size(px(12.))
-            .whitespace_nowrap()
-            .cursor_pointer()
-            .hover(|s| s.bg(theme.selection.opacity(0.3)))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(TasksPanelEvent::Toggle)))
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(muted)
-                    .text_size(px(10.))
-                    .child(if self.expanded { "▾" } else { "▴" }),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Tasks"),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(12.))
-                    .text_color(theme.ansi[4])
-                    .when_some(frame, |d, frame| d.child(frame)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .text_color(if running { theme.foreground } else { muted })
-                    .child(strip_text(&self.running, now)),
-            )
-            .child(div().flex_none().text_color(muted).child("⌘J"))
-    }
 }
 
 impl Focusable for TasksPanel {
@@ -437,29 +373,26 @@ impl Render for TasksPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme.clone();
         let bg = theme.ansi[0].opacity(0.6).blend(theme.background);
-        let now = unix_now();
-        self.drawn = self.drawn_text(now);
-        let list = self.expanded.then(|| {
-            if self.rows.is_empty() {
-                div()
-                    .flex_1()
-                    .px(px(14.))
-                    .py(px(6.))
-                    .text_size(px(12.))
-                    .text_color(theme.ansi[8])
-                    .child("No tasks")
-                    .into_any_element()
-            } else {
-                uniform_list(
-                    "task-lines",
-                    self.lines.len(),
-                    cx.processor(Self::render_lines),
-                )
-                .track_scroll(&self.scroll)
+        self.drawn = self.drawn_text(unix_now());
+        let list = if self.rows.is_empty() {
+            div()
                 .flex_1()
+                .px(px(14.))
+                .py(px(6.))
+                .text_size(px(12.))
+                .text_color(theme.ansi[8])
+                .child("No tasks")
                 .into_any_element()
-            }
-        });
+        } else {
+            uniform_list(
+                "task-lines",
+                self.lines.len(),
+                cx.processor(Self::render_lines),
+            )
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .into_any_element()
+        };
         div()
             .id("tasks-panel")
             .key_context(TASKS_CONTEXT)
@@ -473,11 +406,8 @@ impl Render for TasksPanel {
             .flex_col()
             .overflow_hidden()
             .bg(bg)
-            .border_t_1()
-            .border_color(theme.selection.opacity(0.6))
             .text_color(theme.foreground)
-            .child(self.strip(now, cx))
-            .children(list)
+            .child(list)
     }
 }
 
@@ -533,7 +463,7 @@ mod view_tests {
         servers.update(&mut cx, |s, cx| {
             s.set_tasks_for_test("s1", vec![failed], cx)
         });
-        let window = cx.add_window(|_, cx| TasksPanel::new(servers.clone(), true, cx));
+        let window = cx.add_window(|_, cx| TasksPanel::new(servers.clone(), cx));
         let view = window.root(&mut cx).unwrap();
         let events = Rc::new(RefCell::new(Vec::new()));
         let seen = events.clone();
@@ -584,7 +514,7 @@ mod view_tests {
         let mut cx = TestAppContext::single();
         let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
         let servers = cx.new(|cx| Servers::new(None, store, cx));
-        let panel = cx.new(|cx| TasksPanel::new(servers.clone(), false, cx));
+        let panel = cx.new(|cx| TasksPanel::new(servers.clone(), cx));
         let notified = Rc::new(RefCell::new(0));
         let count = notified.clone();
         cx.update(|cx| {
