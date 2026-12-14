@@ -34,6 +34,9 @@ const TICK: Duration = Duration::from_secs(1);
 
 /// How often a visible tab reloads `tf`'s history: hour 60 s, day 5 min,
 /// week, month and year 30 min.
+/// How long equal counters count as the same net sample.
+const NET_SAME_SAMPLE_WINDOW: Duration = Duration::from_secs(15);
+
 pub fn history_interval(tf: Timeframe) -> Duration {
     match tf {
         Timeframe::Hour => Duration::from_secs(60),
@@ -591,7 +594,14 @@ impl NodeData {
         }
         // Proxmox refreshes these counters about every 10 s, but the list is
         // polled every 5: equal counters are the same sample, not a new one.
-        if self.net.1.as_ref().is_some_and(|s| s.counters == counters) {
+        // Once the last sample is old, equal counters are a real idle: take
+        // one so the rate drops to 0.
+        if self
+            .net
+            .1
+            .as_ref()
+            .is_some_and(|s| s.counters == counters && at - s.at < NET_SAME_SAMPLE_WINDOW)
+        {
             return false;
         }
         self.net = (self.net.1.take(), Some(NetSample { at, counters }));
@@ -1623,13 +1633,37 @@ mod tests {
         };
         let steady = rate(&cx);
         let changed = changes(&tab, &mut cx);
-        for _ in 0..3 {
+        for _ in 0..2 {
             cx.executor().advance_clock(secs(5));
             env.resources(resources(true, (6_000, 1_500)), &mut cx);
             assert_eq!(rate(&cx), steady, "same rate on an unchanged list");
             tab.read_with(&cx, |d, _| assert_eq!(d.net.1.as_ref().unwrap().at, at));
         }
         assert_eq!(*changed.lock().unwrap(), 0);
+        env.stop(&mut cx);
+    }
+
+    /// Equal counters age out: once the last sample is 15 s old, they are a
+    /// new sample and the rate is 0.
+    #[test]
+    fn equal_counters_age_out_to_zero_rate() {
+        let mut cx = TestAppContext::single();
+        let env = env(&mut cx);
+        let tab = env.tab(&mut cx);
+        env.resources(resources(true, (1_000, 500)), &mut cx);
+        cx.executor().advance_clock(secs(5));
+        env.resources(resources(true, (6_000, 1_500)), &mut cx);
+        let at = tab.read_with(&cx, |d, _| d.net.1.as_ref().unwrap().at);
+        cx.executor().advance_clock(secs(5));
+        env.resources(resources(true, (6_000, 1_500)), &mut cx);
+        tab.read_with(&cx, |d, _| assert_eq!(d.net.1.as_ref().unwrap().at, at));
+        cx.executor().advance_clock(secs(15));
+        env.resources(resources(true, (6_000, 1_500)), &mut cx);
+        tab.read_with(&cx, |d, _| {
+            let (Some(p), Some(n)) = &d.net else { panic!() };
+            assert_eq!(n.at - at, secs(20));
+            assert_eq!(n.counters, p.counters, "no bytes moved: rate 0");
+        });
         env.stop(&mut cx);
     }
 
