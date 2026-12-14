@@ -31,6 +31,8 @@ pub const SESSION_MENU_CONTEXT: &str = "SessionMenu";
 pub const ADD_SERVER_CONTEXT: &str = "AddServer";
 /// Key context of the container picker overlay.
 pub const CONTAINER_PICKER_CONTEXT: &str = "ContainerPicker";
+/// Key context of the theme picker overlay.
+pub const THEME_PICKER_CONTEXT: &str = "ThemePicker";
 /// Key context of the focused sidebar tree.
 pub const SIDEBAR_CONTEXT: &str = "Sidebar";
 /// Key context of the open action menu (and its confirm).
@@ -182,6 +184,25 @@ actions!(
     [PickerUp, PickerDown, PickerChoose, PickerClose]
 );
 
+/// The theme picker's actions. In their own module: the container picker's
+/// `PickerUp` and `PickerDown` already have those names here.
+pub mod theme_picker {
+    use gpui::actions;
+
+    actions!(
+        theme_picker,
+        [
+            ToggleThemePicker,
+            PickerUp,
+            PickerDown,
+            PickerConfirm,
+            PickerCancel
+        ]
+    );
+}
+
+pub use theme_picker::ToggleThemePicker;
+
 actions!(host_key_prompt, [CancelPrompt, FocusNext, FocusPrev]);
 
 actions!(add_server, [SubmitServer, CancelServer]);
@@ -205,6 +226,7 @@ pub fn bind_keys(cx: &mut App) {
     let terminal_panel = Some(TERMINAL_PANEL_CONTEXT);
     let session_menu = Some(SESSION_MENU_CONTEXT);
     let picker = Some(CONTAINER_PICKER_CONTEXT);
+    let themes = Some(THEME_PICKER_CONTEXT);
     let add_server = Some(ADD_SERVER_CONTEXT);
     let sidebar = Some(SIDEBAR_CONTEXT);
     let menu = Some(ACTION_MENU_CONTEXT);
@@ -219,6 +241,12 @@ pub fn bind_keys(cx: &mut App) {
     let range = Some(CHART_RANGE_PREDICATE);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
+        // ⌘K ⌘T must come before the terminal's ⌘K. GPUI 0.3
+        // (`keymap.rs`, `resolve_bindings_for_input`) drops a pending chord
+        // when an exact match with a higher binding index is enabled: in a
+        // focused terminal ⌘K clears at once and nothing is left pending;
+        // elsewhere ⌘K waits for the T.
+        KeyBinding::new("cmd-k cmd-t", ToggleThemePicker, workspace),
         KeyBinding::new("cmd-c", Copy, terminal),
         KeyBinding::new("cmd-v", Paste, terminal),
         KeyBinding::new("cmd-f", Find, terminal),
@@ -343,6 +371,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", PickerDown, picker),
         KeyBinding::new("enter", PickerChoose, picker),
         KeyBinding::new("escape", PickerClose, picker),
+        KeyBinding::new("up", theme_picker::PickerUp, themes),
+        KeyBinding::new("down", theme_picker::PickerDown, themes),
+        KeyBinding::new("enter", theme_picker::PickerConfirm, themes),
+        KeyBinding::new("escape", theme_picker::PickerCancel, themes),
         KeyBinding::new("enter", Submit, connect),
         KeyBinding::new("escape", CancelConnect, connect),
         // The certificate prompt is outside this context, like the host key

@@ -163,7 +163,7 @@ pub(super) struct PanelMenuState {
     pub(super) view: Entity<PanelMenu>,
     panel: PanelId,
     anchor: Point<Pixels>,
-    return_focus: Option<FocusHandle>,
+    pub(super) return_focus: Option<FocusHandle>,
     _events: Subscription,
 }
 

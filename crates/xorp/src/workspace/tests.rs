@@ -99,7 +99,10 @@ mod workspace_tests {
     use crate::dock::{DockSide, PanelId};
     use crate::keymap::{DockBottom, DockLeft, DockRight};
     use crate::session::Connector;
-    use crate::settings::{LayoutSettings, OpenNode, Settings};
+    use crate::settings::{LayoutSettings, OpenNode, Settings, ThemeMode, ThemeSetting};
+    use crate::theme::global::{self as theme_global, ThemeState};
+    use crate::theme::registry::{Catalog, ThemeDirs, scan};
+    use crate::theme::resolve::{Appearance, Theme};
     use proxmox_api::Timeframe;
 
     /// No address can be resolved from it: an open fails before any I/O.
@@ -4159,5 +4162,285 @@ mod workspace_tests {
             assert!(ws.layout.dock(DockSide::Bottom).visible, "not toggled");
         });
         assert!(!saved_layout(&env).bottom_maximized);
+    }
+
+    // ---- theme picker ----
+
+    /// The theme state over the built-ins and a dark "Custom": three
+    /// themes, sorted Custom, Xorp Dark, Xorp Light. After `open`: the
+    /// test window reports a light appearance as it opens.
+    fn init_themes(setting: ThemeSetting, system: Appearance, cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = ThemeDirs::for_home(tmp.path());
+        std::fs::create_dir_all(&dirs.xorp).unwrap();
+        std::fs::write(
+            dirs.xorp.join("custom.json"),
+            r##"{"name":"F","themes":[{"name":"Custom","appearance":"dark","style":{"background":"#112233"}}]}"##,
+        )
+        .unwrap();
+        let (catalog, errors) = scan(&dirs, &Catalog::default());
+        assert!(errors.is_empty(), "{errors:?}");
+        let names: Vec<_> = catalog.entries().iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, ["Custom", "Xorp Dark", "Xorp Light"]);
+        cx.update(|cx| theme_global::init(catalog, Vec::new(), setting, system, cx));
+    }
+
+    fn active_theme(vcx: &mut VisualTestContext) -> Arc<Theme> {
+        vcx.update(|_, cx| cx.theme().clone())
+    }
+
+    fn theme_picker_open(env: &Env, vcx: &mut VisualTestContext) -> bool {
+        env.ws.read_with(vcx, |ws, _| ws.theme_picker.is_some())
+    }
+
+    /// The `theme` value in the settings file.
+    fn saved_theme(env: &Env) -> Option<serde_json::Value> {
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&env.path).unwrap()).unwrap();
+        json.get("theme").cloned()
+    }
+
+    /// The names the open picker lists.
+    fn picker_rows(env: &Env, vcx: &mut VisualTestContext) -> Vec<String> {
+        env.ws.read_with(vcx, |ws, cx| {
+            ws.theme_picker
+                .as_ref()
+                .unwrap()
+                .view
+                .read(cx)
+                .rows(cx)
+                .into_iter()
+                .map(|(name, _)| name.to_string())
+                .collect()
+        })
+    }
+
+    /// Review Focus 3: ⌘K in a focused terminal clears its scrollback at
+    /// once; the ⌘K ⌘T chord is never left pending there.
+    #[test]
+    fn cmd_k_in_terminal_clears_without_pending() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let _tmux = fake_node(&env, &mut vcx);
+        assert!(pane_focused(&env, &mut vcx));
+        let pane = fake_pane(&env, &mut vcx);
+        assert_eq!(pane.read_with(&vcx, |p, _| p.scrollback_clears), 0);
+
+        vcx.simulate_keystrokes("cmd-k");
+        assert_eq!(pane.read_with(&vcx, |p, _| p.scrollback_clears), 1);
+        assert!(!vcx.update(|window, _| window.has_pending_keystrokes()));
+        assert!(!theme_picker_open(&env, &mut vcx));
+    }
+
+    /// ⌘K ⌘T in the resource tree opens the picker, focused; Esc gives
+    /// focus back to the tree.
+    #[test]
+    fn cmd_k_cmd_t_opens_picker_from_tree() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        init_themes(ThemeSetting::default(), Appearance::Dark, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.simulate_keystrokes("cmd-0");
+        assert!(sidebar_has_focus(&env, &mut vcx));
+
+        vcx.simulate_keystrokes("cmd-k");
+        assert!(vcx.update(|window, _| window.has_pending_keystrokes()));
+        vcx.simulate_keystrokes("cmd-t");
+        assert!(theme_picker_open(&env, &mut vcx));
+        assert!(!sidebar_has_focus(&env, &mut vcx));
+        let picker_focused = env
+            .window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.theme_picker
+                    .as_ref()
+                    .unwrap()
+                    .view
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            })
+            .unwrap();
+        assert!(picker_focused);
+        assert_eq!(
+            picker_rows(&env, &mut vcx),
+            ["Custom", "Xorp Dark", "Xorp Light"]
+        );
+
+        vcx.simulate_keystrokes("escape");
+        assert!(!theme_picker_open(&env, &mut vcx));
+        assert!(sidebar_has_focus(&env, &mut vcx), "focus returns");
+    }
+
+    /// Review Focus 5: moving previews live; a rescan mid-picker keeps the
+    /// preview; Esc restores the theme from before and saves nothing.
+    #[test]
+    fn picker_previews_on_move_and_esc_restores() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        init_themes(ThemeSetting::default(), Appearance::Dark, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let before_file = std::fs::read(&env.path).unwrap();
+        let before = active_theme(&mut vcx);
+        assert_eq!(before.name.as_ref(), "Xorp Dark");
+
+        vcx.simulate_keystrokes("cmd-k cmd-t");
+        assert!(theme_picker_open(&env, &mut vcx));
+        vcx.simulate_keystrokes("down");
+        assert_eq!(active_theme(&mut vcx).name.as_ref(), "Xorp Light");
+        vcx.simulate_keystrokes("down");
+        let previewed = active_theme(&mut vcx);
+        assert_eq!(previewed.name.as_ref(), "Xorp Light", "the last row stays");
+        assert_ne!(previewed, before);
+        vcx.simulate_keystrokes("up up");
+        assert_eq!(active_theme(&mut vcx).name.as_ref(), "Custom");
+
+        // The watcher's rescan, same entries: the preview holds.
+        let catalog = vcx.update(|_, cx| cx.global::<ThemeState>().catalog.clone());
+        vcx.update(|_, cx| theme_global::set_catalog(catalog, Vec::new(), cx));
+        assert_eq!(active_theme(&mut vcx).name.as_ref(), "Custom");
+        assert_eq!(picker_rows(&env, &mut vcx).len(), 3);
+
+        vcx.simulate_keystrokes("escape");
+        assert!(!theme_picker_open(&env, &mut vcx));
+        assert_eq!(active_theme(&mut vcx), before);
+        assert_eq!(
+            std::fs::read(&env.path).unwrap(),
+            before_file,
+            "nothing saved"
+        );
+        assert_eq!(
+            vcx.update(|_, cx| cx.global::<ThemeState>().setting.clone()),
+            ThemeSetting::default()
+        );
+    }
+
+    /// Enter with the object form writes the slot of the system's
+    /// appearance (dark); `mode` and `light` are left as they were.
+    #[test]
+    fn picker_enter_saves_current_slot() {
+        let mut cx = TestAppContext::single();
+        let setting = ThemeSetting::Dynamic {
+            mode: ThemeMode::System,
+            light: "Xorp Light".into(),
+            dark: "Xorp Dark".into(),
+        };
+        let mut settings = with_lab(&[]);
+        settings.set_theme_choice("Xorp Dark", Appearance::Dark);
+        assert_eq!(settings.theme, setting);
+        let env = open(settings, &mut cx);
+        init_themes(setting, Appearance::Dark, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let kept = Settings::load(&env.path).unwrap().servers;
+
+        vcx.simulate_keystrokes("cmd-k cmd-t up enter");
+        assert!(!theme_picker_open(&env, &mut vcx));
+        assert_eq!(
+            saved_theme(&env),
+            Some(serde_json::json!({"mode": "system", "light": "Xorp Light", "dark": "Custom"}))
+        );
+        assert_eq!(
+            Settings::load(&env.path).unwrap().servers,
+            kept,
+            "the rest kept"
+        );
+        // Kept: the setting, not a preview, is in force.
+        assert_eq!(active_theme(&mut vcx).name.as_ref(), "Custom");
+        let state = vcx.update(|_, cx| cx.global::<ThemeState>().setting.clone());
+        assert_eq!(
+            state,
+            ThemeSetting::Dynamic {
+                mode: ThemeMode::System,
+                light: "Xorp Light".into(),
+                dark: "Custom".into(),
+            }
+        );
+        vcx.update(|_, cx| theme_global::set_system_appearance(Appearance::Light, cx));
+        assert_eq!(active_theme(&mut vcx).name.as_ref(), "Xorp Light");
+        vcx.update(|_, cx| theme_global::set_system_appearance(Appearance::Dark, cx));
+        assert_eq!(active_theme(&mut vcx).name.as_ref(), "Custom");
+    }
+
+    /// Enter with the string form replaces the string.
+    #[test]
+    fn picker_enter_replaces_string_form() {
+        let mut cx = TestAppContext::single();
+        let mut settings: Settings =
+            serde_json::from_value(serde_json::json!({"theme": "Xorp Light"})).unwrap();
+        settings.upsert_server(lab());
+        assert_eq!(settings.theme, ThemeSetting::Static("Xorp Light".into()));
+        let setting = settings.theme.clone();
+        let env = open(settings, &mut cx);
+        init_themes(setting, Appearance::Dark, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        assert_eq!(active_theme(&mut vcx).name.as_ref(), "Xorp Light");
+
+        vcx.simulate_keystrokes("cmd-k cmd-t up enter");
+        assert_eq!(saved_theme(&env), Some(serde_json::json!("Xorp Dark")));
+        assert_eq!(active_theme(&mut vcx).name.as_ref(), "Xorp Dark");
+        assert_eq!(
+            vcx.update(|_, cx| cx.global::<ThemeState>().setting.clone()),
+            ThemeSetting::Static("Xorp Dark".into())
+        );
+    }
+
+    /// Typing filters by case-insensitive substring and highlights (so
+    /// previews) the first match; a filter matching nothing leaves the
+    /// preview on the last highlighted theme.
+    #[test]
+    fn picker_filter_is_case_insensitive() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        init_themes(ThemeSetting::default(), Appearance::Dark, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.simulate_keystrokes("cmd-k cmd-t");
+        vcx.simulate_input("cUs");
+        assert_eq!(picker_rows(&env, &mut vcx), ["Custom"]);
+        assert_eq!(active_theme(&mut vcx).name.as_ref(), "Custom");
+        vcx.simulate_input("zzz");
+        assert!(picker_rows(&env, &mut vcx).is_empty());
+        assert_eq!(active_theme(&mut vcx).name.as_ref(), "Custom", "stays");
+        // Enter with nothing listed keeps the picker open.
+        vcx.simulate_keystrokes("enter");
+        assert!(theme_picker_open(&env, &mut vcx));
+        assert_eq!(saved_theme(&env), None);
+    }
+
+    /// Opening the picker closes an open menu first; with an overlay open,
+    /// ⌘K ⌘T does nothing.
+    #[test]
+    fn picker_closes_other_overlays_first() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        init_themes(ThemeSetting::default(), Appearance::Dark, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.open_panel_menu(PanelId::Tasks, point(px(400.), px(400.)), window, cx)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.panel_menu.is_some()));
+        vcx.simulate_keystrokes("cmd-k cmd-t");
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.theme_picker.is_some());
+            assert!(ws.panel_menu.is_none(), "one at a time");
+            assert!(ws.modal_open());
+        });
+        // While it is open, nothing else opens over it.
+        vcx.simulate_keystrokes("cmd-shift-n");
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.overlay.is_none());
+            assert!(ws.theme_picker.is_some());
+        });
+        vcx.simulate_keystrokes("escape");
+        assert!(!theme_picker_open(&env, &mut vcx));
+        // Focus goes back where it was before the menu, not to the menu.
+        assert!(sidebar_has_focus(&env, &mut vcx));
+
+        // An overlay open: the chord opens nothing.
+        vcx.simulate_keystrokes("cmd-shift-n");
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.overlay.is_some()));
+        vcx.simulate_keystrokes("cmd-k cmd-t");
+        assert!(!theme_picker_open(&env, &mut vcx));
     }
 }

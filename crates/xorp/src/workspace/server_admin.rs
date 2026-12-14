@@ -146,6 +146,7 @@ impl Workspace {
             return;
         }
         self.picker = None;
+        self.drop_theme_picker(cx);
         self.close_menus();
         let servers = self.servers.clone();
         let view = cx.new(|cx| AddServer::new(servers, Some(config), window, cx));
@@ -170,7 +171,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.overlay.is_some() || self.picker.is_some() {
+        if self.overlay.is_some() || self.picker.is_some() || self.theme_picker.is_some() {
             return;
         }
         self.close_menus();

@@ -164,7 +164,7 @@ use crate::keymap::{
     PrevTab, Reconnect, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
     SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight, TERMINAL_PANEL_CONTEXT,
     ToggleBottomDock, ToggleMaximizeBottom, ToggleResourcesDock, ToggleRightDock,
-    WORKSPACE_CONTEXT,
+    ToggleThemePicker, WORKSPACE_CONTEXT,
 };
 use crate::node::{NodeEvent, NodeSession, NodeState};
 use crate::plain_shell::{PlainShell, TerminalEvent};
@@ -185,7 +185,10 @@ use crate::tab_bar::{
 use crate::tasks::finish_notice;
 use crate::tasks_panel::{TasksPanel, TasksPanelEvent};
 use crate::terminal::{CellMetrics, TerminalPane, cell_metrics, size_for_bounds};
-use crate::theme::global::{ThemeNotices, set_system_appearance, take_theme_notices};
+use crate::theme::global::{
+    ThemeNotices, ThemeState, preview, set_setting, set_system_appearance, take_theme_notices,
+};
+use crate::theme::picker::{ThemePicker, ThemePickerEvent};
 use crate::theme::{ActiveThemeExt, TerminalTheme};
 use crate::tree::RowKey;
 use crate::tree_shell::{
@@ -348,6 +351,8 @@ pub struct Workspace {
     /// The container picker overlay. Never open with `overlay` (one overlay
     /// at a time).
     picker: Option<PickerState>,
+    /// The ⌘K ⌘T theme picker. Never open with another modal.
+    theme_picker: Option<ThemePickerState>,
     /// The ⌘↩ action menu. Never open with `overlay` or `picker`.
     menu: Option<MenuState>,
     /// A window-wide notice (a failed power action), until `_notice_timer`
@@ -397,6 +402,13 @@ pub struct Workspace {
     /// overview's addresses to go by): when it was sent, and the request while
     /// in flight.
     guest_fetches: HashMap<(String, u32), GuestFetch>,
+}
+
+/// The open theme picker; focus goes back to `return_focus` when it closes.
+struct ThemePickerState {
+    view: Entity<ThemePicker>,
+    return_focus: Option<FocusHandle>,
+    _events: Subscription,
 }
 
 /// The open action menu, for the row `key`, anchored at `anchor` (window
@@ -475,6 +487,7 @@ impl Workspace {
             resize_pending: false,
             drag: None,
             picker: None,
+            theme_picker: None,
             menu: None,
             notice: None,
             _notice_timer: None,
@@ -578,6 +591,7 @@ impl Workspace {
                     // is drawn follows the servers too.
                     ws.sync_overview_visibility(cx);
                     if ws.full_window() && ws.overlay.is_none() {
+                        ws.drop_theme_picker(cx);
                         ws.overlay = Some(ws.add_server_view(window, cx));
                     }
                     if !has_servers && sidebar_focused {
@@ -923,6 +937,7 @@ impl Workspace {
         });
         let events = cx.subscribe_in(&view, window, Self::on_address_event);
         self.picker = None;
+        self.drop_theme_picker(cx);
         self.close_menus();
         self.overlay = Some(Overlay::SshAddress {
             view,
@@ -1005,11 +1020,12 @@ impl Workspace {
         }
     }
 
-    /// An overlay, the container picker, the action menu, a panel menu,
-    /// the session menu or the changed-certificate prompt is open.
+    /// An overlay, the container or theme picker, the action menu, a panel
+    /// menu, the session menu or the changed-certificate prompt is open.
     fn modal_open(&self) -> bool {
         self.overlay.is_some()
             || self.picker.is_some()
+            || self.theme_picker.is_some()
             || self.menu.is_some()
             || self.panel_menu.is_some()
             || self.session_menu.is_some()
@@ -1029,6 +1045,7 @@ impl Workspace {
     ) {
         if self.overlay.is_some()
             || self.picker.is_some()
+            || self.theme_picker.is_some()
             || self.retrust.is_some()
             || self.panel_menu.is_some()
             || self.session_menu.is_some()
@@ -1084,6 +1101,111 @@ impl Workspace {
         self.menu = None;
         self.panel_menu = None;
         self.session_menu = None;
+    }
+
+    // ---- theme picker ----
+
+    /// ⌘K ⌘T: the theme picker, focused, after closing any menu. Not over
+    /// another overlay; over itself, it goes back as Esc does.
+    fn toggle_theme_picker(
+        &mut self,
+        _: &ToggleThemePicker,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.theme_picker.is_some() {
+            preview(None, cx);
+            self.close_theme_picker(window, cx);
+            return;
+        }
+        if self.overlay.is_some() || self.picker.is_some() || self.retrust.is_some() {
+            return;
+        }
+        // Asked before the menus close and the picker takes focus.
+        let return_focus = self.focus_before_menus(window, cx);
+        self.close_menus();
+        let view = cx.new(|cx| ThemePicker::new(window, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_theme_picker_event);
+        self.theme_picker = Some(ThemePickerState {
+            view,
+            return_focus,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn on_theme_picker_event(
+        &mut self,
+        _: &Entity<ThemePicker>,
+        event: &ThemePickerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let ThemePickerEvent::Confirmed(name) = event {
+            self.keep_theme(name, cx);
+        }
+        preview(None, cx);
+        self.close_theme_picker(window, cx);
+    }
+
+    /// Saves `name` into the setting's slot for the appearance in force
+    /// (keeping the rest of the file) and makes it the setting.
+    fn keep_theme(&self, name: &str, cx: &mut Context<Self>) {
+        let Some(state) = cx.try_global::<ThemeState>() else {
+            return;
+        };
+        let system = state.system;
+        let mut setting = state.setting.with_choice(name, system);
+        if let Some(path) = &self.settings_path {
+            match settings::Settings::load(path) {
+                Ok(mut saved) => {
+                    saved.set_theme_choice(name, system);
+                    // What the next launch will read.
+                    setting = saved.theme.clone();
+                    if let Err(e) = saved.save(path) {
+                        eprintln!("xorp: could not save {}: {e}", path.display());
+                    }
+                }
+                Err(e) => eprintln!("xorp: not saving the theme: {e}"),
+            }
+        }
+        set_setting(setting, cx);
+    }
+
+    /// Where focus was before any open menu took it (a menu's own focus
+    /// is about to go), else where it is.
+    fn focus_before_menus(&self, window: &Window, cx: &App) -> Option<FocusHandle> {
+        if let Some(menu) = &self.panel_menu {
+            return menu.return_focus.clone();
+        }
+        if let Some(menu) = &self.session_menu {
+            return menu.return_focus.clone();
+        }
+        if self.menu.is_some() {
+            // Where closing the action menu would put it.
+            return self.sidebar_shown().then(|| self.sidebar.focus_handle(cx));
+        }
+        window.focused(cx)
+    }
+
+    /// Closes the theme picker, giving focus back to where it was.
+    fn close_theme_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(picker) = self.theme_picker.take() else {
+            return;
+        };
+        match picker.return_focus {
+            Some(handle) => window.focus(&handle, cx),
+            None => self.focus_active(true, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// Drops the theme picker without moving focus, back on the theme from
+    /// before: for an overlay about to open in its place.
+    fn drop_theme_picker(&mut self, cx: &mut Context<Self>) {
+        if self.theme_picker.take().is_some() {
+            preview(None, cx);
+        }
     }
 
     fn focus_sidebar_or_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1374,6 +1496,7 @@ impl Workspace {
     /// The SSH connect view, with `host` in its input if given.
     fn open_connect(&mut self, host: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
+        self.drop_theme_picker(cx);
         self.close_menus();
         match (&self.overlay, host) {
             // Never pull focus off an open host key prompt.
@@ -1394,6 +1517,7 @@ impl Workspace {
     /// The add-server form. An open host key prompt keeps the connect view.
     fn open_add_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.picker = None;
+        self.drop_theme_picker(cx);
         self.close_menus();
         match &self.overlay {
             Some(Overlay::AddServer { view, .. }) => {
@@ -1430,7 +1554,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.picker.is_none() && self.retrust.is_none() {
+        if self.picker.is_none() && self.theme_picker.is_none() && self.retrust.is_none() {
             self.open_add_server(window, cx);
         }
     }
@@ -1600,6 +1724,7 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(Self::focus_sidebar))
             .on_action(cx.listener(Self::focus_terminal))
+            .on_action(cx.listener(Self::toggle_theme_picker))
             .bg(theme.background)
             .text_color(theme.foreground)
             .text_size(px(14.));
@@ -1626,6 +1751,11 @@ impl Render for Workspace {
                     cx,
                 )
             }))
+            .children(
+                self.theme_picker.as_ref().map(|p| {
+                    self.overlay("theme-picker-overlay", PICKER_HEIGHT, p.view.clone(), cx)
+                }),
+            )
             .children(self.menu_layer(cx))
             .children(self.panel_menu_layer(cx))
             .children(self.session_menu_layer(cx))

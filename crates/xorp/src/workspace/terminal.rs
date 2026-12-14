@@ -158,7 +158,7 @@ pub(super) struct SessionMenuState {
     pub(super) view: Entity<SessionMenu>,
     nodes: Vec<Entity<NodeSession>>,
     anchor: Point<Pixels>,
-    return_focus: Option<FocusHandle>,
+    pub(super) return_focus: Option<FocusHandle>,
     _events: Subscription,
 }
 

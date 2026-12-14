@@ -131,6 +131,9 @@ pub struct TerminalPane {
     /// IME composition in progress (not drawn in M1).
     marked_text: Option<String>,
     _focus_subscription: Subscription,
+    /// Tests: how many times ⌘K cleared the scrollback.
+    #[cfg(test)]
+    pub(crate) scrollback_clears: usize,
 }
 
 impl EventEmitter<PaneEvent> for TerminalPane {}
@@ -158,6 +161,8 @@ impl TerminalPane {
             hover_link: None,
             marked_text: None,
             _focus_subscription: focus_subscription,
+            #[cfg(test)]
+            scrollback_clears: 0,
         }
     }
 
@@ -390,6 +395,10 @@ impl TerminalPane {
 
     fn clear_scrollback(&mut self, _: &ClearScrollback, _: &mut Window, cx: &mut Context<Self>) {
         self.model.clear_scrollback();
+        #[cfg(test)]
+        {
+            self.scrollback_clears += 1;
+        }
         if let Some(find) = &mut self.find {
             let matches = self.model.search(&find.query);
             find.refresh_matches(matches);

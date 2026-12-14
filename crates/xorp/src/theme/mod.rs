@@ -2,6 +2,7 @@
 //! (see [`global`]), and the terminal's and charts' colours derived from it.
 
 pub mod global;
+pub mod picker;
 pub mod registry;
 pub mod resolve;
 pub mod schema;
