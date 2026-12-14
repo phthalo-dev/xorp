@@ -40,6 +40,8 @@ pub struct StatusColor {
 pub struct ThemeColors {
     pub background: Hsla,
     pub surface_background: Hsla,
+    /// Zed's main pane (the editor). Xorp's centre pages play that role.
+    pub editor_background: Hsla,
     pub elevated_surface_background: Hsla,
 
     pub border: Hsla,
@@ -177,6 +179,7 @@ pub fn resolve(content: &ThemeContent, base: &Theme) -> Theme {
         colors: ThemeColors {
             background: zed("background", b.background),
             surface_background: zed("surface.background", b.surface_background),
+            editor_background: zed("editor.background", b.editor_background),
             elevated_surface_background: zed(
                 "elevated_surface.background",
                 b.elevated_surface_background,
@@ -320,6 +323,7 @@ fn placeholder(c: Hsla) -> Theme {
         colors: ThemeColors {
             background: c,
             surface_background: c,
+            editor_background: c,
             elevated_surface_background: c,
             border: c,
             border_variant: c,

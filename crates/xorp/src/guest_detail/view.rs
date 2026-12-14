@@ -294,7 +294,7 @@ impl GuestDetail {
                     .cursor_pointer()
                     .text_color(if active { c.text } else { muted })
                     .when(active, |d| {
-                        d.bg(c.background).font_weight(FontWeight::MEDIUM)
+                        d.bg(c.editor_background).font_weight(FontWeight::MEDIUM)
                     })
                     .child(section.label())
                     .child(div().text_color(muted).child(section.key_hint()))
@@ -442,7 +442,7 @@ impl Render for GuestDetail {
             .flex_col()
             .gap(px(14.))
             .p(px(16.))
-            .bg(cx.theme().colors.background)
+            .bg(cx.theme().colors.editor_background)
             .text_color(cx.theme().colors.text)
             .text_size(px(13.))
             .child(header)

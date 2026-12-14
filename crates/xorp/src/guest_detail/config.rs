@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, div, prelude::FluentBuilder, px,
+    Subscription, Task, Window, div, px,
 };
 use proxmox_api::{
     ApiError, ConfigApplied, ConfigEdit, GuestConfig, GuestKind, PendingEntry, Upid,
@@ -1101,19 +1101,13 @@ impl ConfigSection {
         enabled: bool,
         cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
-        let theme = cx.theme().clone();
-        let c = &theme.colors;
-        div()
-            .id(id)
-            .px(px(12.))
-            .py(px(4.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(c.border)
-            .when(enabled, |d| d.cursor_pointer().bg(c.element_selected))
-            // Fades the outline with the label; no role is an element opacity.
-            .when(!enabled, |d| d.text_color(c.text_disabled).opacity(0.6))
-            .child(text)
+        crate::button::button(
+            id,
+            text,
+            crate::button::ButtonStyle::Filled,
+            enabled,
+            &cx.theme().colors,
+        )
     }
 }
 

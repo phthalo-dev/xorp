@@ -9,6 +9,7 @@
       "style": {
         "background": "#fafafa",
         "surface.background": "#fafafa",
+        "editor.background": "#fafafa",
         "toolbar.background": "#fafafa",
         "tab.active_background": "#fafafa",
         "terminal.background": "#fafafa",

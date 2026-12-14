@@ -17,6 +17,7 @@ use gpui::{
 use proxmox_api::PowerAction;
 use proxmox_api::tls::Fingerprint;
 
+use crate::button::ButtonStyle;
 use crate::host_key_prompt::button;
 use crate::keymap::{
     ACTION_MENU_CONTEXT, FocusNext, FocusPrev, MenuClose, MenuDown, MenuEnter, MenuReboot,
@@ -447,7 +448,7 @@ impl ActionMenu {
             "Cancel".into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
-            c.button_background,
+            ButtonStyle::Filled,
             c,
         )
         .on_click(cx.listener(|menu, _, _, cx| {
@@ -460,7 +461,7 @@ impl ActionMenu {
             item.label().trim_end_matches('…').to_owned().into(),
             &self.confirm_focus,
             self.confirm_focus.is_focused(window),
-            c.error.background,
+            ButtonStyle::Danger,
             c,
         )
         .on_click(cx.listener(move |menu, _, _, cx| {

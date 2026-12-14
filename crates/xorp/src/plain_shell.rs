@@ -276,16 +276,7 @@ impl Render for PlainShell {
 
         let banner = status.map(|text| {
             let banner_button = |id: &'static str, label: &'static str| {
-                div()
-                    .id(id)
-                    .flex_none()
-                    .px(px(10.))
-                    .py(px(3.))
-                    .rounded(px(4.))
-                    .bg(c.info.background)
-                    .text_color(c.text)
-                    .cursor_pointer()
-                    .child(label)
+                crate::button::button(id, label, crate::button::ButtonStyle::Accent, true, c)
                     // Keep the press from starting a selection underneath.
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             };

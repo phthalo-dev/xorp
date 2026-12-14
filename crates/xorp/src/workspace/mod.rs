@@ -1593,6 +1593,7 @@ impl Workspace {
         let (bottom, bottom_handle) = handle(self, DockSide::Bottom, cx).unzip();
         // Maximized, there is no inner edge to drag.
         let bottom_handle = bottom_handle.filter(|_| !self.maximized());
+        let centre_bg = cx.theme().colors.editor_background;
         div()
             .relative()
             .size_full()
@@ -1609,6 +1610,9 @@ impl Workspace {
                     .children(main.map(|main| {
                         div()
                             .debug_selector(|| "centre".into())
+                            // Zed's main pane: the editor's colour, not the
+                            // window's `background` behind everything.
+                            .bg(centre_bg)
                             .flex_1()
                             .min_h_0()
                             .w_full()

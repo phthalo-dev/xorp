@@ -11,12 +11,13 @@
 //! button and then Enter/Space on it. Escape cancels.
 
 use gpui::{
-    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement, IntoElement, ParentElement, Render, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Window, div, prelude::FluentBuilder, px,
 };
 use xorp_ssh::{HostSpec, SshConnection, SshError};
 
+use crate::button::ButtonStyle;
 use crate::keymap::{CancelPrompt, FocusNext, FocusPrev, HOST_KEY_PROMPT_CONTEXT};
 use crate::session::{self, NewHostKey, OpenFailure, SshEnv};
 use crate::theme::ActiveThemeExt;
@@ -320,27 +321,20 @@ fn two_lines(fingerprint: &str) -> String {
     }
 }
 
-/// A dialog button: `fill`, outlined in `border_focused` while focused.
+/// A dialog button in `style`, outlined in `border_focused` while focused.
 pub(crate) fn button(
     id: &'static str,
     label: SharedString,
     focus: &FocusHandle,
     focused: bool,
-    fill: Hsla,
+    style: ButtonStyle,
     c: &ThemeColors,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
+    crate::button::button(id, label, style, true, c)
         .track_focus(focus)
         .px(px(14.))
         .py(px(6.))
-        .rounded(px(5.))
-        .border_2()
-        .border_color(if focused { c.border_focused } else { fill })
-        .bg(fill)
-        .text_color(c.text)
-        .cursor_pointer()
-        .child(label)
+        .when(focused, |d| d.border_color(c.border_focused))
 }
 
 impl Render for HostKeyPrompt {
@@ -352,7 +346,7 @@ impl Render for HostKeyPrompt {
             self.trust_label.clone(),
             &self.trust_focus,
             self.trust_focus.is_focused(window),
-            c.info.background,
+            ButtonStyle::Accent,
             c,
         )
         .on_click(cx.listener(|_, _, _, cx| cx.emit(PromptEvent::Trust)));
@@ -361,7 +355,7 @@ impl Render for HostKeyPrompt {
             CANCEL_LABEL.into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
-            c.button_background,
+            ButtonStyle::Filled,
             c,
         )
         .on_click(cx.listener(|_, _, _, cx| cx.emit(PromptEvent::Cancel)));

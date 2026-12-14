@@ -1237,20 +1237,15 @@ impl Workspace {
         label: &'static str,
         cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
-        let theme = cx.theme().clone();
-        let c = &theme.colors;
-        div()
-            .id(id)
-            .flex_none()
-            .px(px(10.))
-            .py(px(3.))
-            .rounded(px(4.))
-            .bg(c.info.background)
-            .text_color(c.text)
-            .cursor_pointer()
-            .child(label)
-            // Keep the press from starting a selection underneath.
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        crate::button::button(
+            id,
+            label,
+            crate::button::ButtonStyle::Accent,
+            true,
+            &cx.theme().colors,
+        )
+        // Keep the press from starting a selection underneath.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
     }
 
     /// M1's banner over a disconnected (or reconnecting) node's windows.

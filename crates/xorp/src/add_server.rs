@@ -26,6 +26,7 @@ use gpui::{
 use proxmox_api::tls::{CertProblem, CertTrust, Fingerprint, ObservedTrust};
 use proxmox_api::{ApiError, Secret};
 
+use crate::button::ButtonStyle;
 use crate::host_key_prompt::{HostKeyPrompt, PromptEvent, button};
 use crate::keymap::{ADD_SERVER_CONTEXT, CancelServer, FocusNext, FocusPrev, SubmitServer};
 use crate::servers::{self, Servers};
@@ -727,7 +728,7 @@ impl Render for AddServer {
             "Cancel".into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
-            c.button_background,
+            ButtonStyle::Filled,
             c,
         )
         .on_click(cx.listener(|view, _, window, cx| view.cancel(window, cx)));
@@ -736,7 +737,7 @@ impl Render for AddServer {
             submit_label.into(),
             &self.submit_focus,
             self.submit_focus.is_focused(window),
-            c.info.background,
+            ButtonStyle::Accent,
             c,
         )
         .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx)));

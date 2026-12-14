@@ -21,6 +21,7 @@ use gpui::{
 };
 use proxmox_api::{GuestKind, Snapshot, Upid};
 
+use crate::button::ButtonStyle;
 use crate::guest_detail::config::BUSY_TEXT;
 use crate::guest_detail::view::detail_label;
 use crate::guest_detail::{DetailData, DetailKind};
@@ -455,19 +456,7 @@ impl SnapshotsSection {
         enabled: bool,
         cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
-        let theme = cx.theme().clone();
-        let c = &theme.colors;
-        div()
-            .id(id)
-            .px(px(10.))
-            .py(px(3.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(c.border)
-            .when(enabled, |d| d.cursor_pointer().bg(c.element_selected))
-            // Fades the outline with the label; no role is an element opacity.
-            .when(!enabled, |d| d.text_color(c.text_disabled).opacity(0.6))
-            .child(text)
+        crate::button::button(id, text, ButtonStyle::Filled, enabled, &cx.theme().colors)
     }
 
     fn form(&self, busy: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -547,7 +536,7 @@ impl SnapshotsSection {
             "Cancel".into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
-            c.button_background,
+            ButtonStyle::Filled,
             c,
         )
         .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx)));
@@ -556,7 +545,7 @@ impl SnapshotsSection {
             ask.label().into(),
             &self.confirm_focus,
             self.confirm_focus.is_focused(window),
-            c.error.background,
+            ButtonStyle::Danger,
             c,
         )
         .on_click(cx.listener(|this, _, window, cx| this.confirmed(window, cx)));

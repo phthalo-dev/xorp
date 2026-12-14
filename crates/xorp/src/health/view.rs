@@ -442,7 +442,7 @@ impl Render for ServerHealth {
             .flex_col()
             .gap(px(14.))
             .p(px(16.))
-            .bg(c.background)
+            .bg(c.editor_background)
             .text_color(c.text)
             .text_size(px(13.))
             .child(self.header(cx))

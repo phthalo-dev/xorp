@@ -16,6 +16,7 @@ use gpui::{
 use proxmox_api::{GuestInterface, GuestKind};
 
 use super::view::{GuestDetail, GuestDetailEvent};
+use crate::button::ButtonStyle;
 use crate::guest_addr::{AddrFailure, AddrSource, AddrState, GuestAddr, config_addrs, ranked};
 use crate::sidebar::Tooltip;
 use crate::theme::ActiveThemeExt;
@@ -258,11 +259,10 @@ impl GuestDetail {
                             .rounded(px(3.))
                             .text_size(px(11.))
                             .border_1()
-                            // Fainter than the SSH button's outline; no role.
-                            .border_color(muted.opacity(0.6))
+                            .border_color(c.border_variant)
                             .when(running, |d| {
                                 d.cursor_pointer()
-                                    .hover(|s| s.bg(c.element_active))
+                                    .hover(|s| s.bg(c.element_hover))
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.emit(GuestDetailEvent::Ssh(Some(ip)))
                                     }))
@@ -286,45 +286,34 @@ impl GuestDetail {
         }
 
         let disabled = ssh_disabled_reason(running);
-        let ssh_button = div()
-            .id("summary-ssh")
-            .flex_none()
-            .px(px(12.))
-            .py(px(5.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(muted)
-            .font_weight(FontWeight::MEDIUM)
-            .child(SSH_BUTTON)
+        let ssh_button = crate::button::button(
+            "summary-ssh",
+            SSH_BUTTON,
+            ButtonStyle::Filled,
+            disabled.is_none(),
+            c,
+        )
+        .font_weight(FontWeight::MEDIUM)
+        .when(disabled.is_none(), |d| {
+            d.on_click(cx.listener(|_, _, _, cx| cx.emit(GuestDetailEvent::Ssh(None))))
+        })
+        .when_some(disabled, |d, reason| {
+            d.tooltip(move |_, cx| cx.new(|_| Tooltip(SharedString::from(reason))).into())
+        });
+        let pct_enter = pct_enter_button(kind, running).map(|disabled| {
+            crate::button::button(
+                "summary-pct-enter",
+                PCT_ENTER_BUTTON,
+                ButtonStyle::Filled,
+                disabled.is_none(),
+                c,
+            )
             .when(disabled.is_none(), |d| {
-                d.cursor_pointer()
-                    .bg(c.button_background)
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(GuestDetailEvent::Ssh(None))))
+                d.on_click(cx.listener(|_, _, _, cx| cx.emit(GuestDetailEvent::PctEnter)))
             })
             .when_some(disabled, |d, reason| {
-                d.text_color(muted)
-                    .tooltip(move |_, cx| cx.new(|_| Tooltip(SharedString::from(reason))).into())
-            });
-        let pct_enter = pct_enter_button(kind, running).map(|disabled| {
-            div()
-                .id("summary-pct-enter")
-                .flex_none()
-                .px(px(12.))
-                .py(px(5.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(muted)
-                .child(PCT_ENTER_BUTTON)
-                .when(disabled.is_none(), |d| {
-                    d.cursor_pointer()
-                        .hover(|s| s.bg(c.ghost_element_hover))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(GuestDetailEvent::PctEnter)))
-                })
-                .when_some(disabled, |d, reason| {
-                    d.text_color(muted).tooltip(move |_, cx| {
-                        cx.new(|_| Tooltip(SharedString::from(reason))).into()
-                    })
-                })
+                d.tooltip(move |_, cx| cx.new(|_| Tooltip(SharedString::from(reason))).into())
+            })
         });
         let address_text = match &address {
             Some(address) => format!("{SET_ADDRESS} ({address})"),

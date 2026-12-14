@@ -252,7 +252,7 @@ pub fn range_switch<V: 'static>(
                 .cursor_pointer()
                 .text_color(if active { c.text } else { muted })
                 .when(active, |d| {
-                    d.bg(c.background).font_weight(FontWeight::MEDIUM)
+                    d.bg(c.editor_background).font_weight(FontWeight::MEDIUM)
                 })
                 .child(range_label(tf))
                 .child(div().text_color(muted).child(range_key(tf)))
@@ -1016,7 +1016,7 @@ impl Render for NodeDetail {
             .flex_col()
             .gap(px(14.))
             .p(px(16.))
-            .bg(c.background)
+            .bg(c.editor_background)
             .text_color(c.text)
             .text_size(px(13.))
             .child(match &self.pool {
