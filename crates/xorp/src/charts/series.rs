@@ -738,17 +738,14 @@ mod tests {
         let t = time_ticks_with(end - 7 * 86_400, end, Timeframe::Week, &|_| 0);
         assert!((7..=8).contains(&t.len()), "{t:?}");
         let labels: Vec<&str> = t.iter().map(|(_, l)| l.as_str()).collect();
-        assert_eq!(
-            labels,
-            ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
-        );
+        assert_eq!(labels, ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]);
     }
 
     #[test]
     fn time_ticks_local_offset_applies() {
-        // UTC+2: local midnight is 22:00 UTC the day before.
+        // UTC+2: Monday local midnight is Sunday 22:00 UTC.
         let t = time_ticks_with(SUN, SUN + 86_400, Timeframe::Week, &|_| 7200);
-        assert_eq!(t[0], (SUN + 22 * 3600, "Sun".to_string()));
+        assert_eq!(t[0], (SUN + 22 * 3600, "Mon".to_string()));
     }
 
     #[test]
