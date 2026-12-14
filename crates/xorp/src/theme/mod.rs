@@ -1,6 +1,7 @@
 //! Terminal and chart colour themes. M1 ships one fixed dark palette; full
 //! Zed-format themes arrive in M6.
 
+pub mod registry;
 pub mod resolve;
 pub mod schema;
 
