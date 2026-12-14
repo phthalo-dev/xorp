@@ -103,11 +103,75 @@ struct RawTheme {
     style: Map<String, Value>,
 }
 
-/// Parses a Zed theme family file. Fails only when the file isn't a family:
-/// not JSON, or missing `name`, `themes`, or a theme's `name` or
-/// `appearance`.
+/// `json` as strict JSON: Zed reads theme files leniently, so `//` and
+/// `/* */` comments and commas before `]` or `}` are dropped, outside
+/// strings only. A comment becomes spaces (its newlines kept), so an error
+/// still points at the right line.
+fn strict_json(json: &str) -> String {
+    // Comments out.
+    let mut plain = String::with_capacity(json.len());
+    let mut chars = json.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            plain.push(c);
+            match c {
+                '\\' => plain.extend(chars.next()),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('"', _) => {
+                in_string = true;
+                plain.push(c);
+            }
+            ('/', Some('/')) => while chars.next_if(|&n| n != '\n').is_some() {},
+            ('/', Some('*')) => {
+                chars.next();
+                plain.push_str("  ");
+                let mut star = false;
+                for n in chars.by_ref() {
+                    plain.push(if n == '\n' { n } else { ' ' });
+                    if star && n == '/' {
+                        break;
+                    }
+                    star = n == '*';
+                }
+            }
+            _ => plain.push(c),
+        }
+    }
+
+    // Trailing commas out.
+    let mut out = String::with_capacity(plain.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for (i, c) in plain.char_indices() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == ',' && plain[i + 1..].trim_start().starts_with([']', '}']) {
+            out.push(' ');
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Parses a Zed theme family file, read as leniently as Zed does (comments,
+/// trailing commas). Fails only when the file isn't a family: not JSON, or
+/// missing `name`, `themes`, or a theme's `name` or `appearance`.
 pub fn parse_family(json: &str) -> Result<ThemeFamilyContent, String> {
-    let raw: RawFamily = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let raw: RawFamily = serde_json::from_str(&strict_json(json)).map_err(|e| e.to_string())?;
     Ok(ThemeFamilyContent {
         name: raw.name,
         author: raw.author,
@@ -224,6 +288,46 @@ mod tests {
         assert_eq!(f.author.as_deref(), Some("A"));
         assert_eq!(f.themes[0].name, "T");
         assert_eq!(f.themes[0].appearance, Appearance::Dark);
+    }
+
+    #[test]
+    fn accepts_comments_and_trailing_commas() {
+        let json = r##"// A Zed theme, hand-edited.
+            {
+                "name": "F", /* the family */
+                "themes": [
+                    {
+                        "name": "T",
+                        "appearance": "dark", // for now
+                        "style": {
+                            "background": "#112233",
+                            "accents": ["#ff0000", ],
+                        },
+                    },
+                ],
+            }
+        "##;
+        let f = parse_family(json).expect("lenient JSON parses");
+        assert_eq!(f.name, "F");
+        assert_eq!(f.themes.len(), 1);
+        assert!(f.themes[0].style.get("background").is_some());
+        assert_eq!(f.themes[0].style.accents.len(), 1);
+    }
+
+    #[test]
+    fn comment_markers_inside_strings_are_kept() {
+        let json = r##"{
+            "name": "F /* not a comment */",
+            "author": "https://example.com/a \"quoted\" // still text,]",
+            "themes": [{"name": "T, }", "appearance": "light"}]
+        }"##;
+        let f = parse_family(json).unwrap();
+        assert_eq!(f.name, "F /* not a comment */");
+        assert_eq!(
+            f.author.as_deref(),
+            Some(r#"https://example.com/a "quoted" // still text,]"#)
+        );
+        assert_eq!(f.themes[0].name, "T, }");
     }
 
     #[test]
