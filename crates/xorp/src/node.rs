@@ -546,6 +546,9 @@ pub struct NodeSession {
     client_size: TermSize,
     sizer: ClientSizer,
     _opening: Option<Task<()>>,
+    /// Every size the workspace gave, for tests.
+    #[cfg(test)]
+    pub size_calls: Vec<TermSize>,
 }
 
 impl EventEmitter<NodeEvent> for NodeSession {}
@@ -588,6 +591,19 @@ impl NodeSession {
     pub fn guest_waiting(origin: NodeOrigin, name: String, reason: String) -> Self {
         let mut node = Self::waiting(origin, reason);
         node.name = Some(name);
+        node
+    }
+
+    /// An SSH node attaching over `channel` (a fake one), for tests.
+    #[cfg(test)]
+    pub fn attach_for_test(
+        host: String,
+        channel: PtyChannel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut node = Self::new(NodeOrigin::Ssh { host }, None, None);
+        node.attach(channel, window, cx);
         node
     }
 
@@ -725,6 +741,8 @@ impl NodeSession {
             client_size: INITIAL_SIZE,
             sizer: ClientSizer::default(),
             _opening: None,
+            #[cfg(test)]
+            size_calls: Vec::new(),
         }
     }
 
@@ -773,6 +791,8 @@ impl NodeSession {
     /// The size of the area the node's windows are shown in, in cells.
     /// Sends `refresh-client -C` only when it changed.
     pub fn set_client_size(&mut self, size: TermSize) {
+        #[cfg(test)]
+        self.size_calls.push(size);
         self.client_size = size;
         if let Some(link) = &mut self.link
             && let Some(line) = self.sizer.update(size)

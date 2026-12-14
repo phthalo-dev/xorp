@@ -27,3 +27,5 @@ proxmox-api = { path = "../proxmox-api", features = ["test-util"] }
 tempfile.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 russh.workspace = true
+# `PtyChannel::fake`, for a tmux node with no SSH behind it.
+xorp-ssh = { path = "../xorp-ssh", features = ["test-util"] }

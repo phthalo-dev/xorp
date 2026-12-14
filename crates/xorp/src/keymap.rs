@@ -18,6 +18,14 @@ pub const TEXT_INPUT_CONTEXT: &str = "TextInput";
 pub const HOST_KEY_PROMPT_CONTEXT: &str = "HostKeyPrompt";
 /// Key context of the workspace: the whole window once it holds a node.
 pub const WORKSPACE_CONTEXT: &str = "Workspace";
+/// Key context of the Terminal panel's body: its tab strip and the active
+/// tab. Terminal commands (⌘T, ⌘W, ⌘D…) bind here, so they act only while
+/// the panel has focus. Esc is never bound here: it goes to the shell.
+pub const TERMINAL_PANEL_CONTEXT: &str = "TerminalPanel";
+/// Key context of the centre (the detail tabs, until the overview).
+pub const CENTRE_CONTEXT: &str = "Centre";
+/// Key context of the open session menu (the Terminal panel's `⌄`).
+pub const SESSION_MENU_CONTEXT: &str = "SessionMenu";
 /// Key context of the add-server form.
 pub const ADD_SERVER_CONTEXT: &str = "AddServer";
 /// Key context of the container picker overlay.
@@ -95,6 +103,7 @@ actions!(
         ToggleBottomDock,
         ToggleRightDock,
         FocusSidebar,
+        FocusTerminal,
     ]
 );
 
@@ -194,6 +203,9 @@ pub fn bind_keys(cx: &mut App) {
     let connect = Some(CONNECT_CONTEXT);
     let prompt = Some(HOST_KEY_PROMPT_CONTEXT);
     let workspace = Some(WORKSPACE_CONTEXT);
+    let terminal_panel = Some(TERMINAL_PANEL_CONTEXT);
+    let centre = Some(CENTRE_CONTEXT);
+    let session_menu = Some(SESSION_MENU_CONTEXT);
     let picker = Some(CONTAINER_PICKER_CONTEXT);
     let add_server = Some(ADD_SERVER_CONTEXT);
     let sidebar = Some(SIDEBAR_CONTEXT);
@@ -217,17 +229,24 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-pageup", ScrollPageUp, terminal),
         KeyBinding::new("shift-pagedown", ScrollPageDown, terminal),
         // Workspace bindings apply wherever focus is inside the window: a
-        // pane, a status tab or an overlay.
-        KeyBinding::new("cmd-r", Reconnect, workspace),
+        // panel, the centre or an overlay.
         KeyBinding::new("cmd-shift-n", AddServer, workspace),
-        KeyBinding::new("cmd-t", NewTab, workspace),
-        KeyBinding::new("cmd-w", ClosePane, workspace),
-        KeyBinding::new("cmd-d", SplitRight, workspace),
-        KeyBinding::new("cmd-shift-d", SplitDown, workspace),
-        KeyBinding::new("cmd-alt-left", FocusLeft, workspace),
-        KeyBinding::new("cmd-alt-right", FocusRight, workspace),
-        KeyBinding::new("cmd-alt-up", FocusUp, workspace),
-        KeyBinding::new("cmd-alt-down", FocusDown, workspace),
+        // Terminal commands act only while the Terminal panel has focus.
+        KeyBinding::new("cmd-r", Reconnect, terminal_panel),
+        KeyBinding::new("cmd-t", NewTab, terminal_panel),
+        KeyBinding::new("cmd-w", ClosePane, terminal_panel),
+        KeyBinding::new("cmd-d", SplitRight, terminal_panel),
+        KeyBinding::new("cmd-shift-d", SplitDown, terminal_panel),
+        KeyBinding::new("cmd-alt-left", FocusLeft, terminal_panel),
+        KeyBinding::new("cmd-alt-right", FocusRight, terminal_panel),
+        KeyBinding::new("cmd-alt-up", FocusUp, terminal_panel),
+        KeyBinding::new("cmd-alt-down", FocusDown, terminal_panel),
+        KeyBinding::new("cmd-shift-e", ContainerShell, terminal_panel),
+        // A centre detail tab closes with ⌘W until the overview replaces
+        // the tabs.
+        KeyBinding::new("cmd-w", ClosePane, centre),
+        // ⌘1…⌘9 and the step keys select a Terminal tab from anywhere and
+        // focus it.
         // ⌘⇧[ arrives as `[` with shift, or as the `{` it types: bind both.
         KeyBinding::new("cmd-shift-[", PrevTab, workspace),
         KeyBinding::new("cmd-{", PrevTab, workspace),
@@ -242,13 +261,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-7", SelectTab7, workspace),
         KeyBinding::new("cmd-8", SelectTab8, workspace),
         KeyBinding::new("cmd-9", SelectTab9, workspace),
-        KeyBinding::new("cmd-shift-e", ContainerShell, workspace),
         // Dock keys follow the panels: ⌘B is whichever dock holds
         // Resources.
         KeyBinding::new("cmd-b", ToggleResourcesDock, workspace),
         KeyBinding::new("cmd-j", ToggleBottomDock, workspace),
         KeyBinding::new("cmd-alt-b", ToggleRightDock, workspace),
         KeyBinding::new("cmd-0", FocusSidebar, workspace),
+        KeyBinding::new("ctrl-`", FocusTerminal, workspace),
         // Tree keys act only while the sidebar has focus; other typing
         // there goes to its filter.
         KeyBinding::new("up", SidebarUp, sidebar),
@@ -303,6 +322,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("r", DockRight, panel_menu),
         KeyBinding::new("b", DockBottom, panel_menu),
         KeyBinding::new("escape", MenuClose, panel_menu),
+        KeyBinding::new("escape", MenuClose, session_menu),
         KeyBinding::new("enter", FindNext, find_bar),
         KeyBinding::new("shift-enter", FindPrev, find_bar),
         KeyBinding::new("escape", CloseFind, find_bar),
@@ -354,6 +374,57 @@ mod tests {
         let plain = KeyContext::parse(TERMINAL_CONTEXT).unwrap();
         assert!(pred.eval(&[find]));
         assert!(!pred.eval(&[plain]));
+    }
+
+    /// Bound actions' names for `keys` typed with focus in `contexts`
+    /// (outermost first).
+    fn bound(keys: &'static str, contexts: &[&str]) -> Vec<&'static str> {
+        let cx = gpui::TestAppContext::single();
+        let stack: Vec<KeyContext> = contexts
+            .iter()
+            .map(|c| KeyContext::parse(c).unwrap())
+            .collect();
+        let input = [gpui::Keystroke::parse(keys).unwrap()];
+        cx.update(move |cx| {
+            bind_keys(cx);
+            let keymap = cx.key_bindings();
+            let (bindings, _) = keymap.borrow().bindings_for_input(&input, &stack);
+            bindings.iter().map(|b| b.action().name()).collect()
+        })
+    }
+
+    /// Esc in a focused terminal pane, inside the Terminal panel, is the
+    /// shell's: nothing is bound to it there.
+    #[test]
+    fn escape_unbound_in_terminal_panel() {
+        let pane = [WORKSPACE_CONTEXT, TERMINAL_PANEL_CONTEXT, TERMINAL_CONTEXT];
+        assert_eq!(bound("escape", &pane), Vec::<&str>::new());
+    }
+
+    /// Terminal commands bind in the Terminal panel, not the workspace;
+    /// ⌘W also in the centre, for its detail tabs.
+    #[test]
+    fn terminal_commands_bind_in_the_panel() {
+        let ws = [WORKSPACE_CONTEXT];
+        let panel = [WORKSPACE_CONTEXT, TERMINAL_PANEL_CONTEXT];
+        for key in [
+            "cmd-t",
+            "cmd-w",
+            "cmd-d",
+            "cmd-shift-d",
+            "cmd-alt-left",
+            "cmd-r",
+            "cmd-shift-e",
+        ] {
+            assert_eq!(bound(key, &ws), Vec::<&str>::new(), "{key}");
+            assert_eq!(bound(key, &panel).len(), 1, "{key}");
+        }
+        assert_eq!(
+            bound("cmd-w", &[WORKSPACE_CONTEXT, CENTRE_CONTEXT]),
+            vec!["workspace::ClosePane"]
+        );
+        assert_eq!(bound("ctrl-`", &ws), vec!["workspace::FocusTerminal"]);
+        assert_eq!(bound("cmd-1", &ws), vec!["workspace::SelectTab1"]);
     }
 
     /// The range keys match in a chart range context, not with a text

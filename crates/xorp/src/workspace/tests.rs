@@ -625,40 +625,35 @@ mod workspace_tests {
         );
     }
 
-    /// ⌘J hides and shows the bottom dock (Tasks, while Terminal stays in
-    /// the centre), saving each time; hiding it with focus inside gives
-    /// focus back.
+    /// ⌘J hides and shows the bottom dock (Terminal, its active panel),
+    /// saving each time; hiding it with focus inside gives focus back.
     #[test]
     fn cmd_j_toggles_bottom_dock() {
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
         assert!(dock_visible(&env, DockSide::Bottom, &mut vcx));
-        assert!(
-            env.ws
-                .read_with(&vcx, |ws, _| ws.panel_shown(PanelId::Tasks))
-        );
-        env.window
-            .update(&mut vcx, |ws, window, cx| {
-                let handle = ws.tasks_panel.focus_handle(cx);
-                window.focus(&handle, cx)
-            })
-            .unwrap();
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.panel_shown(PanelId::Terminal));
+            assert!(!ws.panel_shown(PanelId::Tasks));
+        });
+        let terminal_focused = |vcx: &mut VisualTestContext| {
+            env.window
+                .update(vcx, |ws, window, cx| {
+                    ws.terminal_focus.contains_focused(window, cx)
+                })
+                .unwrap()
+        };
+        assert!(terminal_focused(&mut vcx), "the empty panel has focus");
 
         vcx.simulate_keystrokes("cmd-j");
         assert!(!dock_visible(&env, DockSide::Bottom, &mut vcx));
         assert!(
             !env.ws
-                .read_with(&vcx, |ws, _| ws.panel_shown(PanelId::Tasks))
+                .read_with(&vcx, |ws, _| ws.panel_shown(PanelId::Terminal))
         );
         assert!(!saved_layout(&env).bottom.visible);
-        let tasks_focused = env
-            .window
-            .update(&mut vcx, |ws, window, cx| {
-                ws.tasks_panel.focus_handle(cx).contains_focused(window, cx)
-            })
-            .unwrap();
-        assert!(!tasks_focused, "focus left the hidden dock");
+        assert!(!terminal_focused(&mut vcx), "focus left the hidden dock");
 
         vcx.simulate_keystrokes("cmd-j");
         assert!(dock_visible(&env, DockSide::Bottom, &mut vcx));
@@ -1039,8 +1034,18 @@ mod workspace_tests {
         }
     }
 
+    /// The centre's tabs (the detail tabs) and its active one.
     fn order(env: &Env, cx: &mut TestAppContext) -> (Vec<TabKey>, Option<usize>) {
-        env.ws.read_with(cx, |ws, _| (ws.order.clone(), ws.active))
+        env.ws
+            .read_with(cx, |ws, _| (ws.centre_order.clone(), ws.centre_active))
+    }
+
+    /// Makes `key` the centre's active tab, as a click on it does.
+    fn activate_centre(env: &Env, key: TabKey, vcx: &mut VisualTestContext) {
+        env.window
+            .update(vcx, |ws, window, cx| ws.activate(key, window, cx))
+            .unwrap();
+        vcx.run_until_parked();
     }
 
     fn open_detail(env: &Env, vmid: u32, cx: &mut TestAppContext) {
@@ -1198,13 +1203,12 @@ mod workspace_tests {
         ]);
         let mut cx = TestAppContext::single();
         let env = open(settings, &mut cx);
-        // The guest session comes back too, as its own (status) tab.
+        // The guest session comes back too, as its own (status) tab in
+        // the Terminal panel.
+        assert_eq!(order(&env, &mut cx), (vec![detail_key("s1", 102)], Some(0)));
         assert_eq!(
-            order(&env, &mut cx),
-            (
-                vec![detail_key("s1", 102), TabKey::Status { node: 0 }],
-                Some(0)
-            )
+            env.ws.read_with(&cx, |ws, _| (ws.order.clone(), ws.active)),
+            (vec![TabKey::Status { node: 0 }], Some(0))
         );
         assert_eq!(saved_details(&env), vec![kept.clone(), guest.clone()]);
         // A later save keeps the guest entry, in tab order.
@@ -1236,7 +1240,7 @@ mod workspace_tests {
         vcx.simulate_keystrokes("cmd-w");
         assert_eq!(
             env.ws
-                .read_with(&vcx, |ws, _| (ws.order.clone(), ws.active)),
+                .read_with(&vcx, |ws, _| (ws.centre_order.clone(), ws.centre_active)),
             (vec![detail_key("s1", 101)], Some(0))
         );
         assert_eq!(
@@ -1257,36 +1261,42 @@ mod workspace_tests {
         env.window
             .update(&mut vcx, |ws, window, _| {
                 assert!(!ws.has_tabs());
-                assert!(ws.status_focus.is_focused(window), "the empty area");
+                assert!(ws.centre_focus.is_focused(window), "the empty centre");
             })
             .unwrap();
         assert_eq!(saved_details(&env), vec![]);
     }
 
-    /// ⌘1…⌘9 and ⌘⇧[ ] reach detail tabs like any other; a detail tab
-    /// ignores ⌘D, ⌘⇧D, ⌘⌥arrows, ⌘T and ⌘R.
+    /// ⌘1…⌘9 and ⌘⇧[ ] select Terminal tabs only, so they leave the
+    /// centre's detail tabs be; a detail tab ignores ⌘D, ⌘⇧D, ⌘⌥arrows,
+    /// ⌘T and ⌘R (Terminal commands, bound in the Terminal panel only).
     #[test]
-    fn cmd_digit_selects_detail() {
+    fn cmd_digit_leaves_detail_tabs() {
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
         set_guests(&env, "s1", &mut cx);
         open_detail(&env, 101, &mut cx);
         open_detail(&env, 102, &mut cx);
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
-        let active = |vcx: &mut VisualTestContext| env.ws.read_with(vcx, |ws, _| ws.active);
+        let active = |vcx: &mut VisualTestContext| env.ws.read_with(vcx, |ws, _| ws.centre_active);
         assert_eq!(active(&mut vcx), Some(1));
-        vcx.simulate_keystrokes("cmd-1");
-        assert_eq!(active(&mut vcx), Some(0));
-        vcx.simulate_keystrokes("cmd-2");
+        vcx.simulate_keystrokes("cmd-1 cmd-} cmd-{");
         assert_eq!(active(&mut vcx), Some(1));
-        vcx.simulate_keystrokes("cmd-9");
-        assert_eq!(active(&mut vcx), Some(1), "no such tab");
-        vcx.simulate_keystrokes("cmd-}");
-        assert_eq!(active(&mut vcx), Some(0));
+        let focused = env
+            .window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.details[1].view.focus_handle(cx).is_focused(window)
+            })
+            .unwrap();
+        assert!(focused, "no Terminal tab: focus stays");
         vcx.simulate_keystrokes("cmd-d cmd-shift-d cmd-alt-left cmd-t cmd-r");
         assert_eq!(
-            env.ws.read_with(&vcx, |ws, _| (ws.order.len(), ws.active)),
-            (2, Some(0))
+            env.ws.read_with(&vcx, |ws, _| (
+                ws.centre_order.len(),
+                ws.centre_active,
+                ws.nodes.len()
+            )),
+            (2, Some(1), 0)
         );
     }
 
@@ -1349,7 +1359,7 @@ mod workspace_tests {
             [101, 102].map(|vmid| data(&env, vmid, vcx).read_with(vcx, |d, _| d.visible))
         };
         assert_eq!(visible(&mut vcx), [false, true]);
-        vcx.simulate_keystrokes("cmd-1");
+        activate_centre(&env, detail_key("s1", 101), &mut vcx);
         assert_eq!(visible(&mut vcx), [true, false]);
 
         vcx.simulate_visibility_change(WindowVisibility::Hidden);
@@ -1459,7 +1469,7 @@ mod workspace_tests {
         vcx.simulate_keystrokes("cmd-i");
         assert_eq!(
             env.ws
-                .read_with(&vcx, |ws, _| (ws.order.clone(), ws.active)),
+                .read_with(&vcx, |ws, _| (ws.centre_order.clone(), ws.centre_active)),
             (vec![node_key("s1", "pve1")], Some(0))
         );
         let focused = |vcx: &mut VisualTestContext| {
@@ -1485,7 +1495,7 @@ mod workspace_tests {
 
         select_row(&env, &node_row(), &mut vcx);
         vcx.simulate_keystrokes("cmd-i");
-        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.order.len()), 1);
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.centre_order.len()), 1);
         assert!(focused(&mut vcx));
         assert!(nodes(&env, &mut vcx).is_empty(), "no shell opened");
     }
@@ -1505,13 +1515,13 @@ mod workspace_tests {
         vcx.simulate_keystrokes("cmd-i");
         assert_eq!(
             env.ws
-                .read_with(&vcx, |ws, _| (ws.order.clone(), ws.active)),
+                .read_with(&vcx, |ws, _| (ws.centre_order.clone(), ws.centre_active)),
             (vec![detail_key("s1", 102)], Some(0))
         );
         // On a server row it does nothing.
         select_row(&env, &RowKey::Server("s1".into()), &mut vcx);
         vcx.simulate_keystrokes("cmd-i");
-        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.order.len()), 1);
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.centre_order.len()), 1);
     }
 
     /// Enter on a node row still opens its shell, not its node tab.
@@ -1657,7 +1667,7 @@ mod workspace_tests {
         assert_eq!(range(&mut vcx), Timeframe::Day);
         vcx.simulate_keystrokes("escape escape");
         vcx.simulate_keystrokes("cmd-w");
-        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.order.len()), 0);
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.centre_order.len()), 0);
         assert!(!data.read_with(&vcx, |d, _| d.visible), "closed: hidden");
     }
 
@@ -1681,7 +1691,7 @@ mod workspace_tests {
             )
         };
         assert_eq!(visible(&mut vcx), (false, true));
-        vcx.simulate_keystrokes("cmd-1");
+        activate_centre(&env, node_key("s1", "pve1"), &mut vcx);
         assert_eq!(visible(&mut vcx), (true, false));
         vcx.simulate_visibility_change(WindowVisibility::Hidden);
         assert_eq!(visible(&mut vcx), (false, false));
@@ -1912,16 +1922,17 @@ mod workspace_tests {
         // Back to the detail tab, then SSH again: the session is focused,
         // not opened twice.
         open_detail(&env, 101, &mut cx);
-        assert!(matches!(
-            env.ws.read_with(&cx, |ws, _| ws.active_key()),
-            Some(TabKey::Detail { .. })
-        ));
+        env.ws.read_with(&cx, |ws, _| {
+            assert!(matches!(ws.centre_key(), Some(TabKey::Detail { .. })));
+            assert_eq!(ws.zone, Zone::Centre);
+        });
         ssh_to(&env, 101, None, &mut cx);
         assert_eq!(nodes(&env, &mut cx).len(), 1);
-        let active = env
-            .ws
-            .read_with(&cx, |ws, _| ws.active_key().and_then(|k| k.node()));
+        let (active, zone) = env.ws.read_with(&cx, |ws, _| {
+            (ws.active_key().and_then(|k| k.node()), ws.zone)
+        });
         assert_eq!(active, Some(0));
+        assert_eq!(zone, Zone::Terminal, "the session is focused");
     }
 
     #[test]
@@ -2462,5 +2473,428 @@ mod workspace_tests {
         servers(&env, &mut cx).update(&mut cx, |s, cx| s.remove("s1", cx));
         cx.run_until_parked();
         crate::runtime::tokio().block_on(server.stop());
+    }
+
+    // ---- the Terminal panel ----
+
+    /// A tmux on the far end of a fake channel: it answers every command
+    /// the node writes (one window @0 holding pane %0) and keeps the lines.
+    struct FakeTmux {
+        pty: xorp_ssh::FakePty,
+        number: u64,
+    }
+
+    impl FakeTmux {
+        /// Answers what the node wrote since last time; those lines.
+        fn answer(&mut self) -> Vec<String> {
+            let bytes = self.pty.written();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let mut reply = String::new();
+            let mut lines = Vec::new();
+            for line in text.lines() {
+                self.number += 1;
+                let n = self.number;
+                let body = if line.starts_with("list-windows") {
+                    "@0 0 b25d,80x24,0,0,0 1 bash\n"
+                } else if line.starts_with("list-panes") {
+                    "%0 @0 1\n"
+                } else {
+                    ""
+                };
+                reply.push_str(&format!("%begin 1 {n} 1\n{body}%end 1 {n} 1\n"));
+                lines.push(line.to_owned());
+            }
+            if !reply.is_empty() {
+                self.pty.output(reply.as_bytes());
+            }
+            lines
+        }
+
+        /// Runs the app and answers until nothing more is written; every
+        /// line written meanwhile.
+        fn settle(&mut self, cx: &mut VisualTestContext) -> Vec<String> {
+            let mut all = Vec::new();
+            let mut quiet = 0;
+            for _ in 0..40 {
+                cx.executor().advance_clock(Duration::from_millis(50));
+                cx.run_until_parked();
+                let lines = self.answer();
+                if lines.is_empty() {
+                    quiet += 1;
+                    if quiet == 2 {
+                        break;
+                    }
+                } else {
+                    quiet = 0;
+                }
+                all.extend(lines);
+            }
+            all
+        }
+    }
+
+    fn resizes(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .filter(|l| l.starts_with("refresh-client -C"))
+            .cloned()
+            .collect()
+    }
+
+    /// Adds an SSH node attached to a [`FakeTmux`] and shows it, focused.
+    fn fake_node(env: &Env, vcx: &mut VisualTestContext) -> FakeTmux {
+        let (channel, pty) = xorp_ssh::PtyChannel::fake();
+        env.window
+            .update(vcx, |ws, window, cx| {
+                let node =
+                    cx.new(|cx| NodeSession::attach_for_test("fake".into(), channel, window, cx));
+                ws.push_node(node, false, window, cx);
+                ws.rebuild(Some, window, cx);
+                ws.show_node(ws.nodes.len() - 1, window, cx);
+            })
+            .unwrap();
+        let mut tmux = FakeTmux { pty, number: 0 };
+        tmux.settle(vcx);
+        let index = env.ws.read_with(vcx, |ws, _| ws.nodes.len() - 1);
+        assert_eq!(
+            env.ws
+                .read_with(vcx, |ws, cx| ws.nodes[index].node.read(cx).state.clone()),
+            NodeState::Attached
+        );
+        tmux
+    }
+
+    /// The fake node's pane %0.
+    fn fake_pane(env: &Env, vcx: &mut VisualTestContext) -> Entity<crate::terminal::TerminalPane> {
+        env.ws.read_with(vcx, |ws, cx| {
+            let node = ws.nodes.last().unwrap().node.read(cx);
+            node.pane(PaneId(0)).expect("pane %0 exists")
+        })
+    }
+
+    fn pane_focused(env: &Env, vcx: &mut VisualTestContext) -> bool {
+        let pane = fake_pane(env, vcx);
+        env.window
+            .update(vcx, |_, window, cx| {
+                pane.focus_handle(cx).is_focused(window)
+            })
+            .unwrap()
+    }
+
+    fn sidebar_has_focus(env: &Env, vcx: &mut VisualTestContext) -> bool {
+        env.window
+            .update(vcx, |ws, window, cx| {
+                ws.sidebar.focus_handle(cx).contains_focused(window, cx)
+            })
+            .unwrap()
+    }
+
+    /// The sizes the workspace gave the fake node since the last call.
+    fn size_calls(env: &Env, vcx: &mut VisualTestContext) -> Vec<TermSize> {
+        let node = env
+            .ws
+            .read_with(vcx, |ws, _| ws.nodes.last().unwrap().node.clone());
+        node.update(vcx, |n, _| std::mem::take(&mut n.size_calls))
+    }
+
+    /// Review Focus #1: ⌘J hides the bottom dock holding Terminal; the
+    /// session stays attached and is given no size, even when the window
+    /// is resized meanwhile. ⌘J shows it again: exactly one size, the
+    /// panel body's (tmux hears it only if it changed).
+    #[test]
+    fn hidden_terminal_keeps_sessions_and_resizes_once_on_show() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()));
+        tmux.settle(&mut vcx);
+        size_calls(&env, &mut vcx);
+
+        // Hidden and shown again at the same size.
+        vcx.simulate_keystrokes("cmd-j");
+        let written = tmux.settle(&mut vcx);
+        assert!(!env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()));
+        assert_eq!(state_of_entity(&env, &mut vcx), NodeState::Attached);
+        assert_eq!(size_calls(&env, &mut vcx), vec![]);
+        assert_eq!(resizes(&written), Vec::<String>::new());
+        vcx.simulate_keystrokes("cmd-j");
+        let written = tmux.settle(&mut vcx);
+        let size = env.ws.read_with(&vcx, |ws, _| ws.content_size).unwrap();
+        assert_eq!(size_calls(&env, &mut vcx), vec![size]);
+        assert_eq!(resizes(&written), Vec::<String>::new(), "unchanged");
+
+        // Hidden, the window resized, then shown.
+        vcx.simulate_keystrokes("cmd-j");
+        vcx.simulate_resize(gpui::size(px(1400.), px(1000.)));
+        let written = tmux.settle(&mut vcx);
+        assert_eq!(size_calls(&env, &mut vcx), vec![], "hidden: no size");
+        assert_eq!(resizes(&written), Vec::<String>::new());
+        vcx.simulate_keystrokes("cmd-j");
+        let written = tmux.settle(&mut vcx);
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()));
+        let new = env.ws.read_with(&vcx, |ws, _| ws.content_size).unwrap();
+        assert_ne!(new, size);
+        assert_eq!(size_calls(&env, &mut vcx), vec![new]);
+        assert_eq!(
+            resizes(&written),
+            vec![format!("refresh-client -C {}x{}", new.cols, new.rows)]
+        );
+        assert_eq!(state_of_entity(&env, &mut vcx), NodeState::Attached);
+
+        // A window off screen is not shown either.
+        vcx.simulate_visibility_change(gpui::WindowVisibility::Hidden);
+        vcx.simulate_resize(gpui::size(px(1200.), px(900.)));
+        tmux.settle(&mut vcx);
+        assert!(!env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()));
+        assert_eq!(size_calls(&env, &mut vcx), vec![], "off screen: no size");
+        vcx.simulate_visibility_change(gpui::WindowVisibility::Visible);
+        tmux.settle(&mut vcx);
+        let last = env.ws.read_with(&vcx, |ws, _| ws.content_size).unwrap();
+        assert_eq!(size_calls(&env, &mut vcx), vec![last]);
+    }
+
+    fn state_of_entity(env: &Env, vcx: &mut VisualTestContext) -> NodeState {
+        env.ws.read_with(vcx, |ws, cx| {
+            ws.nodes.last().unwrap().node.read(cx).state.clone()
+        })
+    }
+
+    /// Terminal moved to the left dock is drawn there with its session
+    /// still attached, resized once to its new body.
+    #[test]
+    fn moving_terminal_left_keeps_sessions() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.settle(&mut vcx);
+        size_calls(&env, &mut vcx);
+
+        env.window
+            .update(&mut vcx, |ws, _, cx| {
+                ws.move_panel(PanelId::Terminal, DockSide::Left, cx)
+            })
+            .unwrap();
+        let written = tmux.settle(&mut vcx);
+        env.ws.read_with(&vcx, |ws, _| {
+            assert_eq!(ws.shown_panel(DockSide::Left), Some(PanelId::Terminal));
+            assert!(ws.terminal_shown());
+            assert_eq!(ws.nodes.len(), 1);
+        });
+        assert_eq!(state_of_entity(&env, &mut vcx), NodeState::Attached);
+        assert_eq!(resizes(&written).len(), 1, "{written:?}");
+        let size = env.ws.read_with(&vcx, |ws, _| ws.content_size).unwrap();
+        assert_eq!(size_calls(&env, &mut vcx), vec![size], "once");
+        assert_eq!(
+            saved_layout(&env).left.panels,
+            vec![PanelId::Resources, PanelId::Terminal]
+        );
+    }
+
+    /// ⌘T in the centre does nothing; in the Terminal panel it opens a
+    /// tmux window.
+    #[test]
+    fn terminal_commands_need_terminal_focus() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.settle(&mut vcx);
+        let new_windows =
+            |lines: &[String]| lines.iter().filter(|l| l.starts_with("new-window")).count();
+
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                window.focus(&ws.centre_focus, cx)
+            })
+            .unwrap();
+        vcx.simulate_keystrokes("cmd-t cmd-d cmd-shift-d");
+        let written = tmux.settle(&mut vcx);
+        assert_eq!(new_windows(&written), 0, "{written:?}");
+        assert!(
+            !written.iter().any(|l| l.starts_with("split-window")),
+            "{written:?}"
+        );
+
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.show_terminal(true, window, cx)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        assert!(pane_focused(&env, &mut vcx));
+        vcx.simulate_keystrokes("cmd-t");
+        let written = tmux.settle(&mut vcx);
+        assert_eq!(new_windows(&written), 1, "{written:?}");
+    }
+
+    /// Review Focus #5: Esc in a focused pane goes to the shell, as
+    /// `\x1b`, and focus stays.
+    #[test]
+    fn esc_in_terminal_goes_to_shell() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.settle(&mut vcx);
+        assert!(pane_focused(&env, &mut vcx));
+
+        vcx.simulate_keystrokes("escape");
+        let written = tmux.settle(&mut vcx);
+        assert_eq!(
+            written
+                .iter()
+                .filter(|l| l.starts_with("send-keys"))
+                .collect::<Vec<_>>(),
+            vec!["send-keys -H -t %0 1b"]
+        );
+        assert!(pane_focused(&env, &mut vcx), "focus stays on the pane");
+    }
+
+    /// ⌃` from outside shows Terminal and focuses its pane; from inside
+    /// it goes to the centre's active tab, or the sidebar with none.
+    #[test]
+    fn ctrl_backtick_toggles_terminal_focus() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_guests(&env, "s1", &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.settle(&mut vcx);
+        vcx.simulate_keystrokes("cmd-j");
+        assert!(!env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()));
+        assert!(!pane_focused(&env, &mut vcx));
+
+        vcx.simulate_keystrokes("ctrl-`");
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()));
+        assert!(pane_focused(&env, &mut vcx));
+
+        vcx.simulate_keystrokes("ctrl-`");
+        assert!(!pane_focused(&env, &mut vcx));
+        assert!(
+            sidebar_has_focus(&env, &mut vcx),
+            "no centre tab: the sidebar"
+        );
+        assert!(
+            env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()),
+            "the panel stays"
+        );
+
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.open_detail("s1", 101, window, cx)
+            })
+            .unwrap();
+        vcx.simulate_keystrokes("ctrl-`");
+        assert!(pane_focused(&env, &mut vcx));
+        vcx.simulate_keystrokes("ctrl-`");
+        let detail_focused = env
+            .window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.details[0]
+                    .view
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            })
+            .unwrap();
+        assert!(detail_focused);
+    }
+
+    /// ⌘1 from the sidebar, with the bottom dock hidden, shows Terminal and
+    /// focuses its first tab.
+    #[test]
+    fn cmd_digit_from_sidebar_focuses_terminal_tab() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.settle(&mut vcx);
+        vcx.simulate_keystrokes("cmd-j cmd-0");
+        assert!(sidebar_has_focus(&env, &mut vcx));
+
+        vcx.simulate_keystrokes("cmd-1");
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()));
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.active), Some(0));
+        assert!(pane_focused(&env, &mut vcx));
+
+        vcx.simulate_keystrokes("cmd-0 cmd-}");
+        assert!(pane_focused(&env, &mut vcx), "the step keys too");
+    }
+
+    /// The `⌄` menu lists the open sessions, then Connect via SSH…; a
+    /// session opens a window in it, Connect opens the connect overlay. It
+    /// is one overlay at a time. `+` with no session connects.
+    #[test]
+    fn plus_menu_lists_sessions_and_connect() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[OpenNode::Ssh("pve1".into())]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.settle(&mut vcx);
+        let open_menu = |vcx: &mut VisualTestContext| {
+            env.window
+                .update(vcx, |ws, window, cx| {
+                    ws.open_session_menu(point(px(300.), px(300.)), window, cx)
+                })
+                .unwrap();
+            vcx.run_until_parked();
+        };
+        open_menu(&mut vcx);
+        let labels = env.ws.read_with(&vcx, |ws, cx| {
+            ws.session_menu.as_ref().map(|m| m.view.read(cx).labels())
+        });
+        assert_eq!(
+            labels,
+            Some(vec![
+                "pve1".to_owned(),
+                "fake".to_owned(),
+                "Connect via SSH…".to_owned()
+            ])
+        );
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.modal_open()));
+        vcx.simulate_keystrokes("cmd-shift-n");
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.session_menu.is_none(), "one overlay at a time");
+            assert!(matches!(ws.overlay, Some(Overlay::AddServer { .. })));
+        });
+        vcx.simulate_keystrokes("escape");
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.overlay.is_none()));
+
+        open_menu(&mut vcx);
+        let menu = env
+            .ws
+            .read_with(&vcx, |ws, _| ws.session_menu.as_ref().unwrap().view.clone());
+        menu.update(&mut vcx, |m, cx| m.choose(1, cx));
+        let written = tmux.settle(&mut vcx);
+        assert_eq!(
+            written
+                .iter()
+                .filter(|l| l.starts_with("new-window"))
+                .count(),
+            1,
+            "{written:?}"
+        );
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.session_menu.is_none()));
+
+        open_menu(&mut vcx);
+        let menu = env
+            .ws
+            .read_with(&vcx, |ws, _| ws.session_menu.as_ref().unwrap().view.clone());
+        menu.update(&mut vcx, |m, cx| m.choose(2, cx));
+        vcx.run_until_parked();
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.session_menu.is_none());
+            assert!(matches!(ws.overlay, Some(Overlay::Connect { .. })));
+        });
+
+        let env = open(with_lab(&[]), &mut cx);
+        env.window
+            .update(&mut cx, |ws, window, cx| ws.plus(window, cx))
+            .unwrap();
+        assert!(env.ws.read_with(&cx, |ws, _| matches!(
+            ws.overlay,
+            Some(Overlay::Connect { .. })
+        )));
     }
 }

@@ -81,7 +81,10 @@ impl Workspace {
                 }
                 // A detail tab's label follows its guest's name.
                 if self.details.iter().any(|d| d.server == *server) {
-                    if let Some(key) = self.active_key().filter(|k| self.detail(k).is_some()) {
+                    if let Some(key) = self
+                        .centre_key()
+                        .filter(|k| self.zone == Zone::Centre && self.detail(k).is_some())
+                    {
                         let title = self.label(&key, cx);
                         window.set_window_title(&title);
                     }

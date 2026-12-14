@@ -1,4 +1,15 @@
 use super::*;
+use gpui::EventEmitter;
+
+use crate::keymap::{MenuClose, SESSION_MENU_CONTEXT};
+
+/// The session menu's last item.
+pub(super) const CONNECT_VIA_SSH: &str = "Connect via SSH…";
+const SESSION_MENU_WIDTH: f32 = 220.;
+/// The Terminal panel's `+` and `⌄` buttons' width.
+const STRIP_BUTTON_WIDTH: f32 = 28.;
+/// The empty Terminal panel's text.
+const NO_SESSION_TEXT: &str = "No shell open. + connects via SSH.";
 
 pub(super) struct NodeEntry {
     pub(super) node: Entity<NodeSession>,
@@ -44,6 +55,113 @@ pub(super) fn resize_cursor(divider: &Divider) -> CursorStyle {
     } else {
         CursorStyle::ResizeUpDown
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionMenuEvent {
+    /// A new window in the session at this place in the menu.
+    Session(usize),
+    Connect,
+    Close,
+}
+
+/// The Terminal panel's `⌄` menu: each open session (a new window in it),
+/// then Connect via SSH….
+pub struct SessionMenu {
+    sessions: Vec<String>,
+    focus_handle: FocusHandle,
+    theme: TerminalTheme,
+}
+
+impl EventEmitter<SessionMenuEvent> for SessionMenu {}
+
+impl SessionMenu {
+    pub fn new(sessions: Vec<String>, cx: &mut Context<Self>) -> Self {
+        SessionMenu {
+            sessions,
+            focus_handle: cx.focus_handle(),
+            theme: TerminalTheme::default_dark(),
+        }
+    }
+
+    /// Every item's text, in order.
+    pub fn labels(&self) -> Vec<String> {
+        let mut labels = self.sessions.clone();
+        labels.push(CONNECT_VIA_SSH.to_owned());
+        labels
+    }
+
+    /// Item `i`, as clicked.
+    pub fn choose(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i < self.sessions.len() {
+            cx.emit(SessionMenuEvent::Session(i));
+        } else if i == self.sessions.len() {
+            cx.emit(SessionMenuEvent::Connect);
+        }
+    }
+}
+
+impl Focusable for SessionMenu {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for SessionMenu {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let sessions = self.sessions.len();
+        let rows = self.labels().into_iter().enumerate().map(|(i, label)| {
+            div()
+                .id(("session-menu-item", i))
+                .h(px(24.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.selection.opacity(0.5)))
+                .when(i == sessions && sessions > 0, |d| {
+                    d.border_t_1().border_color(theme.selection.opacity(0.6))
+                })
+                .child(label)
+                .on_click(cx.listener(move |menu, _, _, cx| menu.choose(i, cx)))
+        });
+        div()
+            .id("session-menu")
+            .key_context(SESSION_MENU_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|_, _: &MenuClose, _, cx| cx.emit(SessionMenuEvent::Close)))
+            // A press inside never reaches the backdrop behind.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .w(px(SESSION_MENU_WIDTH))
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.selection)
+            .bg(theme.background)
+            .shadow_lg()
+            .text_color(theme.foreground)
+            .text_size(px(13.))
+            .children(rows)
+    }
+}
+
+/// The open session menu, anchored at `anchor` (window coordinates): its
+/// sessions' nodes, in its order; focus goes back to `return_focus` when it
+/// closes.
+pub(super) struct SessionMenuState {
+    pub(super) view: Entity<SessionMenu>,
+    nodes: Vec<Entity<NodeSession>>,
+    anchor: Point<Pixels>,
+    return_focus: Option<FocusHandle>,
+    _events: Subscription,
 }
 
 /// The open container picker and the node it lists.
@@ -94,7 +212,7 @@ impl Workspace {
                 .update(cx, |node, cx| node.adopt(spec, connection, window, cx));
             self.overlay = None;
             self.last_target = None;
-            self.activate_node(index, window, cx);
+            self.show_node(index, window, cx);
             return;
         }
         // Checked before connecting too; this catches a host opened since.
@@ -106,7 +224,7 @@ impl Workspace {
         let index = self.nodes.len() - 1;
         self.overlay = None;
         self.rebuild(Some, window, cx);
-        self.activate_node(index, window, cx);
+        self.show_node(index, window, cx);
         self.save_open_nodes(cx);
     }
 
@@ -119,7 +237,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(size) = self.content_size {
+        // tmux is sized only while the panel shows; a hidden one sizes it
+        // once shown.
+        if let Some(size) = self.content_size.filter(|_| self.terminal_shown()) {
             node.update(cx, |node, _| node.set_client_size(size));
         }
         let events = cx.subscribe_in(&node, window, Self::on_node_event);
@@ -170,7 +290,7 @@ impl Workspace {
         };
         self.overlay = None;
         self.last_target = None;
-        self.activate_node(index, window, cx);
+        self.show_node(index, window, cx);
         true
     }
 
@@ -450,28 +570,50 @@ impl Workspace {
     }
 
     /// Where keyboard focus belongs; `None` while an overlay is open (it
-    /// keeps its own). With no tab, the empty content area.
+    /// keeps its own). The Terminal panel's active tab while that is the
+    /// zone and the panel shows, else the centre's.
     pub(super) fn focus_target(&self, cx: &App) -> Option<FocusHandle> {
         if self.modal_open() {
             return None;
         }
-        let Some(key) = self.active_key() else {
-            return Some(self.status_focus.clone());
+        let terminal = match self.zone {
+            Zone::Terminal => self.terminal_target(cx),
+            Zone::Centre => None,
         };
-        let handle = match key {
-            TabKey::Window { node, window } => self
+        Some(terminal.unwrap_or_else(|| self.centre_target(cx)))
+    }
+
+    /// The Terminal panel's active tab's target, while the panel shows:
+    /// its window's focused pane, its plain shell, else the status body
+    /// (also the empty panel's).
+    pub(super) fn terminal_target(&self, cx: &App) -> Option<FocusHandle> {
+        if !self.panel_shown(PanelId::Terminal) {
+            return None;
+        }
+        let handle = match self.active_key() {
+            Some(TabKey::Window { node, window }) => self
                 .focused_pane(node, window, cx)
                 .map(|(_, pane)| pane.focus_handle(cx)),
-            TabKey::Plain { node } => self.nodes[node]
+            Some(TabKey::Plain { node }) => self.nodes[node]
                 .node
                 .read(cx)
                 .plain_shell()
                 .map(|shell| shell.focus_handle(cx)),
-            TabKey::Status { .. } => None,
-            TabKey::Detail { .. } => self.detail(&key).map(|d| d.view.focus_handle(cx)),
-            TabKey::NodeDetail { .. } => self.node_detail(&key).map(|d| d.view.focus_handle(cx)),
+            _ => None,
         };
         Some(handle.unwrap_or_else(|| self.status_focus.clone()))
+    }
+
+    /// The centre's active detail tab, else the centre itself.
+    pub(super) fn centre_target(&self, cx: &App) -> FocusHandle {
+        let key = self.centre_key();
+        key.as_ref()
+            .and_then(|key| match key {
+                TabKey::Detail { .. } => self.detail(key).map(|d| d.view.focus_handle(cx)),
+                TabKey::NodeDetail { .. } => self.node_detail(key).map(|d| d.view.focus_handle(cx)),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.centre_focus.clone())
     }
 
     /// Moves focus to the active tab's target if it changed since last time
@@ -493,16 +635,77 @@ impl Workspace {
 
     // ---- sizing ----
 
-    /// The content area's size in cells, from layout. Every node's client
-    /// follows it.
+    /// The Terminal panel's body size in cells, from layout. Every node's
+    /// client follows it, but only while the panel shows; once shown again
+    /// (or moved) it is sent once even if unchanged.
     pub(super) fn set_content_size(&mut self, size: TermSize, cx: &mut Context<Self>) {
-        if self.content_size == Some(size) {
+        let changed = self.content_size != Some(size);
+        self.content_size = Some(size);
+        if !self.terminal_shown() || !(changed || self.resize_pending) {
             return;
         }
-        self.content_size = Some(size);
+        self.resize_pending = false;
         for entry in &self.nodes {
             entry.node.update(cx, |node, _| node.set_client_size(size));
         }
+    }
+
+    /// The Terminal panel is drawn (its dock shown, it the dock's shown
+    /// panel) and the window is on screen: tmux is sized only then.
+    pub(super) fn terminal_shown(&self) -> bool {
+        self.panel_shown(PanelId::Terminal) && self.window_visible
+    }
+
+    /// Notes whether the Terminal panel shows; going from hidden to shown,
+    /// its next measure sizes tmux (once, at the size then).
+    pub(super) fn sync_terminal_shown(&mut self, cx: &mut Context<Self>) {
+        let shown = self.terminal_shown();
+        if shown && !self.terminal_was_shown {
+            self.resize_pending = true;
+            cx.notify();
+        }
+        self.terminal_was_shown = shown;
+    }
+
+    /// Shows the Terminal panel (its dock, it the active panel there) and,
+    /// with `focus`, focuses its active tab.
+    pub fn show_terminal(&mut self, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_layout(|l| l.show_panel(PanelId::Terminal), cx);
+        if focus {
+            self.zone = Zone::Terminal;
+            self.focus_active(true, window, cx);
+        }
+    }
+
+    /// ⌃`: from outside the Terminal panel, shows it and focuses its active
+    /// tab; from inside, focuses the centre's active tab, or the sidebar
+    /// when the centre has none.
+    pub(super) fn focus_terminal(
+        &mut self,
+        _: &FocusTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        if !self.terminal_focus.contains_focused(window, cx) {
+            if self.panel_available(PanelId::Terminal) {
+                self.show_terminal(true, window, cx);
+            }
+            return;
+        }
+        self.zone = Zone::Centre;
+        let target = self.centre_target(cx);
+        if self.centre_key().is_none() && self.sidebar_shown() {
+            let handle = self.sidebar.focus_handle(cx);
+            window.focus(&handle, cx);
+        } else {
+            window.focus(&target, cx);
+        }
+        // Applied: later moves leave focus be until the target changes.
+        self.last_target = Some(target);
+        cx.notify();
     }
 
     // ---- overlay ----
@@ -633,6 +836,19 @@ impl Workspace {
         }
     }
 
+    /// The Terminal panel's `+`: ⌘T on the active session; with no session
+    /// open, the connect overlay.
+    pub(super) fn plus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        if self.nodes.is_empty() {
+            self.open_connect(None, window, cx);
+        } else {
+            self.new_tab(&NewTab, window, cx);
+        }
+    }
+
     /// ⌘W: kills the focused pane of a tmux tab; closes (detaches) a plain
     /// or status tab's node, or a tmux tab's node with no live link.
     pub(super) fn close_pane(
@@ -657,16 +873,8 @@ impl Workspace {
                 }
             }
             TabKey::Plain { node } | TabKey::Status { node } => self.remove_node(node, window, cx),
-            TabKey::Detail { server, vmid } => {
-                if let Some(index) = self.details.iter().position(|d| d.is(&server, vmid)) {
-                    self.close_detail(index, window, cx);
-                }
-            }
-            TabKey::NodeDetail { server, name } => {
-                if let Some(index) = self.node_details.iter().position(|d| d.is(&server, &name)) {
-                    self.close_node_detail(index, window, cx);
-                }
-            }
+            // In the centre, not here.
+            TabKey::Detail { .. } | TabKey::NodeDetail { .. } => {}
         }
     }
 
@@ -725,6 +933,7 @@ impl Workspace {
         let Some(entry) = self.nodes.get_mut(node) else {
             return;
         };
+        self.zone = Zone::Terminal;
         if entry.focused.insert(id, pane) != Some(pane) {
             entry.node.update(cx, |node, _| node.select_pane(pane));
         }
@@ -863,17 +1072,23 @@ impl Workspace {
         }
     }
 
+    /// ⌘⇧[ / ⌘⇧]: the Terminal panel's previous or next tab, shown and
+    /// focused, from anywhere.
     pub(super) fn step(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs_live() {
             let next = step_tab(self.order.len(), self.active.unwrap_or(0), forward);
             self.activate_index(next, window, cx);
+            self.show_terminal(true, window, cx);
         }
     }
 
+    /// ⌘1…⌘9: the Terminal panel's tab `n`, shown and focused, from
+    /// anywhere. No such tab leaves the selection as it is.
     pub(super) fn select(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs_live() {
             let i = select_tab(&self.order, n);
             self.activate_index(i, window, cx);
+            self.show_terminal(true, window, cx);
         }
     }
 
@@ -1077,13 +1292,19 @@ impl Workspace {
         )
     }
 
-    /// The window's notice, else the active node's, small, in the
-    /// content's top-right corner.
-    pub(super) fn notice(&self) -> Option<gpui::AnyElement> {
-        let message = self.notice.clone().or_else(|| {
-            let node = self.active_key()?.node()?;
-            self.nodes.get(node)?.notice.clone()
-        })?;
+    /// The window's notice, small, in the centre's top-right corner.
+    pub(super) fn window_notice(&self) -> Option<gpui::AnyElement> {
+        self.notice_element(self.notice.clone()?)
+    }
+
+    /// The active node's notice, in the Terminal panel body's top-right
+    /// corner.
+    pub(super) fn node_notice(&self) -> Option<gpui::AnyElement> {
+        let node = self.active_key()?.node()?;
+        self.notice_element(self.nodes.get(node)?.notice.clone()?)
+    }
+
+    fn notice_element(&self, message: String) -> Option<gpui::AnyElement> {
         Some(
             div()
                 .absolute()
@@ -1167,15 +1388,16 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// Measures the content area in cells at layout; a change is applied
-    /// after this frame.
+    /// Measures the Terminal panel's body in cells at layout; a change (or
+    /// any size, with a resize pending) is applied after this frame.
     pub(super) fn sizer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
         let current = self.content_size;
+        let pending = self.resize_pending;
         canvas(
             move |bounds, window, cx| {
                 let size = size_for_bounds(bounds.size, cell_metrics(window));
-                if current != Some(size) {
+                if current != Some(size) || pending {
                     let this = this.clone();
                     window.defer(cx, move |_, cx| {
                         let _ = this.update(cx, |ws, cx| ws.set_content_size(size, cx));
@@ -1188,5 +1410,238 @@ impl Workspace {
         .top_0()
         .left_0()
         .size_full()
+    }
+}
+
+impl Workspace {
+    // ---- the Terminal panel ----
+
+    /// The Terminal panel's body: its tab strip (a tab per tmux window,
+    /// plain shell or status, then `+` and `⌄`) over the active tab. Terminal
+    /// commands bind here, so they act only while it has focus.
+    pub(super) fn terminal_panel(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let tabs = self
+            .order
+            .iter()
+            .enumerate()
+            .map(|(i, key)| TabView {
+                label: self.label(key, cx),
+                active: self.active == Some(i),
+                dimmed: self.tab_dimmed(key, cx),
+            })
+            .collect();
+        let this = cx.weak_entity();
+        let tab_bar = render_tab_bar(tabs, &self.theme, move |i, window, cx| {
+            let _ = this.update(cx, |ws, cx| {
+                if ws.tabs_live() {
+                    ws.activate_index(Some(i), window, cx);
+                    ws.focus_active(true, window, cx);
+                }
+            });
+        });
+        let muted = self.theme.ansi[8];
+        let strip_button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .h_full()
+                .w(px(STRIP_BUTTON_WIDTH))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_color(muted)
+                .hover(|s| s.text_color(self.theme.foreground))
+                .child(label)
+        };
+        let plus = strip_button("terminal-plus", "+")
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|ws, _, window, cx| ws.plus(window, cx)));
+        let more = strip_button("terminal-sessions", "⌄").on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|ws, e: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                ws.open_session_menu(e.position, window, cx);
+            }),
+        );
+        let bar_bg = self.theme.ansi[0].opacity(0.6).blend(self.theme.background);
+        let strip = div()
+            .flex_none()
+            .h(px(TAB_BAR_HEIGHT))
+            .w_full()
+            .flex()
+            .bg(bar_bg)
+            .child(div().flex_1().min_w_0().child(tab_bar))
+            .child(plus)
+            .child(more);
+
+        let content = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(self.terminal_body(window, cx))
+            .children(self.node_notice())
+            .child(self.sizer(cx))
+            .children(self.drag.is_some().then(|| self.drag_tracker(cx)));
+
+        div()
+            .id("terminal-panel")
+            .key_context(TERMINAL_PANEL_CONTEXT)
+            .track_focus(&self.terminal_focus)
+            .on_action(cx.listener(Self::container_shell))
+            .on_action(cx.listener(Self::new_tab))
+            .on_action(cx.listener(Self::close_pane))
+            .on_action(cx.listener(Self::reconnect))
+            .on_action(cx.listener(|ws, _: &SplitRight, _, cx| ws.split(true, cx)))
+            .on_action(cx.listener(|ws, _: &SplitDown, _, cx| ws.split(false, cx)))
+            .on_action(cx.listener(|ws, _: &FocusLeft, w, cx| ws.focus_dir(Direction::Left, w, cx)))
+            .on_action(
+                cx.listener(|ws, _: &FocusRight, w, cx| ws.focus_dir(Direction::Right, w, cx)),
+            )
+            .on_action(cx.listener(|ws, _: &FocusUp, w, cx| ws.focus_dir(Direction::Up, w, cx)))
+            .on_action(cx.listener(|ws, _: &FocusDown, w, cx| ws.focus_dir(Direction::Down, w, cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(strip)
+            .child(content)
+            .into_any_element()
+    }
+
+    /// The active Terminal tab's body; with none, a line saying how to
+    /// open one.
+    fn terminal_body(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        match self.active_key() {
+            Some(TabKey::Window { node, window: id }) => div()
+                .relative()
+                .size_full()
+                .child(self.window_body(node, id, window, cx))
+                .children(self.banner(node, cx))
+                .into_any_element(),
+            Some(TabKey::Plain { node }) => match self.nodes[node].node.read(cx).plain_shell() {
+                Some(shell) => shell.into_any_element(),
+                None => self.status_body(node, cx),
+            },
+            Some(TabKey::Status { node }) => self.status_body(node, cx),
+            Some(TabKey::Detail { .. } | TabKey::NodeDetail { .. }) | None => div()
+                .id("terminal-empty")
+                .track_focus(&self.status_focus)
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(self.theme.ansi[8])
+                .child(NO_SESSION_TEXT)
+                .into_any_element(),
+        }
+    }
+
+    // ---- the session menu ----
+
+    /// The `⌄` menu at `anchor`, focused: the open sessions (not plain
+    /// shells, which have no windows), then Connect via SSH…. Not over
+    /// another modal.
+    pub(super) fn open_session_menu(
+        &mut self,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        let nodes: Vec<Entity<NodeSession>> = self
+            .nodes
+            .iter()
+            .filter(|e| !matches!(e.node.read(cx).state, NodeState::Plain { .. }))
+            .map(|e| e.node.clone())
+            .collect();
+        let labels = nodes.iter().map(|n| n.read(cx).label()).collect();
+        let view = cx.new(|cx| SessionMenu::new(labels, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_session_menu_event);
+        let return_focus = window.focused(cx);
+        window.focus(&view.focus_handle(cx), cx);
+        self.session_menu = Some(SessionMenuState {
+            view,
+            nodes,
+            anchor,
+            return_focus,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn on_session_menu_event(
+        &mut self,
+        _: &Entity<SessionMenu>,
+        event: &SessionMenuEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match *event {
+            SessionMenuEvent::Session(i) => {
+                let node = self
+                    .session_menu
+                    .as_ref()
+                    .and_then(|m| m.nodes.get(i).cloned());
+                self.close_session_menu(window, cx);
+                // Closed since the menu opened: nothing.
+                if let Some(node) = node.filter(|n| self.node_index(n).is_some()) {
+                    node.update(cx, |node, _| node.new_window(None, None));
+                }
+            }
+            SessionMenuEvent::Connect => {
+                self.session_menu = None;
+                self.open_connect(None, window, cx);
+            }
+            SessionMenuEvent::Close => self.close_session_menu(window, cx),
+        }
+    }
+
+    /// Closes the session menu, giving focus back to where it was.
+    fn close_session_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.session_menu.take() else {
+            return;
+        };
+        match menu.return_focus {
+            Some(handle) => window.focus(&handle, cx),
+            None => self.focus_active(true, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// The open session menu at its anchor, over a transparent backdrop
+    /// whose press closes it.
+    pub(super) fn session_menu_layer(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let menu = self.session_menu.as_ref()?;
+        Some(
+            div()
+                .id("session-menu-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, window, cx| ws.close_session_menu(window, cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|ws, _, window, cx| ws.close_session_menu(window, cx)),
+                )
+                .child(
+                    anchored()
+                        .position(menu.anchor)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu.view.clone()),
+                )
+                .into_any_element(),
+        )
     }
 }

@@ -6,9 +6,11 @@
 //! [`Workspace::update_layout`], which saves it, and a resize saves only
 //! when the pointer is released.
 //!
-//! Until Terminal moves into the bottom dock, it stays in the centre: the
-//! docks never draw it, so a dock whose active panel is Terminal shows its
-//! first other panel. Docks are drawn only while a server is configured.
+//! Resources and Tasks are drawn only while a server is configured;
+//! Terminal also while a node is open (SSH-only use). A dock whose active
+//! panel isn't drawn shows its first drawn one. The Terminal panel's body is
+//! the workspace's own rendering ([`Workspace::terminal_panel`]), not an
+//! embedded view.
 
 use gpui::{
     AnyElement, App, AppContext, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
@@ -18,7 +20,7 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 
-use super::Workspace;
+use super::{Workspace, Zone};
 use crate::dock::{DockLayout, DockSide, PanelId};
 use crate::keymap::{DockBottom, DockLeft, DockRight, MenuClose, PANEL_MENU_CONTEXT};
 use crate::settings;
@@ -170,23 +172,30 @@ pub(super) struct PanelMenuState {
 impl Workspace {
     // ---- the model ----
 
-    /// The panels a dock draws: all but Terminal, which stays in the
-    /// centre for now.
+    /// Whether `panel` has anything to draw: Resources and Tasks need a
+    /// server; Terminal a server or an open node.
+    pub(super) fn panel_available(&self, panel: PanelId) -> bool {
+        match panel {
+            PanelId::Terminal => self.has_servers || !self.nodes.is_empty(),
+            PanelId::Resources | PanelId::Tasks => self.has_servers,
+        }
+    }
+
+    /// The panels the dock on `side` draws, in order.
     fn drawn_panels(&self, side: DockSide) -> Vec<PanelId> {
         self.layout
             .dock(side)
             .panels
             .iter()
             .copied()
-            .filter(|p| *p != PanelId::Terminal)
+            .filter(|p| self.panel_available(*p))
             .collect()
     }
 
-    /// The panel the dock on `side` draws: its active one, or its first
-    /// drawn one while Terminal is active. None while hidden, or with no
-    /// server.
+    /// The panel the dock on `side` draws: its active one if drawn, else
+    /// its first drawn one. None while hidden or with nothing to draw.
     pub(super) fn shown_panel(&self, side: DockSide) -> Option<PanelId> {
-        if !self.has_servers || !self.layout.dock(side).visible {
+        if !self.layout.dock(side).visible {
             return None;
         }
         let panels = self.drawn_panels(side);
@@ -214,7 +223,8 @@ impl Workspace {
     }
 
     /// Changes the layout with `change`; if that changed anything, the
-    /// sidebar learns whether it is drawn and the layout is saved.
+    /// sidebar learns whether it is drawn, tmux is sized once if Terminal
+    /// was shown or moved, and the layout is saved.
     pub(super) fn update_layout(
         &mut self,
         change: impl FnOnce(&mut DockLayout),
@@ -223,7 +233,11 @@ impl Workspace {
         let before = self.layout.clone();
         change(&mut self.layout);
         if self.layout != before {
+            if self.layout.dock_of(PanelId::Terminal) != before.dock_of(PanelId::Terminal) {
+                self.resize_pending = true;
+            }
             self.sync_sidebar(cx);
+            self.sync_terminal_shown(cx);
             self.save_layout(cx);
             cx.notify();
         }
@@ -254,7 +268,7 @@ impl Workspace {
             let handle = match p {
                 PanelId::Resources => self.sidebar.focus_handle(cx),
                 PanelId::Tasks => self.tasks_panel.focus_handle(cx),
-                PanelId::Terminal => return false,
+                PanelId::Terminal => self.terminal_focus.clone(),
             };
             handle.contains_focused(window, cx)
         })
@@ -262,14 +276,14 @@ impl Workspace {
 
     /// ⌘B, ⌘J, ⌘⌥B: shows or hides the dock on `side` (an empty one stays
     /// hidden). Hiding it with focus inside gives focus back. Not over an
-    /// overlay, and not with no server.
+    /// overlay, and not with nothing in it to draw.
     pub(super) fn toggle_dock(
         &mut self,
         side: DockSide,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_servers || self.modal_open() {
+        if self.modal_open() || self.drawn_panels(side).is_empty() {
             return;
         }
         let had_focus = self.dock_has_focus(side, window, cx);
@@ -281,6 +295,9 @@ impl Workspace {
 
     /// ⌘B: the dock holding Resources.
     pub(super) fn toggle_resources_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_servers {
+            return;
+        }
         let side = self.layout.dock_of(PanelId::Resources);
         self.toggle_dock(side, window, cx);
     }
@@ -303,7 +320,8 @@ impl Workspace {
     }
 
     /// A click on `panel`'s tab: it becomes its dock's shown panel, and
-    /// takes focus (the panel it replaces is no longer drawn).
+    /// takes focus (the panel it replaces is no longer drawn): Terminal's
+    /// active tab for Terminal.
     pub(super) fn activate_panel(
         &mut self,
         panel: PanelId,
@@ -314,7 +332,11 @@ impl Workspace {
         let handle = match panel {
             PanelId::Resources => self.sidebar.focus_handle(cx),
             PanelId::Tasks => self.tasks_panel.focus_handle(cx),
-            PanelId::Terminal => return,
+            PanelId::Terminal => {
+                self.zone = Zone::Terminal;
+                self.focus_active(true, window, cx);
+                return;
+            }
         };
         window.focus(&handle, cx);
     }
@@ -573,7 +595,8 @@ impl Workspace {
                 .clone()
                 .cached(StyleRefinement::default().size_full())
                 .into_any_element(),
-            PanelId::Terminal => return None,
+            // The workspace's own rendering, not embedded cached.
+            PanelId::Terminal => self.terminal_panel(window, cx),
         };
         let dock = div()
             .id(("dock", side as usize))

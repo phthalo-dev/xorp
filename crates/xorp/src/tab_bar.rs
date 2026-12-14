@@ -1,6 +1,8 @@
-//! The tab bar across nodes: which tabs exist, in what order, and which one
-//! takes focus when the active one goes away (pure, tested), plus the bar's
-//! element.
+//! Tab rows: which tabs exist, in what order, and which one takes focus
+//! when the active one goes away (pure, tested), plus a row's element. The
+//! Terminal panel's strip holds the nodes' tabs (`Window`, `Plain` and
+//! `Status` keys); the centre's temporary list the detail tabs (`Detail` and
+//! `NodeDetail`), until the overview replaces it.
 
 use std::rc::Rc;
 

@@ -269,10 +269,10 @@ impl Workspace {
         self.after_last_tab(window, cx);
     }
 
-    /// Shows the active detail or node tab's data (polling) and hides
+    /// Shows the centre's active detail or node tab's data (polling) and hides
     /// every other one's; none while the window is hidden.
     pub(super) fn sync_detail_visibility(&mut self, cx: &mut Context<Self>) {
-        let active = self.active_key();
+        let active = self.centre_key();
         for entry in &self.details {
             let visible = self.window_visible && active.as_ref() == Some(&entry.key());
             entry.data.update(cx, |d, cx| d.set_visible(visible, cx));
