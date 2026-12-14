@@ -24,8 +24,9 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui::{AppContext, Context, EventEmitter, Task};
 use proxmox_api::tls::{CertProblem, CertTrust, Fingerprint, ObservedTrust};
 use proxmox_api::{
-    ApiClient, ApiError, ClusterNode, ConfigApplied, ConfigEdit, Endpoint, GuestKind, PowerAction,
-    Resource, Secret, SecretError, SecretStore, TaskStatus, TaskSummary, Upid, Version,
+    ApiClient, ApiError, ClusterNode, ClusterStatus, ConfigApplied, ConfigEdit, Endpoint,
+    GuestKind, PowerAction, Quorum, Resource, Secret, SecretError, SecretStore, TaskStatus,
+    TaskSummary, Upid, Version,
 };
 
 use crate::poll::{PollClock, PollKind};
@@ -310,7 +311,7 @@ impl fmt::Display for ServerError {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PollData {
     Resources(Vec<Resource>),
-    Status(Vec<ClusterNode>),
+    Status(ClusterStatus),
     Tasks(Vec<TaskSummary>),
 }
 
@@ -321,7 +322,7 @@ pub enum Job {
     Poll(Result<PollData, ApiError>),
     /// `Status`: the probe, and only if it succeeded, its handshake record
     /// and `/cluster/status`'s result.
-    Status(Result<(ObservedTrust, Result<Vec<ClusterNode>, ApiError>), ApiError>),
+    Status(Result<(ObservedTrust, Result<ClusterStatus, ApiError>), ApiError>),
 }
 
 /// What applying a job asks of the caller.
@@ -344,6 +345,8 @@ pub struct ServerState {
     pub client: Option<ApiClient>,
     pub resources: Vec<Resource>,
     pub nodes: Vec<ClusterNode>,
+    /// From `/cluster/status`; `None` when standalone or not yet answered.
+    pub quorum: Option<Quorum>,
     pub tasks: Vec<TaskSummary>,
     /// When a poll last succeeded. Not a `Changed` trigger on its own.
     pub last_ok: Option<SystemTime>,
@@ -367,6 +370,8 @@ pub struct ServerState {
     /// so a reader can tell a list fetched after some moment from one
     /// fetched before.
     resources_seq: u64,
+    /// Successful answers per poll kind (changed or not). Never reset.
+    answered: HashMap<PollKind, u64>,
     /// Tasks Xorp started here, oldest first.
     pub tracked: Vec<TrackedTask>,
     /// Fetched (or loading) logs, by UPID: failed tracked tasks', and those
@@ -404,6 +409,7 @@ impl ServerState {
             client: None,
             resources: Vec::new(),
             nodes: Vec::new(),
+            quorum: None,
             tasks: Vec::new(),
             last_ok: None,
             stale: false,
@@ -414,6 +420,7 @@ impl ServerState {
             endpoint_gen: 0,
             resources_started: None,
             resources_seq: 0,
+            answered: HashMap::new(),
             tracked: Vec::new(),
             logs: HashMap::new(),
             log_queue: Vec::new(),
@@ -465,6 +472,12 @@ impl ServerState {
     /// means `resources` was fetched since.
     pub fn resources_seq(&self) -> u64 {
         self.resources_seq
+    }
+
+    /// How many successful answers of `kind` have been taken so far. Never
+    /// reset, like [`resources_seq`](Self::resources_seq).
+    pub fn answered(&self, kind: PollKind) -> u64 {
+        self.answered.get(&kind).copied().unwrap_or(0)
     }
 
     /// Starts a (re)connect: drops the client and in-flight requests, shuts
@@ -885,12 +898,17 @@ impl ServerState {
         let before = (self.error_message(), self.stale);
         match result {
             Ok(data) => {
+                *self.answered.entry(kind).or_insert(0) += 1;
                 outcome.changed = match data {
                     PollData::Resources(v) => {
                         self.resources_seq += 1;
                         replace(&mut self.resources, v)
                     }
-                    PollData::Status(v) => replace(&mut self.nodes, v),
+                    PollData::Status(v) => {
+                        let nodes = replace(&mut self.nodes, v.nodes);
+                        let quorum = replace(&mut self.quorum, v.quorum);
+                        nodes | quorum
+                    }
                     PollData::Tasks(v) => {
                         let changed = replace(&mut self.tasks, v);
                         self.prune_logs();
@@ -1557,6 +1575,7 @@ impl Servers {
         if let Some(state) = self.state_mut(id) {
             state.resources = resources;
             state.resources_seq += 1;
+            *state.answered.entry(PollKind::Resources).or_insert(0) += 1;
             cx.notify();
         }
     }
@@ -1571,6 +1590,7 @@ impl Servers {
     ) {
         if let Some(state) = self.state_mut(id) {
             state.tasks = tasks;
+            *state.answered.entry(PollKind::Tasks).or_insert(0) += 1;
             cx.emit(ServersEvent::Changed(id.to_owned()));
             cx.notify();
         }
@@ -1586,6 +1606,24 @@ impl Servers {
     ) {
         if let Some(state) = self.state_mut(id) {
             state.nodes = nodes;
+            *state.answered.entry(PollKind::Status).or_insert(0) += 1;
+            cx.emit(ServersEvent::Changed(id.to_owned()));
+            cx.notify();
+        }
+    }
+
+    /// Tests: stores `quorum` as server `id`'s last `/cluster/status` quorum.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "first used by the overview tests")]
+    pub(crate) fn set_quorum_for_test(
+        &mut self,
+        id: &str,
+        quorum: Option<Quorum>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.state_mut(id) {
+            state.quorum = quorum;
+            *state.answered.entry(PollKind::Status).or_insert(0) += 1;
             cx.emit(ServersEvent::Changed(id.to_owned()));
             cx.notify();
         }
@@ -2090,7 +2128,38 @@ mod tests {
     }
 
     fn ok_status(observed: ObservedTrust, nodes: Vec<ClusterNode>) -> Job {
-        Job::Status(Ok((observed, Ok(nodes))))
+        Job::Status(Ok((
+            observed,
+            Ok(ClusterStatus {
+                nodes,
+                quorum: None,
+            }),
+        )))
+    }
+
+    #[test]
+    fn answered_counts_each_kind() {
+        let mut s = ServerState::new(config("a"), Instant::now());
+        assert_eq!(s.answered(PollKind::Status), 0);
+        apply(
+            &mut s,
+            PollKind::Status,
+            ok_status(ObservedTrust::default(), vec![node("pve1", None, true)]),
+        );
+        assert_eq!(s.answered(PollKind::Status), 1);
+        assert_eq!(s.answered(PollKind::Resources), 0);
+        assert_eq!(s.answered(PollKind::Tasks), 0);
+        apply(&mut s, PollKind::Status, Job::Status(Err(timeout())));
+        apply(&mut s, PollKind::Resources, Job::Poll(Err(timeout())));
+        assert_eq!(s.answered(PollKind::Status), 1);
+        assert_eq!(s.answered(PollKind::Resources), 0);
+        apply(
+            &mut s,
+            PollKind::Tasks,
+            Job::Poll(Ok(PollData::Tasks(Vec::new()))),
+        );
+        assert_eq!(s.answered(PollKind::Tasks), 1);
+        assert_eq!(s.answered(PollKind::Status), 1);
     }
 
     fn message(s: &ServerState) -> Option<String> {

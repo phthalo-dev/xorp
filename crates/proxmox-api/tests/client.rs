@@ -133,7 +133,7 @@ async fn other_endpoints_hit_their_paths() {
     let api = client(&ca, &server);
     let upid = Upid(upid.into());
 
-    assert!(!api.cluster_status().await.unwrap().is_empty());
+    assert!(!api.cluster_status().await.unwrap().nodes.is_empty());
     assert!(!api.cluster_tasks().await.unwrap().is_empty());
     api.task_status("pve1", &upid).await.unwrap();
     assert!(!api.task_log("pve1", &upid, 50).await.unwrap().is_empty());
@@ -815,4 +815,51 @@ async fn storage_content_path_encoded() {
         .await
         .unwrap();
     assert_eq!(v.len(), 5);
+}
+
+#[tokio::test]
+async fn node_zfs_path() {
+    let (ca, server) = trusted_server(|req| match req.target.as_str() {
+        "/api2/json/nodes/pve1/disks/zfs" => ok(&fx("node_zfs_handwritten.json")),
+        _ => not_found(),
+    })
+    .await;
+    let pools = client(&ca, &server).node_zfs("pve1").await.unwrap();
+    assert_eq!(pools.len(), 2);
+}
+
+#[tokio::test]
+async fn node_disks_path() {
+    let (ca, server) = trusted_server(|req| match req.target.as_str() {
+        "/api2/json/nodes/pve1/disks/list" => ok(&fx("node_disks_handwritten.json")),
+        _ => not_found(),
+    })
+    .await;
+    let disks = client(&ca, &server).node_disks("pve1").await.unwrap();
+    assert_eq!(disks.len(), 3);
+}
+
+#[tokio::test]
+async fn node_failed_tasks_query() {
+    let (ca, server) = trusted_server(|_| ok("{\"data\":[]}")).await;
+    let tasks = client(&ca, &server)
+        .node_failed_tasks("pve1", 1_700_000_000)
+        .await
+        .unwrap();
+    assert!(tasks.is_empty());
+    let target = server.requests().remove(0).target;
+    let (path, query) = target.split_once('?').expect("query string");
+    assert_eq!(path, "/api2/json/nodes/pve1/tasks");
+    let pairs: Vec<&str> = query.split('&').collect();
+    for want in ["errors=1", "since=1700000000", "limit=500"] {
+        assert!(pairs.contains(&want), "{want} missing from {query}");
+    }
+}
+
+#[tokio::test]
+async fn node_disks_403_is_forbidden() {
+    let (ca, server) =
+        trusted_server(|_| reply(&format!("403 {FORBIDDEN_REASON}"), "{\"data\":null}")).await;
+    let err = client(&ca, &server).node_disks("pve1").await.unwrap_err();
+    assert!(matches!(err, ApiError::Forbidden { .. }), "got {err:?}");
 }

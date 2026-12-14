@@ -23,7 +23,8 @@ fn resources_parse_nodes_guests_storage() {
             cpu: Some(0.0412),
             maxcpu: Some(16),
             mem: Some(8589934592),
-            maxmem: Some(68719476736)
+            maxmem: Some(68719476736),
+            uptime: Some(864000)
         }
     );
     assert_eq!(
@@ -98,7 +99,8 @@ fn resources_tolerate_odd_entries() {
             cpu: None,
             maxcpu: None,
             mem: None,
-            maxmem: None
+            maxmem: None,
+            uptime: None
         }
     );
     assert_eq!(
@@ -145,7 +147,7 @@ fn resources_tolerate_odd_entries() {
 fn cluster_status_marks_local_node() {
     let c = parse_cluster_status(&fx("cluster_status_cluster_handwritten.json")).unwrap();
     assert_eq!(
-        c,
+        c.nodes,
         vec![
             ClusterNode {
                 name: "pve1".into(),
@@ -163,7 +165,7 @@ fn cluster_status_marks_local_node() {
     );
     let s = parse_cluster_status(&fx("cluster_status_standalone_handwritten.json")).unwrap();
     assert_eq!(
-        s,
+        s.nodes,
         vec![ClusterNode {
             name: "pve".into(),
             ip: Some("10.0.0.5".into()),
@@ -279,7 +281,8 @@ fn resources_display_fields_are_lenient() {
             cpu: None,
             maxcpu: Some(1),
             mem: None,
-            maxmem: None
+            maxmem: None,
+            uptime: None
         }
     );
 }
@@ -320,7 +323,7 @@ fn cluster_tasks_missing_fields_and_string_starttime() {
 #[test]
 fn cluster_status_skips_nameless_node() {
     let j = r#"{"data":[{"type":"node","ip":"1.2.3.4","local":1,"online":1},{"type":"node","name":"a","local":0,"online":1}]}"#;
-    let c = parse_cluster_status(j).unwrap();
+    let c = parse_cluster_status(j).unwrap().nodes;
     assert_eq!(c.len(), 1);
     assert_eq!(c[0].name, "a");
 }
@@ -534,4 +537,69 @@ fn resources_guest_usage() {
 fn timeframe_strings() {
     let all: Vec<&str> = Timeframe::ALL.iter().map(|t| t.as_str()).collect();
     assert_eq!(all, ["hour", "day", "week", "month", "year"]);
+}
+
+#[test]
+fn cluster_status_keeps_quorum() {
+    let c = parse_cluster_status(&fx("cluster_status_cluster_handwritten.json")).unwrap();
+    assert_eq!(
+        c.quorum,
+        Some(Quorum {
+            nodes: 2,
+            quorate: true
+        })
+    );
+    assert_eq!(c.nodes.len(), 2);
+    assert_eq!(c.nodes[0].name, "pve1");
+}
+
+#[test]
+fn standalone_status_has_no_quorum() {
+    let s = parse_cluster_status(&fx("cluster_status_standalone_handwritten.json")).unwrap();
+    assert_eq!(s.quorum, None);
+}
+
+#[test]
+fn quorum_accepts_bool_and_string_flags() {
+    let j = r#"{"data":[{"type":"cluster","name":"c","nodes":"3","quorate":false}]}"#;
+    assert_eq!(
+        parse_cluster_status(j).unwrap().quorum,
+        Some(Quorum {
+            nodes: 3,
+            quorate: false
+        })
+    );
+}
+
+#[test]
+fn zfs_pools_parse() {
+    let p = parse_zfs_pools(&fx("node_zfs_handwritten.json")).unwrap();
+    assert_eq!(p.len(), 2);
+    assert_eq!(p[0].name, "rpool");
+    assert_eq!(p[0].health, "ONLINE");
+    assert_eq!(p[1].name, "tank");
+    assert_eq!(p[1].health, "DEGRADED");
+}
+
+#[test]
+fn disks_parse() {
+    let d = parse_disks(&fx("node_disks_handwritten.json")).unwrap();
+    assert_eq!(d.len(), 3);
+    assert_eq!(d[0].health.as_deref(), Some("PASSED"));
+    assert_eq!(d[1].health.as_deref(), Some("FAILED"));
+    assert_eq!(d[2].devpath, "/dev/nvme0n1");
+    assert_eq!(d[2].model, None);
+    assert_eq!(d[2].health.as_deref(), Some("UNKNOWN"));
+}
+
+#[test]
+fn node_uptime_parses() {
+    let with = r#"{"data":[{"type":"node","node":"pve1","status":"online","uptime":1036800}]}"#;
+    let without = r#"{"data":[{"type":"node","node":"pve1","status":"online"}]}"#;
+    let uptime = |j| match &parse_resources(j).unwrap()[0] {
+        Resource::Node { uptime, .. } => *uptime,
+        other => panic!("not a node: {other:?}"),
+    };
+    assert_eq!(uptime(with), Some(1036800));
+    assert_eq!(uptime(without), None);
 }

@@ -1355,6 +1355,7 @@ mod workspace_tests {
                 maxcpu: None,
                 mem: None,
                 maxmem: None,
+                uptime: None,
             },
             guest_row(Lxc, 101, "web", "running"),
             guest_row(Qemu, 102, "win", "stopped"),

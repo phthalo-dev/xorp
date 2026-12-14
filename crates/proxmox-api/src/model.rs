@@ -190,6 +190,8 @@ pub enum Resource {
         maxcpu: Option<u32>,
         mem: Option<u64>,
         maxmem: Option<u64>,
+        /// Seconds since boot.
+        uptime: Option<u64>,
     },
     Guest {
         kind: GuestKind,
@@ -255,6 +257,8 @@ struct RawResource {
     netin: Option<u64>,
     #[serde(default, deserialize_with = "de_lenient")]
     netout: Option<u64>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    uptime: Option<u64>,
     #[serde(default, deserialize_with = "de_flag")]
     template: bool,
 }
@@ -269,6 +273,7 @@ impl RawResource {
                 maxcpu: self.maxcpu,
                 mem: self.mem,
                 maxmem: self.maxmem,
+                uptime: self.uptime,
             }),
             "qemu" | "lxc" => Some(Resource::Guest {
                 kind: if self.kind == "qemu" {
@@ -451,6 +456,20 @@ pub struct ClusterNode {
     pub online: bool,
 }
 
+/// Cluster membership vote count, from the `type == "cluster"` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Quorum {
+    pub nodes: u32,
+    pub quorate: bool,
+}
+
+/// `/cluster/status`: the member nodes, and quorum when clustered.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClusterStatus {
+    pub nodes: Vec<ClusterNode>,
+    pub quorum: Option<Quorum>,
+}
+
 #[derive(Deserialize)]
 struct RawClusterEntry {
     #[serde(rename = "type")]
@@ -463,13 +482,27 @@ struct RawClusterEntry {
     local: bool,
     #[serde(default, deserialize_with = "de_flag")]
     online: bool,
+    #[serde(default, deserialize_with = "de_lenient")]
+    nodes: Option<u32>,
+    #[serde(default, deserialize_with = "de_flag")]
+    quorate: bool,
 }
 
-/// Parses `/cluster/status`, keeping only `type == "node"` entries.
-pub fn parse_cluster_status(json: &str) -> Result<Vec<ClusterNode>, ParseError> {
-    Ok(data_array(json)?
+/// Parses `/cluster/status`: `type == "node"` entries become nodes, and the
+/// `type == "cluster"` entry (absent when standalone) gives the quorum.
+pub fn parse_cluster_status(json: &str) -> Result<ClusterStatus, ParseError> {
+    let entries: Vec<RawClusterEntry> = data_array(json)?
         .into_iter()
         .filter_map(|v| serde_json::from_value::<RawClusterEntry>(v).ok())
+        .collect();
+    let quorum = entries.iter().find(|e| e.kind == "cluster").and_then(|e| {
+        Some(Quorum {
+            nodes: e.nodes?,
+            quorate: e.quorate,
+        })
+    });
+    let nodes = entries
+        .into_iter()
         .filter(|e| e.kind == "node")
         .filter_map(|e| {
             Some(ClusterNode {
@@ -479,6 +512,42 @@ pub fn parse_cluster_status(json: &str) -> Result<Vec<ClusterNode>, ParseError> 
                 online: e.online,
             })
         })
+        .collect();
+    Ok(ClusterStatus { nodes, quorum })
+}
+
+// ---- node disks -------------------------------------------------------------
+
+/// One pool of `/nodes/{node}/disks/zfs`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct ZfsPool {
+    pub name: String,
+    pub health: String,
+}
+
+/// Parses `/nodes/{node}/disks/zfs`; entries without a name and health are skipped.
+pub fn parse_zfs_pools(json: &str) -> Result<Vec<ZfsPool>, ParseError> {
+    Ok(data_array(json)?
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<ZfsPool>(v).ok())
+        .collect())
+}
+
+/// One disk of `/nodes/{node}/disks/list`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Disk {
+    pub devpath: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub health: Option<String>,
+}
+
+/// Parses `/nodes/{node}/disks/list`; entries without a `devpath` are skipped.
+pub fn parse_disks(json: &str) -> Result<Vec<Disk>, ParseError> {
+    Ok(data_array(json)?
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<Disk>(v).ok())
         .collect())
 }
 

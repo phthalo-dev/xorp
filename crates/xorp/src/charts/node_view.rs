@@ -1081,6 +1081,7 @@ mod tests {
                 maxcpu: Some(16),
                 mem: Some(40 * g),
                 maxmem: Some(64 * g),
+                uptime: None,
             },
             guest(101, "db", 0.6, 18 * g, 32 * g),
             guest(102, "web", 0.1, 4 * g, 16 * g),
