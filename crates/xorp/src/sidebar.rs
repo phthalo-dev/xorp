@@ -179,7 +179,8 @@ impl Sidebar {
         self.width
     }
 
-    /// The width it draws at (the workspace clamps it).
+    /// Its side dock's width (the workspace clamps it): tooltips are
+    /// sized by it. It draws at whatever size its dock gives it.
     pub fn set_width(&mut self, width: Pixels, cx: &mut Context<Self>) {
         if width != self.width {
             self.width = width;
@@ -324,7 +325,7 @@ impl Sidebar {
         let list = state.base_handle.bounds();
         let offset = state.base_handle.offset();
         let anchor = point(
-            list.origin.x + self.width - px(12.),
+            list.origin.x + list.size.width - px(12.),
             list.origin.y + offset.y + px(ROW_HEIGHT) * (i + 1) as f32,
         );
         drop(state);
@@ -647,15 +648,11 @@ impl Render for Sidebar {
             .on_action(cx.listener(|s, _: &OpenActionMenu, _, cx| s.open_menu(cx)))
             .on_action(cx.listener(|s, _: &SidebarDetails, _, cx| s.details(cx)))
             .on_key_down(cx.listener(|s, e, _, cx| s.key_down(e, cx)))
-            .flex_none()
-            .w(self.width)
-            .h_full()
+            .size_full()
             .flex()
             .flex_col()
             .pt(px(4.))
             .bg(bg)
-            .border_r_1()
-            .border_color(theme.selection.opacity(0.6))
             .text_color(theme.foreground)
             .children(filter)
             .child(body)

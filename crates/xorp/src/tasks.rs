@@ -15,8 +15,6 @@ use crate::servers::{TaskLog, TaskOutcome, TrackedTask};
 
 /// The most rows the panel lists.
 pub const LIMIT: usize = 50;
-/// The strip's text with nothing running.
-pub const IDLE_TEXT: &str = "No running tasks";
 /// A task whose end Xorp never saw.
 pub const UNKNOWN_TEXT: &str = "Status unknown";
 
@@ -311,28 +309,6 @@ pub fn merge_tasks(
     rows
 }
 
-/// The strip's line at `now` (Unix seconds): the newest running task with
-/// its elapsed time, or [`IDLE_TEXT`].
-pub fn strip_text(rows: &[TaskRow], now: i64) -> String {
-    rows.iter()
-        .filter(|r| r.state.running())
-        .max_by_key(|r| r.start)
-        .map(|r| {
-            let label = r
-                .server_label
-                .as_ref()
-                .map(|l| format!("{l}: "))
-                .unwrap_or_default();
-            format!(
-                "{label}{} {} · {}",
-                r.kind,
-                r.target,
-                elapsed(now - r.start)
-            )
-        })
-        .unwrap_or_else(|| IDLE_TEXT.to_owned())
-}
-
 /// `5s`, then minutes only (`2m`, `1h 02m`), so a long task's text
 /// changes once a minute.
 pub fn elapsed(secs: i64) -> String {
@@ -345,37 +321,20 @@ pub fn elapsed(secs: i64) -> String {
 }
 
 /// Splits all rows (merged with no limit) into the list's first `limit`
-/// and every running row, which the strip is drawn from.
+/// and every running row, which the tab's count is drawn from.
 pub fn split_rows(mut rows: Vec<TaskRow>, limit: usize) -> (Vec<TaskRow>, Vec<TaskRow>) {
     let running = rows.iter().filter(|r| r.state.running()).cloned().collect();
     rows.truncate(limit);
     (rows, running)
 }
 
-/// The strip's progress indicator, a frame a second.
-const SPINNER: [&str; 4] = ["◐", "◓", "◑", "◒"];
-
-/// The spinner frame at `now`, only while a task Xorp started runs.
-pub fn spinner(running: &[TaskRow], now: i64) -> Option<&'static str> {
-    running
-        .iter()
-        .any(|r| r.ours)
-        .then(|| SPINNER[now.rem_euclid(SPINNER.len() as i64) as usize])
-}
-
-/// Every time-dependent text the panel draws at `now`: the strip (and its
-/// spinner) and, expanded, the listed running rows' elapsed times. The
-/// clock redraws only when this changes.
-pub fn drawn_text(running: &[TaskRow], list: &[TaskRow], expanded: bool, now: i64) -> String {
-    let mut text = strip_text(running, now);
-    if let Some(frame) = spinner(running, now) {
-        text.push_str(frame);
-    }
-    if expanded {
-        for r in list.iter().filter(|r| r.state.running()) {
-            text.push('|');
-            text.push_str(&elapsed(now - r.start));
-        }
+/// Every time-dependent text the panel draws at `now`: the listed running
+/// rows' elapsed times. The clock redraws only when this changes.
+pub fn drawn_text(list: &[TaskRow], now: i64) -> String {
+    let mut text = String::new();
+    for r in list.iter().filter(|r| r.state.running()) {
+        text.push('|');
+        text.push_str(&elapsed(now - r.start));
     }
     text
 }
@@ -529,7 +488,6 @@ mod tests {
             titles,
             vec![("Roll back", "104"), ("Delete snapshot of", "db")]
         );
-        assert_eq!(strip_text(&rows, 205), "Roll back 104 · 5s");
     }
 
     #[test]
@@ -642,21 +600,7 @@ mod tests {
     }
 
     #[test]
-    fn strip_text_idle_and_running() {
-        assert_eq!(strip_text(&[], 1000), IDLE_TEXT);
-        let done = upid("pve1", 900, "qmstop", "102");
-        let older = upid("pve1", 100, "vzdump", "");
-        let newer = upid("pve1", 880, "qmstart", "102");
-        let tasks = vec![
-            summary(&done, Some(950), Some("OK")),
-            summary(&older, None, None),
-            summary(&newer, None, None),
-        ];
-        let logs = HashMap::new();
-        let rows = merge_tasks(&[one(&tasks[..1], &[], &logs)], &names, LIMIT);
-        assert_eq!(strip_text(&rows, 1000), IDLE_TEXT, "nothing running");
-        let rows = merge_tasks(&[one(&tasks, &[], &logs)], &names, LIMIT);
-        assert_eq!(strip_text(&rows, 1003), "start 102 db · 2m");
+    fn elapsed_is_minutes_past_the_first() {
         assert_eq!(elapsed(-3), "0s", "a clock behind the server's");
         assert_eq!(elapsed(5), "5s");
         assert_eq!(elapsed(59), "59s");
@@ -664,43 +608,30 @@ mod tests {
         assert_eq!(elapsed(3720), "1h 02m");
     }
 
-    /// A long cluster task Xorp didn't start changes the drawn text once a
-    /// minute, so the clock redraws once a minute; one of Xorp's spins
-    /// every second.
+    /// A long cluster task changes the drawn text once a minute, so the
+    /// clock redraws once a minute.
     #[test]
     fn redraw_only_when_the_drawn_text_changes() {
         let backup = upid("pve1", 0, "vzdump", "");
         let tasks = vec![summary(&backup, None, None)];
         let logs = HashMap::new();
         let rows = merge_tasks(&[one(&tasks, &[], &logs)], &names, LIMIT);
-        let (list, running) = split_rows(rows, LIMIT);
-        let redraws = |list: &[TaskRow], running: &[TaskRow], expanded| {
-            let mut last = drawn_text(running, list, expanded, 60);
-            let mut n = 0;
-            for now in 61..240 {
-                let text = drawn_text(running, list, expanded, now);
-                if text != last {
-                    n += 1;
-                    last = text;
-                }
+        let (list, _) = split_rows(rows, LIMIT);
+        let mut last = drawn_text(&list, 60);
+        let mut redraws = 0;
+        for now in 61..240 {
+            let text = drawn_text(&list, now);
+            if text != last {
+                redraws += 1;
+                last = text;
             }
-            n
-        };
-        assert_eq!(redraws(&list, &running, false), 2, "at 2m and 3m");
-        assert_eq!(redraws(&list, &running, true), 2, "the list's cells too");
-        assert_eq!(spinner(&running, 61), None, "no spinner for others'");
-
-        let start = upid("pve1", 0, "qmstart", "102");
-        let tracked = vec![tracked(&start, Some(102), TaskOutcome::Running)];
-        let rows = merge_tasks(&[one(&tasks, &tracked, &logs)], &names, LIMIT);
-        let (list, running) = split_rows(rows, LIMIT);
-        assert!(spinner(&running, 61).is_some());
-        assert!(redraws(&list, &running, false) > 100, "Xorp's task spins");
+        }
+        assert_eq!(redraws, 2, "at 2m and 3m");
     }
 
-    /// The strip comes from every row, not just those listed.
+    /// The running rows come from every row, not just those listed.
     #[test]
-    fn strip_sees_rows_past_the_limit() {
+    fn running_sees_rows_past_the_limit() {
         let old = upid("pve1", 10, "vzdump", "");
         let mut tasks = vec![summary(&old, None, None)];
         for n in 0..3 {
@@ -712,7 +643,8 @@ mod tests {
         let (list, running) = split_rows(rows, 2);
         assert_eq!(list.len(), 2);
         assert!(list.iter().all(|r| r.upid != old));
-        assert_eq!(strip_text(&running, 70), "vzdump pve1 · 1m");
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].upid, old);
     }
 
     #[test]

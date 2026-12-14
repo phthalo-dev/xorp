@@ -28,6 +28,8 @@ pub const SIDEBAR_CONTEXT: &str = "Sidebar";
 pub const ACTION_MENU_CONTEXT: &str = "ActionMenu";
 /// Key context of the focused tasks panel.
 pub const TASKS_CONTEXT: &str = "TasksPanel";
+/// Key context of the open panel menu (Dock left / right / bottom).
+pub const PANEL_MENU_CONTEXT: &str = "PanelMenu";
 /// Key context of the "Set SSH address…" form.
 pub const SSH_ADDRESS_CONTEXT: &str = "SshAddress";
 /// Key context of a focused guest detail tab.
@@ -89,11 +91,14 @@ actions!(
         SelectTab9,
         AddServer,
         ContainerShell,
-        ToggleSidebar,
+        ToggleResourcesDock,
+        ToggleBottomDock,
+        ToggleRightDock,
         FocusSidebar,
-        ToggleTasks,
     ]
 );
+
+actions!(panel_menu, [DockLeft, DockRight, DockBottom]);
 
 actions!(tasks_panel, [TasksUp, TasksDown, TasksEnter, TasksEscape]);
 
@@ -194,6 +199,7 @@ pub fn bind_keys(cx: &mut App) {
     let sidebar = Some(SIDEBAR_CONTEXT);
     let menu = Some(ACTION_MENU_CONTEXT);
     let tasks = Some(TASKS_CONTEXT);
+    let panel_menu = Some(PANEL_MENU_CONTEXT);
     let ssh_address = Some(SSH_ADDRESS_CONTEXT);
     let detail = Some(GUEST_DETAIL_CONTEXT);
     let config = Some(GUEST_CONFIG_CONTEXT);
@@ -237,9 +243,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-8", SelectTab8, workspace),
         KeyBinding::new("cmd-9", SelectTab9, workspace),
         KeyBinding::new("cmd-shift-e", ContainerShell, workspace),
-        KeyBinding::new("cmd-b", ToggleSidebar, workspace),
+        // Dock keys follow the panels: ⌘B is whichever dock holds
+        // Resources.
+        KeyBinding::new("cmd-b", ToggleResourcesDock, workspace),
+        KeyBinding::new("cmd-j", ToggleBottomDock, workspace),
+        KeyBinding::new("cmd-alt-b", ToggleRightDock, workspace),
         KeyBinding::new("cmd-0", FocusSidebar, workspace),
-        KeyBinding::new("cmd-j", ToggleTasks, workspace),
         // Tree keys act only while the sidebar has focus; other typing
         // there goes to its filter.
         KeyBinding::new("up", SidebarUp, sidebar),
@@ -289,6 +298,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", MenuClose, menu),
         KeyBinding::new("tab", FocusNext, menu),
         KeyBinding::new("shift-tab", FocusPrev, menu),
+        // The panel menu: L R B move the panel, Esc closes.
+        KeyBinding::new("l", DockLeft, panel_menu),
+        KeyBinding::new("r", DockRight, panel_menu),
+        KeyBinding::new("b", DockBottom, panel_menu),
+        KeyBinding::new("escape", MenuClose, panel_menu),
         KeyBinding::new("enter", FindNext, find_bar),
         KeyBinding::new("shift-enter", FindPrev, find_bar),
         KeyBinding::new("escape", CloseFind, find_bar),

@@ -1,3 +1,4 @@
+use super::docks::dragged_size;
 use super::*;
 
 fn win(id: u32, active: Option<u32>) -> xorp_tmux::Window {
@@ -62,14 +63,17 @@ fn closing_node_removes_it() {
     );
 }
 
+/// A dock follows the pointer away from the centre: right for the left
+/// dock, left for the right one, up for the bottom one. Clamping is the
+/// layout's.
 #[test]
-fn dragged_width_is_clamped() {
-    use settings::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH};
-    assert_eq!(dragged_width(260, 40.4), 300);
-    assert_eq!(dragged_width(260, -30.), 230);
-    assert_eq!(dragged_width(260, -1000.), SIDEBAR_MIN_WIDTH);
-    assert_eq!(dragged_width(260, 1000.), SIDEBAR_MAX_WIDTH);
-    assert_eq!(dragged_width(260, f32::NAN), 260);
+fn dragged_size_follows_the_pointer() {
+    let d = |x: f32, y: f32| point(x, y);
+    assert_eq!(dragged_size(DockSide::Left, 260., d(40.4, 9.)), 300.);
+    assert_eq!(dragged_size(DockSide::Left, 260., d(-30., 0.)), 230.);
+    assert_eq!(dragged_size(DockSide::Right, 300., d(-50., 0.)), 350.);
+    assert_eq!(dragged_size(DockSide::Bottom, 400., d(70., -100.)), 500.);
+    assert_eq!(dragged_size(DockSide::Left, 260., d(f32::NAN, 0.)), 260.);
 }
 
 #[test]
@@ -92,8 +96,10 @@ mod workspace_tests {
     use proxmox_api::{ClusterNode, MemorySecrets, SecretStore, Upid};
 
     use super::*;
+    use crate::dock::{DockSide, PanelId};
+    use crate::keymap::{DockBottom, DockRight};
     use crate::session::Connector;
-    use crate::settings::{OpenNode, Settings};
+    use crate::settings::{LayoutSettings, OpenNode, Settings};
     use proxmox_api::Timeframe;
 
     /// No address can be resolved from it: an open fails before any I/O.
@@ -344,7 +350,7 @@ mod workspace_tests {
     }
 
     /// ⌘0 shows and focuses the sidebar, Esc there gives focus back, ⌘B
-    /// hides it and ⌘0 brings it back.
+    /// hides it (saved) and ⌘0 brings it back (saved).
     #[test]
     fn sidebar_focus_keys() {
         let mut cx = TestAppContext::single();
@@ -372,9 +378,246 @@ mod workspace_tests {
         vcx.simulate_keystrokes("cmd-0 cmd-b");
         assert!(!sidebar_focused(&mut vcx));
         assert!(!env.ws.read_with(&vcx, |ws, _| ws.sidebar_shown()));
+        assert!(!saved_layout(&env).left.visible);
 
         vcx.simulate_keystrokes("cmd-0");
         assert!(sidebar_focused(&mut vcx));
+        assert!(saved_layout(&env).left.visible);
+    }
+
+    fn saved_layout(env: &Env) -> LayoutSettings {
+        Settings::load(&env.path).unwrap().layout
+    }
+
+    fn dock_visible(env: &Env, side: DockSide, vcx: &mut VisualTestContext) -> bool {
+        env.ws.read_with(vcx, |ws, _| ws.layout.dock(side).visible)
+    }
+
+    /// ⌘B hides the dock holding Resources and shows it again, saving
+    /// each time.
+    #[test]
+    fn cmd_b_toggles_resources_dock_and_saves() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        assert!(dock_visible(&env, DockSide::Left, &mut vcx));
+
+        vcx.simulate_keystrokes("cmd-b");
+        assert!(!dock_visible(&env, DockSide::Left, &mut vcx));
+        assert!(!saved_layout(&env).left.visible);
+
+        vcx.simulate_keystrokes("cmd-b");
+        assert!(dock_visible(&env, DockSide::Left, &mut vcx));
+        assert!(saved_layout(&env).left.visible);
+    }
+
+    /// Moved to the right dock, Resources takes ⌘B with it; the emptied
+    /// left dock stays hidden.
+    #[test]
+    fn cmd_b_follows_resources_when_moved() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        env.window
+            .update(&mut vcx, |ws, _, cx| {
+                ws.move_panel(PanelId::Resources, DockSide::Right, cx)
+            })
+            .unwrap();
+        assert!(dock_visible(&env, DockSide::Right, &mut vcx));
+        assert!(!dock_visible(&env, DockSide::Left, &mut vcx));
+        assert_eq!(saved_layout(&env).right.panels, vec![PanelId::Resources]);
+
+        vcx.simulate_keystrokes("cmd-b");
+        assert!(!dock_visible(&env, DockSide::Right, &mut vcx));
+        assert!(!dock_visible(&env, DockSide::Left, &mut vcx));
+        assert!(!saved_layout(&env).right.visible);
+
+        vcx.simulate_keystrokes("cmd-b");
+        assert!(dock_visible(&env, DockSide::Right, &mut vcx));
+        assert!(!dock_visible(&env, DockSide::Left, &mut vcx));
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.sidebar_shown()));
+    }
+
+    /// The panel menu's Dock right moves Tasks to the right dock, shows
+    /// it and saves; the current dock's item does nothing.
+    #[test]
+    fn panel_menu_moves_tasks_right() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.open_panel_menu(PanelId::Tasks, point(px(400.), px(400.)), window, cx)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        let items = env.ws.read_with(&vcx, |ws, cx| {
+            ws.panel_menu.as_ref().map(|m| m.view.read(cx).items())
+        });
+        assert_eq!(
+            items,
+            Some(vec![
+                (DockSide::Left, true),
+                (DockSide::Right, true),
+                (DockSide::Bottom, false)
+            ])
+        );
+
+        vcx.dispatch_action(DockBottom);
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.panel_menu.is_some()));
+        assert_eq!(
+            env.ws
+                .read_with(&vcx, |ws, _| ws.layout.dock_of(PanelId::Tasks)),
+            DockSide::Bottom
+        );
+
+        vcx.dispatch_action(DockRight);
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.panel_menu.is_none());
+            assert_eq!(ws.layout.dock_of(PanelId::Tasks), DockSide::Right);
+            assert!(ws.layout.dock(DockSide::Right).visible);
+        });
+        let saved = saved_layout(&env);
+        assert_eq!(saved.right.panels, vec![PanelId::Tasks]);
+        assert!(saved.right.visible);
+        assert_eq!(saved.bottom.panels, vec![PanelId::Terminal]);
+    }
+
+    /// The Tasks tab counts the tasks Xorp started that still run, not
+    /// the cluster's others.
+    #[test]
+    fn tasks_tab_shows_running_count() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let label = |cx: &mut TestAppContext| {
+            env.ws
+                .read_with(cx, |ws, cx| ws.panel_label(PanelId::Tasks, cx))
+        };
+        assert_eq!(label(&mut cx), "Tasks");
+
+        let upid = |n: u32| {
+            Upid(format!(
+                "UPID:pve1:0000{n}:00000000:6000000{n}:qmstart:10{n}:root@pam!xorp:"
+            ))
+        };
+        let other = proxmox_api::TaskSummary {
+            upid: Upid("UPID:pve1:00000009:00000000:60000009:vzdump::root@pam:".into()),
+            node: "pve1".into(),
+            kind: "vzdump".into(),
+            id: None,
+            user: "root@pam".into(),
+            starttime: 0x6000_0009,
+            endtime: None,
+            status: None,
+        };
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_tasks_for_test("s1", vec![other], cx);
+            s.edit_state_for_test(
+                "s1",
+                |st| {
+                    for n in 1..=2 {
+                        st.track(
+                            "pve1",
+                            upid(n),
+                            Some(100 + n),
+                            std::time::SystemTime::now(),
+                            Instant::now(),
+                        );
+                    }
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(label(&mut cx), "Tasks 2");
+        assert_eq!(
+            env.ws
+                .read_with(&cx, |ws, cx| ws.panel_label(PanelId::Resources, cx)),
+            "Resources"
+        );
+    }
+
+    /// ⌘J hides and shows the bottom dock (Tasks, while Terminal stays in
+    /// the centre), saving each time; hiding it with focus inside gives
+    /// focus back.
+    #[test]
+    fn cmd_j_toggles_bottom_dock() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        assert!(dock_visible(&env, DockSide::Bottom, &mut vcx));
+        assert!(
+            env.ws
+                .read_with(&vcx, |ws, _| ws.panel_shown(PanelId::Tasks))
+        );
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                let handle = ws.tasks_panel.focus_handle(cx);
+                window.focus(&handle, cx)
+            })
+            .unwrap();
+
+        vcx.simulate_keystrokes("cmd-j");
+        assert!(!dock_visible(&env, DockSide::Bottom, &mut vcx));
+        assert!(
+            !env.ws
+                .read_with(&vcx, |ws, _| ws.panel_shown(PanelId::Tasks))
+        );
+        assert!(!saved_layout(&env).bottom.visible);
+        let tasks_focused = env
+            .window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.tasks_panel.focus_handle(cx).contains_focused(window, cx)
+            })
+            .unwrap();
+        assert!(!tasks_focused, "focus left the hidden dock");
+
+        vcx.simulate_keystrokes("cmd-j");
+        assert!(dock_visible(&env, DockSide::Bottom, &mut vcx));
+        assert!(saved_layout(&env).bottom.visible);
+    }
+
+    /// ⌘⌥B does nothing while the right dock is empty, then hides and
+    /// shows it once it holds a panel, saving.
+    #[test]
+    fn cmd_alt_b_toggles_right_dock() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.simulate_keystrokes("cmd-alt-b");
+        assert!(!dock_visible(&env, DockSide::Right, &mut vcx));
+
+        env.window
+            .update(&mut vcx, |ws, _, cx| {
+                ws.move_panel(PanelId::Tasks, DockSide::Right, cx)
+            })
+            .unwrap();
+        assert!(dock_visible(&env, DockSide::Right, &mut vcx));
+        vcx.simulate_keystrokes("cmd-alt-b");
+        assert!(!dock_visible(&env, DockSide::Right, &mut vcx));
+        assert!(!saved_layout(&env).right.visible);
+    }
+
+    /// With no server there is nothing in the docks to draw.
+    #[test]
+    fn no_docks_without_a_server() {
+        let mut cx = TestAppContext::single();
+        let env = open(Settings::default(), &mut cx);
+        let drawn = env
+            .window
+            .update(&mut cx, |ws, window, cx| {
+                DockSide::ALL.map(|side| ws.render_dock(side, window, cx).is_some())
+            })
+            .unwrap();
+        assert_eq!(drawn, [false; 3]);
+        let env = open(with_lab(&[]), &mut cx);
+        let drawn = env
+            .window
+            .update(&mut cx, |ws, window, cx| {
+                DockSide::ALL.map(|side| ws.render_dock(side, window, cx).is_some())
+            })
+            .unwrap();
+        assert_eq!(drawn, [true, false, true]);
     }
 
     fn start_wait(env: &Env, upid: &Upid, cx: &mut TestAppContext) {
@@ -500,39 +743,84 @@ mod workspace_tests {
         drop(listener);
     }
 
-    /// Dragging the sidebar's edge resizes it as the pointer moves, within
-    /// the limits.
+    /// Dragging a dock's inner edge resizes it as the pointer moves,
+    /// within the limits, and saves the size only on release: the left
+    /// dock's right edge, then the bottom dock's top edge.
     #[test]
-    fn dragging_the_sidebar_edge_resizes_and_saves_on_release() {
+    fn dock_drag_resizes_and_saves_on_release() {
         use gpui::Modifiers;
 
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
-        let width = |vcx: &mut VisualTestContext| {
-            env.ws.read_with(vcx, |ws, cx| {
-                (ws.sidebar_settings.width, ws.sidebar.read(cx).width())
-            })
+        let size = |side: DockSide, vcx: &mut VisualTestContext| {
+            env.window
+                .update(vcx, |ws, window, _| {
+                    let h = f32::from(window.viewport_size().height);
+                    ws.layout.size(side, h)
+                })
+                .unwrap()
         };
-        assert_eq!(width(&mut vcx), (260, px(260.)));
+        let width = |vcx: &mut VisualTestContext| {
+            let w = size(DockSide::Left, vcx);
+            (
+                w,
+                env.ws.read_with(vcx, |ws, cx| ws.sidebar.read(cx).width()),
+            )
+        };
+        let dragging =
+            |vcx: &mut VisualTestContext| env.ws.read_with(vcx, |ws, _| ws.dock_drag.is_some());
+        assert_eq!(width(&mut vcx), (260., px(260.)));
         let at = |x: f32| point(px(x), px(100.));
         let left = Some(MouseButton::Left);
 
         vcx.simulate_mouse_down(at(260.), MouseButton::Left, Modifiers::none());
-        assert!(env.ws.read_with(&vcx, |ws, _| ws.sidebar_drag.is_some()));
+        assert!(dragging(&mut vcx));
         vcx.simulate_mouse_move(at(330.), left, Modifiers::none());
-        assert_eq!(width(&mut vcx), (330, px(330.)));
+        assert_eq!(width(&mut vcx), (330., px(330.)));
+        assert_eq!(
+            saved_layout(&env).left.size,
+            Some(260),
+            "not saved mid-drag"
+        );
         vcx.simulate_mouse_move(at(5.), left, Modifiers::none());
-        assert_eq!(width(&mut vcx).0, settings::SIDEBAR_MIN_WIDTH);
+        assert_eq!(width(&mut vcx).0, 160.);
         vcx.simulate_mouse_move(at(2000.), left, Modifiers::none());
-        assert_eq!(width(&mut vcx).0, settings::SIDEBAR_MAX_WIDTH);
+        assert_eq!(width(&mut vcx).0, 600.);
         vcx.simulate_mouse_up(at(300.), MouseButton::Left, Modifiers::none());
-        assert_eq!(width(&mut vcx), (300, px(300.)));
-        assert!(env.ws.read_with(&vcx, |ws, _| ws.sidebar_drag.is_none()));
+        assert_eq!(width(&mut vcx), (300., px(300.)));
+        assert!(!dragging(&mut vcx));
+        assert_eq!(saved_layout(&env).left.size, Some(300));
 
         // A move after release changes nothing.
         vcx.simulate_mouse_move(at(400.), None, Modifiers::none());
-        assert_eq!(width(&mut vcx).0, 300);
+        assert_eq!(width(&mut vcx).0, 300.);
+
+        // The bottom dock's top edge, at 40% of the window's height.
+        let height = env
+            .window
+            .update(&mut vcx, |_, window, _| {
+                f32::from(window.viewport_size().height)
+            })
+            .unwrap();
+        let start = size(DockSide::Bottom, &mut vcx);
+        assert_eq!(start, (height * 0.4).clamp(120., height - 120.));
+        let top = height - start;
+        let at = |y: f32| point(px(600.), px(y));
+        vcx.simulate_mouse_down(at(top), MouseButton::Left, Modifiers::none());
+        assert!(dragging(&mut vcx));
+        vcx.simulate_mouse_move(at(top - 50.), left, Modifiers::none());
+        assert_eq!(size(DockSide::Bottom, &mut vcx), start + 50.);
+        assert_eq!(saved_layout(&env).bottom.size, None, "not saved mid-drag");
+        vcx.simulate_mouse_move(at(height - 5.), left, Modifiers::none());
+        assert_eq!(size(DockSide::Bottom, &mut vcx), 120.);
+        vcx.simulate_mouse_up(at(top - 20.), MouseButton::Left, Modifiers::none());
+        assert!(!dragging(&mut vcx));
+        assert_eq!(size(DockSide::Bottom, &mut vcx), start + 20.);
+        assert_eq!(
+            saved_layout(&env).bottom.size,
+            Some((start + 20.).round() as u32)
+        );
     }
 
     fn fingerprint(byte: u8) -> Fingerprint {

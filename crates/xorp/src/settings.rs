@@ -237,13 +237,6 @@ impl LayoutSettings {
     }
 }
 
-/// The expanded tasks panel's default height: its strip and about ten
-/// rows.
-pub const TASKS_HEIGHT: u32 = 260;
-/// The heights a saved (hand-edited) value is clamped to.
-pub const TASKS_MIN_HEIGHT: u32 = 120;
-pub const TASKS_MAX_HEIGHT: u32 = 600;
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SettingsWire")]
 pub struct Settings {
@@ -256,19 +249,9 @@ pub struct Settings {
     /// Configured Proxmox servers. Files from before M3 load with none.
     pub servers: Vec<ServerConfig>,
     /// The dock layout. A file from before docks has none: it is built from
-    /// `sidebar`.
+    /// that file's `sidebar`. Its `tasks_expanded` and `tasks_height` are
+    /// dropped.
     pub layout: LayoutSettings,
-    /// Read from files from before docks, never written. On load it mirrors
-    /// the left dock until the workspace reads `layout` instead.
-    #[serde(skip_serializing)]
-    pub sidebar: SidebarSettings,
-    /// Read, never written; see `sidebar`.
-    #[serde(skip_serializing)]
-    pub tasks_expanded: bool,
-    /// The expanded tasks panel's height in logical pixels; only ever
-    /// hand-edited. Read, never written. `None`: [`TASKS_HEIGHT`].
-    #[serde(skip_serializing)]
-    pub tasks_height: Option<u32>,
     /// Set by [`Settings::load_or_default`] when the file existed but could
     /// not be read or parsed: these are then stand-in defaults, and
     /// [`Settings::save`] refuses so they never overwrite the user's file.
@@ -277,7 +260,7 @@ pub struct Settings {
 }
 
 /// What a settings file holds. `layout` is optional here so that a file
-/// without it can be migrated from `sidebar`.
+/// without it can be migrated from `sidebar`, which is read only for that.
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct SettingsWire {
@@ -287,32 +270,18 @@ struct SettingsWire {
     servers: Vec<ServerConfig>,
     layout: Option<LayoutSettings>,
     sidebar: SidebarSettings,
-    tasks_expanded: bool,
-    tasks_height: Option<u32>,
 }
 
 impl From<SettingsWire> for Settings {
     fn from(w: SettingsWire) -> Settings {
-        let (layout, sidebar) = match w.layout {
-            // Keep the old field in step with the left dock, so what the
-            // workspace still reads is what was saved.
-            Some(layout) => {
-                let sidebar = SidebarSettings {
-                    visible: layout.left.visible,
-                    width: layout.left.size.unwrap_or(SIDEBAR_WIDTH),
-                };
-                (layout, sidebar)
-            }
-            None => (LayoutSettings::from_sidebar(&w.sidebar), w.sidebar),
-        };
+        let layout = w
+            .layout
+            .unwrap_or_else(|| LayoutSettings::from_sidebar(&w.sidebar));
         Settings {
             recent_hosts: w.recent_hosts,
             open_nodes: w.open_nodes,
             servers: w.servers,
             layout,
-            sidebar,
-            tasks_expanded: w.tasks_expanded,
-            tasks_height: w.tasks_height,
             load_failed: false,
         }
     }
@@ -404,14 +373,6 @@ impl Settings {
         let tmp = PathBuf::from(tmp);
         std::fs::write(&tmp, json)?;
         std::fs::rename(&tmp, path)
-    }
-
-    /// The expanded tasks panel's height, within
-    /// [`TASKS_MIN_HEIGHT`]..=[`TASKS_MAX_HEIGHT`].
-    pub fn tasks_panel_height(&self) -> u32 {
-        self.tasks_height
-            .unwrap_or(TASKS_HEIGHT)
-            .clamp(TASKS_MIN_HEIGHT, TASKS_MAX_HEIGHT)
     }
 
     /// Move `host` to the front, dropping any duplicate; keep `MAX_RECENT`.
@@ -704,9 +665,8 @@ mod tests {
             ]
         );
         assert_eq!(s.recent_hosts, vec!["pve1".to_owned()]);
-        assert!(!s.sidebar.visible);
-        assert_eq!(s.sidebar.width, 300);
-        assert!(s.tasks_expanded);
+        assert!(!s.layout.left.visible);
+        assert_eq!(s.layout.left.size, Some(300));
 
         let entry: OpenNode =
             serde_json::from_str(r#"{"server":"a","node_detail":"pve1"}"#).unwrap();
@@ -814,8 +774,8 @@ mod tests {
             ]
         );
         assert!(s.servers.is_empty());
-        assert_eq!(s.sidebar, SidebarSettings::default());
-        assert!(s.sidebar.visible);
+        assert_eq!(s.layout, LayoutSettings::default());
+        assert!(s.layout.left.visible);
     }
 
     #[test]
@@ -828,13 +788,6 @@ mod tests {
         s.save(&path).unwrap();
         let loaded = Settings::load(&path).unwrap();
         assert_eq!(loaded.layout.left, s.layout.left);
-        assert_eq!(
-            loaded.sidebar,
-            SidebarSettings {
-                visible: false,
-                width: 300
-            }
-        );
         let clamp = |width| {
             SidebarSettings {
                 visible: true,
@@ -852,37 +805,20 @@ mod tests {
         assert_eq!(migrated.layout.left.size, Some(SIDEBAR_WIDTH));
     }
 
+    /// The old tasks panel's fields load without error and are dropped:
+    /// the bottom dock is the default.
     #[test]
-    fn tasks_panel_settings_round_trip() {
+    fn old_tasks_panel_fields_are_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
-        // Files from before Task 9: collapsed, default height.
-        std::fs::write(
-            &path,
-            br#"{"recent_hosts": ["pve1"], "sidebar": {"visible": false}}"#,
-        )
-        .unwrap();
-        let s = Settings::load(&path).unwrap();
-        assert!(!s.tasks_expanded);
-        assert_eq!(s.tasks_height, None);
-        assert_eq!(s.tasks_panel_height(), TASKS_HEIGHT);
-
-        // Read from an old file, never written.
         std::fs::write(&path, br#"{"tasks_expanded": true, "tasks_height": 300}"#).unwrap();
         let s = Settings::load(&path).unwrap();
-        assert!(s.tasks_expanded);
-        assert_eq!(s.tasks_panel_height(), 300);
-        // A hand-edited height is clamped.
-        let height = |h| {
-            Settings {
-                tasks_height: Some(h),
-                ..Settings::default()
-            }
-            .tasks_panel_height()
-        };
-        assert_eq!(height(0), TASKS_MIN_HEIGHT);
-        assert_eq!(height(100_000), TASKS_MAX_HEIGHT);
-        assert_eq!(height(300), 300);
+        assert_eq!(s.layout.bottom, LayoutSettings::default().bottom);
+        s.save(&path).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(saved.get("tasks_expanded").is_none());
+        assert!(saved.get("tasks_height").is_none());
     }
 
     #[test]

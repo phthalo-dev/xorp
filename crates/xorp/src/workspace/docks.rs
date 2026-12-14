@@ -1,0 +1,637 @@
+//! The docks around the centre: each dock's header (its panels' tabs and
+//! the ⋯ button), its shown panel's body, the resize handles on the docks'
+//! inner edges and the panel menu (Dock left / Dock right / Dock bottom).
+//!
+//! The model is [`DockLayout`]; every change to it goes through
+//! [`Workspace::update_layout`], which saves it, and a resize saves only
+//! when the pointer is released.
+//!
+//! Until Terminal moves into the bottom dock, it stays in the centre: the
+//! docks never draw it, so a dock whose active panel is Terminal shows its
+//! first other panel. Docks are drawn only while a server is configured.
+
+use gpui::{
+    AnyElement, App, AppContext, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
+    FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Window, canvas, div, point,
+    prelude::FluentBuilder, px,
+};
+
+use super::Workspace;
+use crate::dock::{DockLayout, DockSide, PanelId};
+use crate::keymap::{DockBottom, DockLeft, DockRight, MenuClose, PANEL_MENU_CONTEXT};
+use crate::settings;
+use crate::theme::TerminalTheme;
+
+/// A dock header's height.
+const HEADER_HEIGHT: f32 = 26.;
+/// A resize handle's thickness, straddling the dock's inner edge.
+const HANDLE: f32 = 6.;
+const MENU_WIDTH: f32 = 160.;
+
+/// A dock resize in progress: the size follows the pointer's travel since
+/// the press.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DockDrag {
+    side: DockSide,
+    start: Point<Pixels>,
+    start_size: f32,
+}
+
+/// The size of the dock on `side` after dragging its inner edge by `delta`
+/// logical pixels from `start_size`: away from the centre grows it. Not
+/// clamped (the layout clamps); a NaN travel keeps `start_size`.
+pub(super) fn dragged_size(side: DockSide, start_size: f32, delta: Point<f32>) -> f32 {
+    let size = match side {
+        DockSide::Left => start_size + delta.x,
+        DockSide::Right => start_size - delta.x,
+        DockSide::Bottom => start_size - delta.y,
+    };
+    if size.is_nan() {
+        start_size
+    } else {
+        size.round()
+    }
+}
+
+fn side_label(side: DockSide) -> &'static str {
+    match side {
+        DockSide::Left => "Dock left",
+        DockSide::Right => "Dock right",
+        DockSide::Bottom => "Dock bottom",
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PanelMenuEvent {
+    Move(DockSide),
+    Close,
+}
+
+/// A panel's menu: move it to another dock. The dock it is in is shown
+/// disabled.
+pub struct PanelMenu {
+    current: DockSide,
+    focus_handle: FocusHandle,
+    theme: TerminalTheme,
+}
+
+impl EventEmitter<PanelMenuEvent> for PanelMenu {}
+
+impl PanelMenu {
+    pub fn new(current: DockSide, cx: &mut Context<Self>) -> Self {
+        PanelMenu {
+            current,
+            focus_handle: cx.focus_handle(),
+            theme: TerminalTheme::default_dark(),
+        }
+    }
+
+    /// Each dock, enabled unless it is the panel's.
+    pub fn items(&self) -> Vec<(DockSide, bool)> {
+        DockSide::ALL
+            .into_iter()
+            .map(|s| (s, s != self.current))
+            .collect()
+    }
+
+    fn choose(&mut self, side: DockSide, cx: &mut Context<Self>) {
+        if side != self.current {
+            cx.emit(PanelMenuEvent::Move(side));
+        }
+    }
+}
+
+impl Focusable for PanelMenu {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for PanelMenu {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let muted = theme.ansi[8];
+        let rows = self.items().into_iter().map(|(side, enabled)| {
+            div()
+                .id(("panel-menu-item", side as usize))
+                .h(px(24.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(px(4.))
+                .text_color(if enabled { theme.foreground } else { muted })
+                .when(enabled, |d| {
+                    d.cursor_pointer()
+                        .hover(|s| s.bg(theme.selection.opacity(0.5)))
+                })
+                .child(side_label(side))
+                .on_click(cx.listener(move |menu, _, _, cx| menu.choose(side, cx)))
+        });
+        div()
+            .id("panel-menu")
+            .key_context(PANEL_MENU_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|m, _: &DockLeft, _, cx| m.choose(DockSide::Left, cx)))
+            .on_action(cx.listener(|m, _: &DockRight, _, cx| m.choose(DockSide::Right, cx)))
+            .on_action(cx.listener(|m, _: &DockBottom, _, cx| m.choose(DockSide::Bottom, cx)))
+            .on_action(cx.listener(|_, _: &MenuClose, _, cx| cx.emit(PanelMenuEvent::Close)))
+            // A press inside never reaches the backdrop behind.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .w(px(MENU_WIDTH))
+            .p(px(4.))
+            .flex()
+            .flex_col()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(theme.selection)
+            .bg(theme.background)
+            .shadow_lg()
+            .text_color(theme.foreground)
+            .text_size(px(13.))
+            .children(rows)
+    }
+}
+
+/// The open panel menu, for `panel`, anchored at `anchor` (window
+/// coordinates); focus goes back to `return_focus` when it closes.
+pub(super) struct PanelMenuState {
+    pub(super) view: Entity<PanelMenu>,
+    panel: PanelId,
+    anchor: Point<Pixels>,
+    return_focus: Option<FocusHandle>,
+    _events: Subscription,
+}
+
+impl Workspace {
+    // ---- the model ----
+
+    /// The panels a dock draws: all but Terminal, which stays in the
+    /// centre for now.
+    fn drawn_panels(&self, side: DockSide) -> Vec<PanelId> {
+        self.layout
+            .dock(side)
+            .panels
+            .iter()
+            .copied()
+            .filter(|p| *p != PanelId::Terminal)
+            .collect()
+    }
+
+    /// The panel the dock on `side` draws: its active one, or its first
+    /// drawn one while Terminal is active. None while hidden, or with no
+    /// server.
+    pub(super) fn shown_panel(&self, side: DockSide) -> Option<PanelId> {
+        if !self.has_servers || !self.layout.dock(side).visible {
+            return None;
+        }
+        let panels = self.drawn_panels(side);
+        let active = self.layout.dock(side).active;
+        active
+            .filter(|a| panels.contains(a))
+            .or_else(|| panels.first().copied())
+    }
+
+    pub(super) fn panel_shown(&self, panel: PanelId) -> bool {
+        self.shown_panel(self.layout.dock_of(panel)) == Some(panel)
+    }
+
+    /// A panel's tab label: Tasks counts the tasks Xorp started that still
+    /// run.
+    pub(super) fn panel_label(&self, panel: PanelId, cx: &App) -> String {
+        match panel {
+            PanelId::Resources => "Resources".into(),
+            PanelId::Terminal => "Terminal".into(),
+            PanelId::Tasks => match self.tasks_panel.read(cx).running_count() {
+                0 => "Tasks".into(),
+                n => format!("Tasks {n}"),
+            },
+        }
+    }
+
+    /// Changes the layout with `change`; if that changed anything, the
+    /// sidebar learns whether it is drawn and the layout is saved.
+    pub(super) fn update_layout(
+        &mut self,
+        change: impl FnOnce(&mut DockLayout),
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.layout.clone();
+        change(&mut self.layout);
+        if self.layout != before {
+            self.sync_sidebar(cx);
+            self.save_layout(cx);
+            cx.notify();
+        }
+    }
+
+    /// Writes the layout to the settings file, keeping the rest of it.
+    pub(super) fn save_layout(&self, _: &App) {
+        let Some(path) = &self.settings_path else {
+            return;
+        };
+        let mut settings = match settings::Settings::load(path) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("xorp: not saving the layout: {e}");
+                return;
+            }
+        };
+        // The selection is not tracked yet.
+        settings.layout = self.layout.to_settings();
+        if let Err(e) = settings.save(path) {
+            eprintln!("xorp: could not save {}: {e}", path.display());
+        }
+    }
+
+    /// Whether focus is inside a panel of the dock on `side`.
+    fn dock_has_focus(&self, side: DockSide, window: &Window, cx: &App) -> bool {
+        self.drawn_panels(side).into_iter().any(|p| {
+            let handle = match p {
+                PanelId::Resources => self.sidebar.focus_handle(cx),
+                PanelId::Tasks => self.tasks_panel.focus_handle(cx),
+                PanelId::Terminal => return false,
+            };
+            handle.contains_focused(window, cx)
+        })
+    }
+
+    /// ⌘B, ⌘J, ⌘⌥B: shows or hides the dock on `side` (an empty one stays
+    /// hidden). Hiding it with focus inside gives focus back. Not over an
+    /// overlay, and not with no server.
+    pub(super) fn toggle_dock(
+        &mut self,
+        side: DockSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_servers || self.modal_open() {
+            return;
+        }
+        let had_focus = self.dock_has_focus(side, window, cx);
+        self.update_layout(|l| l.toggle(side), cx);
+        if had_focus && !self.layout.dock(side).visible {
+            self.focus_from_dock(window, cx);
+        }
+    }
+
+    /// ⌘B: the dock holding Resources.
+    pub(super) fn toggle_resources_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let side = self.layout.dock_of(PanelId::Resources);
+        self.toggle_dock(side, window, cx);
+    }
+
+    /// Focus leaving a dock (Esc in Tasks, or its dock hidden): the active
+    /// tab; with no tab open, the sidebar if shown, else the empty content
+    /// area.
+    pub(super) fn focus_from_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_tabs() && self.sidebar_shown() {
+            let handle = self.sidebar.focus_handle(cx);
+            window.focus(&handle, cx);
+        } else {
+            self.focus_active(true, window, cx);
+        }
+    }
+
+    /// Moves `panel` to the dock on `side`, shown and active there.
+    pub(super) fn move_panel(&mut self, panel: PanelId, side: DockSide, cx: &mut Context<Self>) {
+        self.update_layout(|l| l.move_panel(panel, side), cx);
+    }
+
+    // ---- the panel menu ----
+
+    /// The panel's menu at `anchor`, focused. Not over another modal.
+    pub(super) fn open_panel_menu(
+        &mut self,
+        panel: PanelId,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal_open() {
+            return;
+        }
+        let current = self.layout.dock_of(panel);
+        let view = cx.new(|cx| PanelMenu::new(current, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_panel_menu_event);
+        let return_focus = window.focused(cx);
+        window.focus(&view.focus_handle(cx), cx);
+        self.panel_menu = Some(PanelMenuState {
+            view,
+            panel,
+            anchor,
+            return_focus,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn on_panel_menu_event(
+        &mut self,
+        _: &Entity<PanelMenu>,
+        event: &PanelMenuEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.panel_menu.as_ref().map(|m| m.panel) else {
+            return;
+        };
+        self.close_panel_menu(window, cx);
+        if let PanelMenuEvent::Move(side) = event {
+            self.move_panel(panel, *side, cx);
+        }
+    }
+
+    /// Closes the panel menu, giving focus back to where it was.
+    fn close_panel_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.panel_menu.take() else {
+            return;
+        };
+        match menu.return_focus {
+            Some(handle) => window.focus(&handle, cx),
+            None => self.focus_active(true, window, cx),
+        }
+        cx.notify();
+    }
+
+    /// The open panel menu at its anchor, over a transparent backdrop whose
+    /// press closes it.
+    pub(super) fn panel_menu_layer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.panel_menu.as_ref()?;
+        Some(
+            div()
+                .id("panel-menu-backdrop")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|ws, _, window, cx| ws.close_panel_menu(window, cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|ws, _, window, cx| ws.close_panel_menu(window, cx)),
+                )
+                .child(
+                    gpui::anchored()
+                        .position(menu.anchor)
+                        .snap_to_window_with_margin(px(8.))
+                        .child(menu.view.clone()),
+                )
+                .into_any_element(),
+        )
+    }
+
+    // ---- resizing ----
+
+    /// A press on the inner edge of the dock on `side`, at `at`.
+    fn start_dock_drag(
+        &mut self,
+        side: DockSide,
+        at: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shown_panel(side).is_none() {
+            return;
+        }
+        let height = f32::from(window.viewport_size().height);
+        self.dock_drag = Some(DockDrag {
+            side,
+            start: at,
+            start_size: self.layout.size(side, height),
+        });
+        cx.notify();
+    }
+
+    /// The pointer at `at` mid-resize (`released`: the resize is over). The
+    /// size is saved only on release.
+    fn dock_drag_to(
+        &mut self,
+        at: Point<Pixels>,
+        released: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.dock_drag else {
+            return;
+        };
+        let height = f32::from(window.viewport_size().height);
+        let delta = point(
+            f32::from(at.x - drag.start.x),
+            f32::from(at.y - drag.start.y),
+        );
+        let size = dragged_size(drag.side, drag.start_size, delta);
+        let before = self.layout.dock(drag.side).size;
+        self.layout.set_size(drag.side, size, height);
+        if self.layout.dock(drag.side).size != before {
+            self.sync_sidebar(cx);
+            cx.notify();
+        }
+        if released {
+            self.dock_drag = None;
+            self.save_layout(cx);
+            cx.notify();
+        }
+    }
+
+    /// The resize handle on the inner edge of the dock on `side`, sized
+    /// `size`: positioned in the frame's row (sides) or the centre column
+    /// (bottom).
+    pub(super) fn dock_handle(
+        &self,
+        side: DockSide,
+        size: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let edge = px(size - HANDLE / 2.);
+        let handle = div().id(("dock-resize", side as usize)).absolute();
+        let handle = match side {
+            DockSide::Left => handle
+                .top_0()
+                .h_full()
+                .left(edge)
+                .w(px(HANDLE))
+                .cursor(CursorStyle::ResizeLeftRight),
+            DockSide::Right => handle
+                .top_0()
+                .h_full()
+                .right(edge)
+                .w(px(HANDLE))
+                .cursor(CursorStyle::ResizeLeftRight),
+            DockSide::Bottom => handle
+                .left_0()
+                .w_full()
+                .bottom(edge)
+                .h(px(HANDLE))
+                .cursor(CursorStyle::ResizeUpDown),
+        };
+        handle
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |ws, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    ws.start_dock_drag(side, e.position, window, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// While resizing a dock: follows the pointer anywhere in the window
+    /// until the button is released (as [`Self::drag_tracker`]).
+    pub(super) fn dock_drag_tracker(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let drag = self.dock_drag?;
+        let cursor = match drag.side {
+            DockSide::Bottom => CursorStyle::ResizeUpDown,
+            _ => CursorStyle::ResizeLeftRight,
+        };
+        let this = cx.weak_entity();
+        Some(
+            canvas(
+                |_, _, _| {},
+                move |_, (), window, _| {
+                    window.set_window_cursor_style(cursor);
+                    let on_move = this.clone();
+                    window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble {
+                            let released = e.pressed_button != Some(MouseButton::Left);
+                            let _ = on_move.update(cx, |ws, cx| {
+                                ws.dock_drag_to(e.position, released, window, cx)
+                            });
+                        }
+                    });
+                    let on_up = this.clone();
+                    window.on_mouse_event(move |e: &MouseUpEvent, phase, window, cx| {
+                        if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                            let _ = on_up
+                                .update(cx, |ws, cx| ws.dock_drag_to(e.position, true, window, cx));
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .into_any_element(),
+        )
+    }
+
+    // ---- drawing ----
+
+    /// The dock on `side`: its header over its shown panel's body, sized
+    /// for its place in the frame. None while there is nothing to draw.
+    pub(super) fn render_dock(
+        &self,
+        side: DockSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let shown = self.shown_panel(side)?;
+        let height = f32::from(window.viewport_size().height);
+        let size = px(self.layout.size(side, height));
+        let theme = &self.theme;
+        let border = theme.selection.opacity(0.6);
+        let body = match shown {
+            PanelId::Resources => self
+                .sidebar
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+            PanelId::Tasks => self
+                .tasks_panel
+                .clone()
+                .cached(StyleRefinement::default().size_full())
+                .into_any_element(),
+            PanelId::Terminal => return None,
+        };
+        let dock = div()
+            .id(("dock", side as usize))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .border_color(border)
+            .child(self.dock_header(side, shown, cx))
+            .child(div().flex_1().min_h_0().overflow_hidden().child(body));
+        let dock = match side {
+            DockSide::Left => dock.h_full().w(size).border_r_1(),
+            DockSide::Right => dock.h_full().w(size).border_l_1(),
+            DockSide::Bottom => dock.w_full().h(size).border_t_1(),
+        };
+        Some(dock.into_any_element())
+    }
+
+    /// A dock's header: a tab per drawn panel (a click activates it, a
+    /// right click opens its menu) and the ⋯ button, the shown panel's
+    /// menu.
+    fn dock_header(
+        &self,
+        side: DockSide,
+        shown: PanelId,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = &self.theme;
+        let muted = theme.ansi[8];
+        let bg = theme.ansi[0].opacity(0.6).blend(theme.background);
+        let tabs = self.drawn_panels(side).into_iter().map(|panel| {
+            let active = panel == shown;
+            div()
+                .id(("dock-tab", side as usize * 4 + panel as usize))
+                .h_full()
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_color(if active { theme.foreground } else { muted })
+                .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                .when(!active, |d| d.hover(|s| s.text_color(theme.foreground)))
+                .child(self.panel_label(panel, cx))
+                .on_click(cx.listener(move |ws, _, _, cx| {
+                    ws.update_layout(|l| l.activate(panel), cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |ws, e: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        ws.open_panel_menu(panel, e.position, window, cx);
+                    }),
+                )
+        });
+        let more = div()
+            .id(("dock-more", side as usize))
+            .flex_none()
+            .h_full()
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_color(muted)
+            .hover(|s| s.text_color(theme.foreground))
+            .child("⋯")
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |ws, e: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    ws.open_panel_menu(shown, e.position, window, cx);
+                }),
+            );
+        div()
+            .flex_none()
+            .h(px(HEADER_HEIGHT))
+            .w_full()
+            .flex()
+            .items_center()
+            .bg(bg)
+            .border_b_1()
+            .border_color(theme.selection.opacity(0.6))
+            .text_size(px(12.))
+            .whitespace_nowrap()
+            .child(div().flex_1().min_w_0().h_full().flex().children(tabs))
+            .child(more)
+    }
+}
