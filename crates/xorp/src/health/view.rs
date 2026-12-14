@@ -13,7 +13,7 @@
 //! never in `render`.
 
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
     Subscription, Window, div, prelude::FluentBuilder, px,
 };
@@ -23,14 +23,15 @@ use crate::charts::node_view::{STALE_OPACITY, tabular};
 use crate::health::data::{DiskAccess, HealthData, HealthDataEvent};
 use crate::health::problems::{HeaderState, Problem, header_text, quorum_line, uptime_text};
 use crate::keymap::{Refresh, SERVER_HEALTH_CONTEXT};
+use crate::meter::meter;
 use crate::servers::{Servers, ServersEvent};
-use crate::theme::TerminalTheme;
+use crate::theme::{ChartTheme, TerminalTheme};
 use crate::tree::RowKey;
 
-/// Cells in a CPU or memory bar.
-const BAR_CELLS: u64 = 4;
 /// Widths of the nodes table's CPU, Memory and Uptime columns.
 const BAR_COLUMN: f32 = 96.;
+/// The bar's share of a CPU or Memory cell; the percentage takes the rest.
+const METER_WIDTH: f32 = 56.;
 const UPTIME_COLUMN: f32 = 56.;
 
 // ---- copy ----
@@ -84,11 +85,35 @@ pub fn node_rows(resources: &[Resource]) -> Vec<NodeRow> {
     rows
 }
 
-/// `▇▇░░ 41%`: [`BAR_CELLS`] cells, each a quarter, rounded.
-pub fn bar_text(pct: u64) -> String {
-    let filled = ((pct * BAR_CELLS + 50) / 100).min(BAR_CELLS) as usize;
-    let empty = BAR_CELLS as usize - filled;
-    format!("{}{} {pct}%", "▇".repeat(filled), "░".repeat(empty))
+/// A CPU or Memory cell: a drawn bar of `pct` (clamped to 100) and the
+/// figure beside it; empty without a figure.
+fn usage(pct: Option<u64>, fill: Hsla, theme: &TerminalTheme) -> AnyElement {
+    let cell = div()
+        .flex_none()
+        .w(px(BAR_COLUMN))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .font_features(tabular());
+    match pct {
+        Some(pct) => cell
+            .child(meter(
+                pct.min(100) as f32 / 100.,
+                METER_WIDTH,
+                fill,
+                theme.foreground.opacity(0.10),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .justify_end()
+                    .text_color(theme.ansi[8])
+                    .child(format!("{pct}%")),
+            )
+            .into_any_element(),
+        None => cell.into_any_element(),
+    }
 }
 
 /// The muted line under the problems for a node whose disk health
@@ -149,6 +174,8 @@ pub struct ServerHealth {
     servers: Entity<Servers>,
     focus_handle: FocusHandle,
     theme: TerminalTheme,
+    /// The bars use the charts' first series colour.
+    chart: ChartTheme,
     page: Page,
     _data_sub: Subscription,
     /// The nodes table's figures and the quorum line change with the
@@ -175,6 +202,7 @@ impl ServerHealth {
             servers,
             focus_handle: cx.focus_handle(),
             theme: TerminalTheme::default_dark(),
+            chart: ChartTheme::default_dark(),
             _data_sub: data_sub,
             _servers_sub: servers_sub,
         }
@@ -321,14 +349,8 @@ impl ServerHealth {
                     let dot = if row.online { theme.ansi[2] } else { muted };
                     let figures: Vec<AnyElement> = if row.online {
                         vec![
-                            cell(BAR_COLUMN)
-                                .text_color(muted)
-                                .children(row.cpu.map(bar_text))
-                                .into_any_element(),
-                            cell(BAR_COLUMN)
-                                .text_color(muted)
-                                .children(row.mem.map(bar_text))
-                                .into_any_element(),
+                            usage(row.cpu, self.chart.series[0], theme),
+                            usage(row.mem, self.chart.series[0], theme),
                             cell(UPTIME_COLUMN)
                                 .text_color(muted)
                                 .children(row.uptime.clone())
@@ -436,17 +458,6 @@ mod tests {
             maxmem: Some(100),
             uptime: Some(uptime),
         }
-    }
-
-    #[test]
-    fn bars_round_to_quarters() {
-        assert_eq!(bar_text(0), "░░░░ 0%");
-        assert_eq!(bar_text(12), "░░░░ 12%");
-        assert_eq!(bar_text(13), "▇░░░ 13%");
-        assert_eq!(bar_text(41), "▇▇░░ 41%");
-        assert_eq!(bar_text(72), "▇▇▇░ 72%");
-        assert_eq!(bar_text(100), "▇▇▇▇ 100%");
-        assert_eq!(bar_text(130), "▇▇▇▇ 130%");
     }
 
     #[test]

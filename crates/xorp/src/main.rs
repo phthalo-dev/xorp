@@ -12,6 +12,7 @@ pub mod guest_detail;
 pub mod health;
 pub mod host_key_prompt;
 pub mod keymap;
+pub mod meter;
 pub mod node;
 pub mod pane_tree;
 pub mod plain_shell;

@@ -1,5 +1,6 @@
 //! A node's "Storage" folder page: every pool on the node, one clickable
-//! row each (name, type, status, a usage bar and the figures); a click
+//! row each (name, type, status, a drawn usage bar, the figures and the
+//! percentage) under a header row; a click
 //! selects the pool. A pool at [`FULL_PCT`] or more is drawn amber, as the
 //! server page lists it. Built from the server's resources when they
 //! change; it fetches nothing of its own.
@@ -13,16 +14,17 @@ use proxmox_api::Resource;
 
 use crate::charts::node_view::{bytes, tabular};
 use crate::health::problems::{FULL_PCT, used_pct};
+use crate::meter::{fraction, meter};
 use crate::servers::{Servers, ServersEvent};
-use crate::theme::TerminalTheme;
+use crate::theme::{ChartTheme, TerminalTheme};
 use crate::tree::RowKey;
 
-/// Cells in a usage bar.
-const BAR_CELLS: u64 = 10;
-/// Widths of the type, status and figures columns.
+/// Widths of the type, status, bar, figures and percentage columns.
 const TYPE_COLUMN: f32 = 72.;
 const STATUS_COLUMN: f32 = 84.;
-const USAGE_COLUMN: f32 = 300.;
+const BAR_COLUMN: f32 = 160.;
+const SIZE_COLUMN: f32 = 150.;
+const PCT_COLUMN: f32 = 40.;
 
 // ---- copy ----
 
@@ -62,31 +64,25 @@ pub fn pool_rows(resources: &[Resource], node: &str) -> Vec<PoolRow> {
     rows
 }
 
-/// `93.0 GiB / 100.0 GiB  93%`; `—` when either figure is missing.
-pub fn usage_text(used: Option<u64>, total: Option<u64>) -> String {
+/// `93.0 GiB / 100 GiB`; `—` when either figure is missing.
+pub fn size_text(used: Option<u64>, total: Option<u64>) -> String {
     match (used, total, used_pct(used, total)) {
-        (Some(used), Some(total), Some(pct)) => {
-            format!("{} / {}  {pct}%", bytes(used as f64), bytes(total as f64))
+        (Some(used), Some(total), Some(_)) => {
+            format!("{} / {}", bytes(used as f64), bytes(total as f64))
         }
         _ => "—".to_owned(),
     }
 }
 
+/// `93%`, rounded down as the server page's problems are; empty without
+/// the figures.
+pub fn pct_text(used: Option<u64>, total: Option<u64>) -> String {
+    used_pct(used, total).map_or_else(String::new, |p| format!("{p}%"))
+}
+
 /// The pool is at [`FULL_PCT`] or more.
 pub fn warn(used: Option<u64>, total: Option<u64>) -> bool {
     used_pct(used, total).is_some_and(|p| p >= FULL_PCT)
-}
-
-/// `▇▇▇░░░░░░░`: [`BAR_CELLS`] cells, each a tenth, rounded; empty
-/// without a figure.
-fn bar(used: Option<u64>, total: Option<u64>) -> String {
-    let pct = used_pct(used, total).unwrap_or(0);
-    let filled = ((pct * BAR_CELLS + 50) / 100).min(BAR_CELLS) as usize;
-    format!(
-        "{}{}",
-        "▇".repeat(filled),
-        "░".repeat(BAR_CELLS as usize - filled)
-    )
 }
 
 // ---- the view ----
@@ -104,6 +100,8 @@ pub struct StorageGroup {
     node: String,
     focus_handle: FocusHandle,
     theme: TerminalTheme,
+    /// The bars use the charts' first series colour.
+    chart: ChartTheme,
     rows: Vec<PoolRow>,
     _sub: Subscription,
 }
@@ -129,6 +127,7 @@ impl StorageGroup {
             node,
             focus_handle: cx.focus_handle(),
             theme: TerminalTheme::default_dark(),
+            chart: ChartTheme::default_dark(),
             rows: Vec::new(),
             _sub: sub,
         };
@@ -152,6 +151,23 @@ impl StorageGroup {
         }
     }
 
+    /// The muted titles over the columns, lined up with the rows.
+    fn column_titles(&self) -> AnyElement {
+        let cell = |width: f32| div().flex_none().w(px(width));
+        div()
+            .flex()
+            .gap(px(12.))
+            .px(px(6.))
+            .text_size(px(12.))
+            .text_color(self.theme.ansi[8])
+            .child(div().flex_1().child("Name"))
+            .child(cell(TYPE_COLUMN).child("Type"))
+            .child(cell(STATUS_COLUMN).child("Status"))
+            .child(cell(BAR_COLUMN).child("Usage"))
+            .child(cell(SIZE_COLUMN + 12. + PCT_COLUMN))
+            .into_any_element()
+    }
+
     fn pool_row(&self, i: usize, row: &PoolRow, cx: &mut Context<Self>) -> AnyElement {
         let theme = &self.theme;
         let muted = theme.ansi[8];
@@ -161,7 +177,13 @@ impl StorageGroup {
             storage: row.storage.clone(),
         };
         let name = row.storage.clone();
-        let usage = if warn(row.used, row.total) {
+        let warned = warn(row.used, row.total);
+        let fill = if warned {
+            theme.ansi[3]
+        } else {
+            self.chart.series[0]
+        };
+        let pct_color = if warned {
             theme.ansi[3]
         } else {
             theme.foreground
@@ -195,13 +217,25 @@ impl StorageGroup {
                     .text_color(muted)
                     .child(row.status.clone()),
             )
+            .child(cell(BAR_COLUMN).flex().items_center().child(meter(
+                fraction(row.used, row.total).unwrap_or(0.),
+                BAR_COLUMN,
+                fill,
+                theme.foreground.opacity(0.10),
+            )))
             .child(
-                cell(USAGE_COLUMN)
+                cell(SIZE_COLUMN)
                     .flex()
-                    .gap(px(10.))
-                    .text_color(usage)
-                    .child(bar(row.used, row.total))
-                    .child(usage_text(row.used, row.total)),
+                    .justify_end()
+                    .text_color(muted)
+                    .child(size_text(row.used, row.total)),
+            )
+            .child(
+                cell(PCT_COLUMN)
+                    .flex()
+                    .justify_end()
+                    .text_color(pct_color)
+                    .child(pct_text(row.used, row.total)),
             )
             .on_click(cx.listener(move |_, _, _, cx| cx.emit(StorageGroupEvent::Open(key.clone()))))
             .into_any_element()
@@ -257,6 +291,7 @@ impl Render for StorageGroup {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
+                    .when(!self.rows.is_empty(), |d| d.child(self.column_titles()))
                     .children(rows)
                     .when(self.rows.is_empty(), |d| {
                         d.child(div().px(px(6.)).text_color(muted).child("No storage"))
@@ -301,13 +336,15 @@ mod tests {
     }
 
     #[test]
-    fn usage_text_formats() {
+    fn usage_texts() {
         assert_eq!(
-            usage_text(Some(93 * GIB), Some(100 * GIB)),
-            "93.0 GiB / 100 GiB  93%"
+            size_text(Some(93 * GIB), Some(100 * GIB)),
+            "93.0 GiB / 100 GiB"
         );
-        assert_eq!(usage_text(Some(GIB), None), "—");
-        assert_eq!(usage_text(None, Some(GIB)), "—");
+        assert_eq!(size_text(Some(GIB), None), "—");
+        assert_eq!(size_text(None, Some(GIB)), "—");
+        assert_eq!(pct_text(Some(93 * GIB), Some(100 * GIB)), "93%");
+        assert_eq!(pct_text(Some(GIB), None), "");
     }
 
     #[test]
