@@ -2,10 +2,10 @@
 //! state and feeds it keystrokes while the bar is open; the current match is
 //! highlighted with the terminal selection.
 
-use gpui::{IntoElement, ParentElement, Styled, div, px};
+use gpui::{Div, ParentElement, Styled, div, px};
 use xorp_terminal::SearchMatch;
 
-use crate::theme::TerminalTheme;
+use crate::theme::resolve::ThemeColors;
 
 /// Direction to step through matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,9 +74,7 @@ impl FindState {
 }
 
 /// The bar pinned to the top-right corner of the terminal.
-pub fn render_find_bar(state: &FindState, theme: &TerminalTheme) -> impl IntoElement {
-    let mut muted = theme.foreground;
-    muted.a *= 0.6;
+pub fn render_find_bar(state: &FindState, colors: &ThemeColors) -> Div {
     div()
         .absolute()
         .top(px(6.))
@@ -89,12 +87,12 @@ pub fn render_find_bar(state: &FindState, theme: &TerminalTheme) -> impl IntoEle
         .min_w(px(220.))
         .rounded(px(4.))
         .border_1()
-        .border_color(theme.selection)
-        .bg(theme.background)
-        .text_color(theme.foreground)
+        .border_color(colors.border)
+        .bg(colors.elevated_surface_background)
+        .text_color(colors.text)
         .text_size(px(13.))
         .child(div().flex_grow(1.).child(format!("{}▏", state.query)))
-        .child(div().text_color(muted).child(state.status()))
+        .child(div().text_color(colors.text_muted).child(state.status()))
 }
 
 #[cfg(test)]

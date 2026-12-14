@@ -107,7 +107,8 @@ impl Focusable for SessionMenu {
 
 impl Render for SessionMenu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         let sessions = self.sessions.len();
         let rows = self.labels().into_iter().enumerate().map(|(i, label)| {
             div()
@@ -121,9 +122,9 @@ impl Render for SessionMenu {
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .cursor_pointer()
-                .hover(|s| s.bg(theme.selection.opacity(0.5)))
+                .hover(|s| s.bg(c.ghost_element_hover))
                 .when(i == sessions && sessions > 0, |d| {
-                    d.border_t_1().border_color(theme.selection.opacity(0.6))
+                    d.border_t_1().border_color(c.border_variant)
                 })
                 .child(label)
                 .on_click(cx.listener(move |menu, _, _, cx| menu.choose(i, cx)))
@@ -142,10 +143,10 @@ impl Render for SessionMenu {
             .flex_col()
             .rounded(px(6.))
             .border_1()
-            .border_color(theme.selection)
-            .bg(theme.background)
+            .border_color(c.border)
+            .bg(c.elevated_surface_background)
             .shadow_lg()
-            .text_color(theme.foreground)
+            .text_color(c.text)
             .text_size(px(13.))
             .children(rows)
     }
@@ -1098,7 +1099,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         let session = self.nodes[node].node.read(cx);
         let Some(layout) = session
             .windows()
@@ -1113,40 +1115,39 @@ impl Workspace {
         let focused = self.focused_pane(node, id, cx).map(|(p, _)| p);
         let split = layout.panes().len() > 1;
 
-        let panes: Vec<_> =
-            pane_bounds(&layout, origin, cell)
-                .into_iter()
-                .filter_map(|(pane, bounds)| {
-                    let entity = session.pane(pane)?;
-                    let active = focused == Some(pane);
-                    let overlay = || div().absolute().top_0().left_0().size_full();
-                    Some(
-                        div()
-                            .id(("pane", pane.0 as usize))
-                            .absolute()
-                            .left(bounds.origin.x)
-                            .top(bounds.origin.y)
-                            .w(bounds.size.width)
-                            .h(bounds.size.height)
-                            // Capture: the pane takes the press for itself.
-                            .capture_any_mouse_down(cx.listener(move |ws, _, window, cx| {
-                                ws.focus_pane(node, id, pane, window, cx)
-                            }))
-                            // Cached: redrawn when the pane notifies (output,
-                            // resize, selection), on a focus change or a new
-                            // rect; not on the sidebar's or tasks' notifies.
-                            .child(entity.cached(StyleRefinement::default().size_full()))
-                            .children((split && !active).then(|| {
-                                overlay().bg(theme.background.opacity(INACTIVE_VEIL_ALPHA))
-                            }))
-                            .children((split && active).then(|| {
-                                overlay()
-                                    .border_1()
-                                    .border_color(theme.cursor.opacity(FOCUS_BORDER_ALPHA))
-                            })),
-                    )
-                })
-                .collect();
+        let panes: Vec<_> = pane_bounds(&layout, origin, cell)
+            .into_iter()
+            .filter_map(|(pane, bounds)| {
+                let entity = session.pane(pane)?;
+                let active = focused == Some(pane);
+                let overlay = || div().absolute().top_0().left_0().size_full();
+                Some(
+                    div()
+                        .id(("pane", pane.0 as usize))
+                        .absolute()
+                        .left(bounds.origin.x)
+                        .top(bounds.origin.y)
+                        .w(bounds.size.width)
+                        .h(bounds.size.height)
+                        // Capture: the pane takes the press for itself.
+                        .capture_any_mouse_down(cx.listener(move |ws, _, window, cx| {
+                            ws.focus_pane(node, id, pane, window, cx)
+                        }))
+                        // Cached: redrawn when the pane notifies (output,
+                        // resize, selection), on a focus change or a new
+                        // rect; not on the sidebar's or tasks' notifies.
+                        .child(entity.cached(StyleRefinement::default().size_full()))
+                        .children((split && !active).then(|| {
+                            // A veil, not a surface: no role for its alpha.
+                            overlay().bg(c.terminal_background.opacity(INACTIVE_VEIL_ALPHA))
+                        }))
+                        .children(
+                            (split && active)
+                                .then(|| overlay().border_1().border_color(c.border_focused)),
+                        ),
+                )
+            })
+            .collect();
 
         let dividers: Vec<_> = layout
             .dividers()
@@ -1154,7 +1155,7 @@ impl Workspace {
             .enumerate()
             .map(|(i, divider)| {
                 let gap = cell_bounds(divider_rect(&divider), origin, cell);
-                let line = div().absolute().bg(theme.selection);
+                let line = div().absolute().bg(c.border);
                 let line = if divider.vertical {
                     line.top_0()
                         .h_full()
@@ -1234,15 +1235,16 @@ impl Workspace {
         label: &'static str,
         cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         div()
             .id(id)
             .flex_none()
             .px(px(10.))
             .py(px(3.))
             .rounded(px(4.))
-            .bg(theme.ansi[4].opacity(0.45))
-            .text_color(theme.ansi[15])
+            .bg(c.info.background)
+            .text_color(c.text)
             .cursor_pointer()
             .child(label)
             // Keep the press from starting a selection underneath.
@@ -1251,7 +1253,8 @@ impl Workspace {
 
     /// M1's banner over a disconnected (or reconnecting) node's windows.
     pub(super) fn banner(&self, node: usize, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         let session = self.nodes[node].node.read(cx);
         let change_user = session.change_user_offered().then(|| {
             self.button("change-user", CHANGE_USER, cx)
@@ -1277,8 +1280,8 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .bg(theme.selection)
-                .text_color(theme.foreground)
+                .bg(c.elevated_surface_background)
+                .text_color(c.text)
                 .text_size(px(13.))
                 .child(
                     div()
@@ -1310,7 +1313,8 @@ impl Workspace {
         message: String,
         cx: &App,
     ) -> Option<gpui::AnyElement> {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         Some(
             div()
                 .debug_selector(move || selector.into())
@@ -1321,10 +1325,10 @@ impl Workspace {
                 .px(px(10.))
                 .py(px(4.))
                 .rounded(px(4.))
-                .bg(theme.selection)
+                .bg(c.elevated_surface_background)
                 .border_1()
-                .border_color(theme.ansi[1].opacity(0.6))
-                .text_color(theme.foreground)
+                .border_color(c.error.border)
+                .text_color(c.text)
                 .text_size(px(12.))
                 .child(message)
                 .into_any_element(),
@@ -1333,7 +1337,8 @@ impl Workspace {
 
     /// The body of a node with nothing else to show.
     pub(super) fn status_body(&self, node: usize, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         let session = self.nodes[node].node.read(cx);
         let host = session.host.clone();
         let title = session.label().to_owned();
@@ -1349,7 +1354,6 @@ impl Workspace {
             NodeState::Attached => ("No windows. ⌘T opens one.".to_owned(), false),
             NodeState::Plain { hint } => (hint.clone(), false),
         };
-        let muted = theme.ansi[8];
         div()
             .id("status-body")
             .track_focus(&self.status_focus)
@@ -1368,7 +1372,7 @@ impl Workspace {
             .child(
                 div()
                     .max_w(px(560.))
-                    .text_color(theme.foreground)
+                    .text_color(c.text)
                     .children(text.lines().map(|l| div().child(l.to_owned()))),
             )
             .children(can_reconnect.then(|| {
@@ -1393,7 +1397,7 @@ impl Workspace {
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(muted)
+                    .text_color(c.text_muted)
                     .child("⌘W closes this node"),
             )
             .into_any_element()
@@ -1435,7 +1439,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         let tabs = self
             .order
             .iter()
@@ -1447,7 +1452,7 @@ impl Workspace {
             })
             .collect();
         let this = cx.weak_entity();
-        let tab_bar = render_tab_bar(tabs, &theme, move |i, window, cx| {
+        let tab_bar = render_tab_bar(tabs, c, move |i, window, cx| {
             let _ = this.update(cx, |ws, cx| {
                 if ws.tabs_live() {
                     ws.activate_index(Some(i), window, cx);
@@ -1455,7 +1460,6 @@ impl Workspace {
                 }
             });
         });
-        let muted = theme.ansi[8];
         let strip_button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
@@ -1466,8 +1470,8 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .text_color(muted)
-                .hover(|s| s.text_color(theme.foreground))
+                .text_color(c.text_muted)
+                .hover(|s| s.text_color(c.text))
                 .child(label)
         };
         let plus = strip_button("terminal-plus", "+")
@@ -1480,14 +1484,13 @@ impl Workspace {
                 ws.open_session_menu(e.position, window, cx);
             }),
         );
-        let bar_bg = theme.ansi[0].opacity(0.6).blend(theme.background);
         let strip = div()
             .debug_selector(|| "terminal-strip".into())
             .flex_none()
             .h(px(TAB_BAR_HEIGHT))
             .w_full()
             .flex()
-            .bg(bar_bg)
+            .bg(c.tab_bar_background)
             .child(div().flex_1().min_w_0().child(tab_bar))
             .child(plus)
             .child(more);
@@ -1529,7 +1532,8 @@ impl Workspace {
     /// The active Terminal tab's body; with none, a line saying how to
     /// open one.
     fn terminal_body(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         match self.active_key() {
             Some(TabKey::Window { node, window: id }) => div()
                 .relative()
@@ -1549,7 +1553,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(theme.ansi[8])
+                .text_color(c.text_muted)
                 .child(NO_SESSION_TEXT)
                 .into_any_element(),
         }

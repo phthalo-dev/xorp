@@ -698,7 +698,8 @@ impl EntityInputHandler for TerminalPane {
 
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let active = cx.theme().clone();
+        let theme = TerminalTheme::from_theme(&active);
         let mut snapshot = self.model.snapshot();
         self.rendered_offset = snapshot.display_offset;
         self.rendered_cursor = snapshot.cursor;
@@ -769,6 +770,7 @@ impl Render for TerminalPane {
                 .top_0()
                 .left_0()
                 .size_full()
+                // A scrim over the whole screen: no theme role for it.
                 .bg(gpui::black().opacity(DIM))
         });
 
@@ -804,7 +806,11 @@ impl Render for TerminalPane {
             .child(TerminalElement::new(snapshot, theme.clone(), focused))
             .child(layout)
             .children(veil)
-            .children(self.find.as_ref().map(|find| render_find_bar(find, &theme)))
+            .children(
+                self.find
+                    .as_ref()
+                    .map(|find| render_find_bar(find, &active.colors)),
+            )
     }
 }
 

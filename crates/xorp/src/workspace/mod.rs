@@ -223,8 +223,6 @@ const OVERLAY_HEIGHT: f32 = 500.;
 const ADD_SERVER_HEIGHT: f32 = 600.;
 const PICKER_HEIGHT: f32 = 480.;
 const SSH_ADDRESS_HEIGHT: f32 = 170.;
-/// The focused pane's outline, over the cursor color, when a window is split.
-const FOCUS_BORDER_ALPHA: f32 = 0.45;
 /// The veil over a split window's other panes, in the background color.
 const INACTIVE_VEIL_ALPHA: f32 = 0.25;
 /// How long a notice (a failed ⌘T or ⌘D, a failed power action) stays up.

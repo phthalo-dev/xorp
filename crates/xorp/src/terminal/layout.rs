@@ -45,10 +45,12 @@ pub fn layout_row(row: &[SnapshotCell], theme: &TerminalTheme) -> Vec<StyledRun>
         }
         if cell.selected {
             // Use the un-swapped fg so selected INVERSE cells (vim/less status
-            // bars) stay readable on the selection color.
-            bg = theme.selection;
+            // bars) stay readable on the selection color. A translucent
+            // selection is laid over the cell's own background so the run
+            // background stays opaque.
+            bg = theme.resolve(cell.bg).blend(theme.selection);
             let plain_fg = theme.resolve(cell.fg);
-            fg = if plain_fg == theme.background || plain_fg == theme.selection {
+            fg = if plain_fg == theme.background || plain_fg == bg {
                 theme.foreground
             } else {
                 plain_fg
@@ -269,6 +271,22 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0].bg, Some(theme.selection));
         assert_eq!(runs[1].bg, None);
+    }
+
+    #[test]
+    fn translucent_selection_blends_over_cell_bg() {
+        let mut theme = TerminalTheme::from_theme(&xorp_dark());
+        theme.selection = gpui::rgba(0xffffff80).into();
+        theme.background = gpui::rgba(0x000000ff).into();
+        let mut c = cell('s', TermColor::Foreground);
+        c.selected = true;
+        let runs = layout_row(&[c], &theme);
+        let bg = runs[0].bg.expect("selected run has a background").to_rgb();
+        let half = 128. / 255.;
+        for ch in [bg.r, bg.g, bg.b] {
+            assert!((ch - half).abs() <= 1. / 255., "channel {ch} not ~#80");
+        }
+        assert_eq!(bg.a, 1.);
     }
 
     #[test]

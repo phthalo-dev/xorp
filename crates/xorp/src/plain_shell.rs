@@ -32,7 +32,7 @@ use crate::keymap::{AddServer, Reconnect};
 use crate::session::{self, OpenFailure, SshEnv, error_message};
 use crate::terminal::pump::{Batch, run_pump, yield_to_ui};
 use crate::terminal::{INITIAL_SIZE, PaneIo, TerminalPane};
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalStatus {
@@ -264,7 +264,8 @@ impl Focusable for PlainShell {
 
 impl Render for PlainShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         let status = match &self.status {
             TerminalStatus::Connected => None,
             TerminalStatus::Connecting => Some("Connecting…".to_string()),
@@ -281,8 +282,8 @@ impl Render for PlainShell {
                     .px(px(10.))
                     .py(px(3.))
                     .rounded(px(4.))
-                    .bg(theme.ansi[4].opacity(0.45))
-                    .text_color(theme.ansi[15])
+                    .bg(c.info.background)
+                    .text_color(c.text)
                     .cursor_pointer()
                     .child(label)
                     // Keep the press from starting a selection underneath.
@@ -307,8 +308,8 @@ impl Render for PlainShell {
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .bg(theme.selection)
-                .text_color(theme.foreground)
+                .bg(c.elevated_surface_background)
+                .text_color(c.text)
                 .text_size(px(13.))
                 .cursor(CursorStyle::Arrow)
                 .child(
@@ -331,8 +332,8 @@ impl Render for PlainShell {
                         .flex_none()
                         .px(px(10.))
                         .py(px(4.))
-                        .bg(theme.selection)
-                        .text_color(theme.foreground)
+                        .bg(c.elevated_surface_background)
+                        .text_color(c.text)
                         .text_size(px(13.))
                         .overflow_hidden()
                         .whitespace_nowrap()
