@@ -1895,6 +1895,56 @@ mod workspace_tests {
         assert_eq!(shown(&env, &mut vcx), Some(node_row()));
     }
 
+    /// A node opened from the tree whose host key changed opens the connect
+    /// overlay's prompt (its connect asks "already open?" of the workspace,
+    /// which must not be mid-update: that panicked).
+    #[test]
+    fn enter_on_node_with_changed_key_prompts() {
+        const OLD: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICU6C8ZV+/jYFUTdXVoG7KBf4RB5jzH0apaw52DN3wC6";
+        const NEW: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+        let mut cx = TestAppContext::single();
+        let dir = tempfile::tempdir().unwrap();
+        let known_hosts = dir.path().join("known_hosts");
+        std::fs::write(&known_hosts, format!("10.9.9.9 {OLD}\n")).unwrap();
+        let connector: Connector = Arc::new(|_, _| {
+            let new = xorp_ssh::PublicKey::from_openssh(NEW).unwrap();
+            let old = xorp_ssh::PublicKey::from_openssh(OLD).unwrap();
+            Box::pin(async move {
+                Err(xorp_ssh::SshError::HostKeyChanged {
+                    known_fingerprint: xorp_ssh::fingerprint(&old),
+                    presented_fingerprint: xorp_ssh::fingerprint(&new),
+                    line: 1,
+                    key: Box::new(new),
+                    key_type: "ssh-ed25519".into(),
+                })
+            })
+        });
+        let ssh = SshEnv::new(known_hosts, None, connector);
+        let env = open_with(with_lab(&[]), dir, ssh, &mut cx);
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_nodes_for_test("s1", vec![cluster_node("pve1", "10.9.9.9")], cx)
+        });
+        set_lab(&env, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        select_row(&env, &node_row(), &mut vcx);
+        vcx.simulate_keystrokes("enter");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            vcx.run_until_parked();
+            let prompting = env.ws.read_with(&vcx, |ws, cx| match &ws.overlay {
+                Some(Overlay::Connect { view, .. }) => view.read(cx).showing_prompt(),
+                _ => false,
+            });
+            if prompting {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "never prompted");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// Review Focus #4: removing the selected server drops its overviews
     /// (no polling left behind) and selects the next server.
     #[test]

@@ -961,7 +961,13 @@ impl Workspace {
         }
         self.open_connect(Some(host), window, cx);
         if let Some(Overlay::Connect { view, .. }) = &self.overlay {
-            view.update(cx, |view, cx| view.connect_to(host, window, cx));
+            // Deferred: the connect asks the workspace whether the host is
+            // already open, which it can't while this update holds it.
+            let view = view.downgrade();
+            let host = host.to_owned();
+            window.defer(cx, move |window, cx| {
+                let _ = view.update(cx, |view, cx| view.connect_to(&host, window, cx));
+            });
         }
     }
 
