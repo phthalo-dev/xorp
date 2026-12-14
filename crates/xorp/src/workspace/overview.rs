@@ -10,12 +10,12 @@
 //! shown overview's data is visible (polls), and none while the window is
 //! hidden or the bottom dock is maximized (the centre isn't drawn).
 //!
-//! A guest row shows the M4 detail view, a node row the M5 node page, and
-//! a server, storage branch or storage pool row a placeholder: its name,
-//! then "Overview coming soon". With no server configured but a session
+//! A guest row shows the M4 detail view, a node row the M5 node page, a
+//! server row its cluster health, and a storage branch or storage pool row
+//! a placeholder: its name, then "Overview coming soon". With no server configured but a session
 //! open, the centre offers Add server… instead.
 
-use super::details::{DetailEntry, NodeDetailEntry};
+use super::details::{DetailEntry, NodeDetailEntry, ServerHealthEntry};
 use super::*;
 use crate::pane_tree::PaneTree;
 use crate::sidebar::find_row_in;
@@ -32,7 +32,8 @@ pub(super) const NO_SERVER_TEXT: &str = "Add a Proxmox server to see overviews";
 pub(super) enum Overview {
     Guest(DetailEntry),
     Node(NodeDetailEntry),
-    /// A server, storage branch or storage pool row (M7 fills these in).
+    Server(ServerHealthEntry),
+    /// A storage branch or storage pool row (M7 fills these in).
     Placeholder(RowKey),
 }
 
@@ -42,6 +43,7 @@ impl Overview {
         match self {
             Overview::Guest(d) => Some(d.view.focus_handle(cx)),
             Overview::Node(d) => Some(d.view.focus_handle(cx)),
+            Overview::Server(d) => Some(d.view.focus_handle(cx)),
             Overview::Placeholder(_) => None,
         }
     }
@@ -51,6 +53,7 @@ impl Overview {
         match self {
             Overview::Guest(d) => d.data.update(cx, |d, cx| d.set_visible(visible, cx)),
             Overview::Node(d) => d.data.update(cx, |d, cx| d.set_visible(visible, cx)),
+            Overview::Server(d) => d.data.update(cx, |d, cx| d.set_visible(visible, cx)),
             Overview::Placeholder(_) => {}
         }
     }
@@ -96,6 +99,13 @@ impl Overviews {
         })
     }
 
+    pub(super) fn servers(&self) -> impl Iterator<Item = &ServerHealthEntry> {
+        self.cache.values().filter_map(|o| match o {
+            Overview::Server(d) => Some(d),
+            _ => None,
+        })
+    }
+
     /// Guest `vmid` of server `server`'s overview, if made.
     pub(super) fn guest(&self, server: &str, vmid: u32) -> Option<&DetailEntry> {
         match self.cache.get(&RowKey::Guest {
@@ -115,6 +125,15 @@ impl Overviews {
             node: node.to_owned(),
         }) {
             Some(Overview::Node(d)) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Server `server`'s overview, if made.
+    #[cfg(test)]
+    pub(super) fn server(&self, server: &str) -> Option<&ServerHealthEntry> {
+        match self.cache.get(&RowKey::Server(server.to_owned())) {
+            Some(Overview::Server(d)) => Some(d),
             _ => None,
         }
     }
@@ -155,6 +174,9 @@ impl Workspace {
                 }
                 RowKey::Node { server, node } => {
                     Overview::Node(self.new_node_overview(server.clone(), node.clone(), window, cx))
+                }
+                RowKey::Server(server) => {
+                    Overview::Server(self.new_server_overview(server.clone(), window, cx))
                 }
                 _ => Overview::Placeholder(key.clone()),
             };
@@ -223,6 +245,18 @@ impl Workspace {
             self.pending_selection = Some(key.clone());
             self.select(Some(key), window, cx);
         }
+    }
+
+    /// A row clicked on a server's health page: its row, if it exists;
+    /// otherwise nothing (no pending selection, unlike
+    /// [`Self::select_who_guest`]).
+    pub(super) fn select_existing(
+        &mut self,
+        key: RowKey,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_row(&key, window, cx);
     }
 
     /// ⌘I and Open details: selects `key` and focuses its overview.
@@ -430,6 +464,11 @@ impl Workspace {
                     .clone()
                     .cached(StyleRefinement::default().size_full())
                     .into_any_element(),
+                Some(Overview::Server(d)) => d
+                    .view
+                    .clone()
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element(),
                 Some(Overview::Placeholder(key)) => self.placeholder_page(key, cx),
                 None => div().size_full().into_any_element(),
             }
@@ -454,11 +493,12 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// A server's or storage row's page until M7: its name, and a line
-    /// saying the overview comes later.
+    /// A storage row's page until its M7 page: its name, and a line saying
+    /// the overview comes later.
     fn placeholder_page(&self, key: &RowKey, cx: &App) -> gpui::AnyElement {
         let (name, line) = self.placeholder_text(key, cx);
         div()
+            .debug_selector(|| "overview-placeholder".into())
             .size_full()
             .flex()
             .flex_col()

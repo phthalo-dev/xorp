@@ -31,8 +31,8 @@ use crate::guest_detail::config::ConfigSection;
 use crate::guest_detail::snapshots::SnapshotsSection;
 use crate::guest_detail::{DetailData, DetailKind};
 use crate::keymap::{
-    CHART_RANGE_CONTEXT, DetailCharts, DetailConfig, DetailRefresh, DetailSnapshots, DetailSummary,
-    GUEST_DETAIL_CONTEXT,
+    CHART_RANGE_CONTEXT, DetailCharts, DetailConfig, DetailSnapshots, DetailSummary,
+    GUEST_DETAIL_CONTEXT, Refresh,
 };
 use crate::servers::{Servers, ServersEvent};
 use crate::sidebar::local_hh_mm;
@@ -433,7 +433,7 @@ impl Render for GuestDetail {
             .on_action(
                 cx.listener(|v, _: &DetailCharts, _, cx| v.show_section(Section::Charts, cx)),
             )
-            .on_action(cx.listener(|v, _: &DetailRefresh, _, cx| v.refresh(cx)));
+            .on_action(cx.listener(|v, _: &Refresh, _, cx| v.refresh(cx)));
         on_range_keys(root, cx, Self::set_chart_range)
             .size_full()
             .flex()

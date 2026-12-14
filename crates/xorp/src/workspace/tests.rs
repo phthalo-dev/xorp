@@ -376,7 +376,9 @@ mod workspace_tests {
         assert!(!sidebar_focused(&mut vcx));
         let centre_focused = env
             .window
-            .update(&mut vcx, |ws, window, _| ws.centre_focus.is_focused(window))
+            .update(&mut vcx, |ws, window, cx| {
+                ws.centre_target(cx).is_focused(window)
+            })
             .unwrap();
         assert!(centre_focused, "Esc in Resources: the centre");
 
@@ -1477,34 +1479,231 @@ mod workspace_tests {
         vcx.update(|window, cx| window.draw(cx).clear(cx));
     }
 
-    /// A server row (and, at launch, the first server, selected for the
-    /// user) shows the placeholder: its name, then "Overview coming soon".
+    /// A storage group row shows the placeholder: its name, then
+    /// "Overview coming soon".
     #[test]
-    fn server_row_shows_placeholder() {
+    fn storage_group_row_shows_placeholder() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        let pool = RowKey::StorageGroup {
+            server: "s1".into(),
+            node: "pve1".into(),
+        };
+        let text = env
+            .ws
+            .read_with(&cx, |ws, cx| ws.placeholder_text(&pool, cx));
+        assert!(text.1.contains("Overview coming soon"), "{text:?}");
+        select(&env, pool.clone(), &mut cx);
+        assert_eq!(shown(&env, &mut cx), Some(pool));
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(vcx.debug_bounds("overview-placeholder").is_some());
+        assert!(
+            env.ws
+                .read_with(&vcx, |ws, _| ws.overviews.guest("s1", 101).is_none())
+        );
+    }
+
+    /// Server s1's health page: its data and its view.
+    fn health(
+        env: &Env,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<crate::health::data::HealthData>,
+        Entity<ServerHealth>,
+    ) {
+        env.ws.read_with(cx, |ws, _| {
+            ws.overviews
+                .server("s1")
+                .map(|d| (d.data.clone(), d.view.clone()))
+                .expect("the server overview is cached")
+        })
+    }
+
+    /// Server s1's resources as [`set_lab`]'s, with `extra` added. Told as
+    /// a change.
+    fn set_lab_with(env: &Env, extra: Vec<proxmox_api::Resource>, cx: &mut TestAppContext) {
+        set_lab(env, cx);
+        servers(env, cx).update(cx, |s, cx| {
+            let mut resources = s.state("s1").unwrap().resources.clone();
+            resources.extend(extra);
+            s.set_resources_for_test("s1", resources, cx);
+            s.emit_for_test(ServersEvent::Changed("s1".into()), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn storage_at(storage: &str, pct: u64) -> proxmox_api::Resource {
+        proxmox_api::Resource::Storage {
+            node: "pve1".into(),
+            storage: storage.into(),
+            plugintype: Some("dir".into()),
+            disk: Some(pct),
+            maxdisk: Some(100),
+            status: Some("available".into()),
+        }
+    }
+
+    fn storage_key(storage: &str) -> RowKey {
+        RowKey::Storage {
+            server: "s1".into(),
+            node: "pve1".into(),
+            storage: storage.into(),
+        }
+    }
+
+    /// A server row (and, at launch, the first server, selected for the
+    /// user) shows its health page, not the placeholder.
+    #[test]
+    fn server_row_shows_health_page() {
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
         set_lab(&env, &mut cx);
         assert_eq!(shown(&env, &mut cx), Some(server_key("s1")));
         assert_eq!(sidebar_selected(&env, &mut cx), Some(server_key("s1")));
-        let text = env
-            .ws
-            .read_with(&cx, |ws, cx| ws.placeholder_text(&server_key("s1"), cx));
-        assert_eq!(text.0, "Lab");
-        assert!(text.1.contains("Overview coming soon"), "{text:?}");
-        let pool = RowKey::StorageGroup {
-            server: "s1".into(),
-            node: "pve1".into(),
-        };
-        select(&env, pool.clone(), &mut cx);
-        assert_eq!(shown(&env, &mut cx), Some(pool));
-        cx.update_window(env.window.into(), |_, window, cx| {
-            window.draw(cx).clear(cx);
-        })
-        .unwrap();
+        assert!(env.ws.read_with(&cx, |ws, _| matches!(
+            ws.overviews.cache.get(&server_key("s1")),
+            Some(Overview::Server(_))
+        )));
+        let (data, _) = health(&env, &mut cx);
+        assert!(data.read_with(&cx, |d, _| d.visible), "shown: it polls");
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(vcx.debug_bounds("overview-placeholder").is_none());
+        assert!(vcx.debug_bounds("health-header").is_some());
+        assert!(vcx.debug_bounds("health-node:pve1").is_some());
+    }
+
+    /// Clicking a problem selects the row it's about (opening the tree to
+    /// it) and shows that row's overview.
+    #[test]
+    fn problem_click_selects_target() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab_with(&env, vec![storage_at("local", 95)], &mut cx);
+        assert_eq!(shown(&env, &mut cx), Some(server_key("s1")));
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let bounds = vcx
+            .debug_bounds("health-problem:0")
+            .expect("the problem is drawn");
+        vcx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(sidebar_selected(&env, &mut vcx), Some(storage_key("local")));
+        assert_eq!(shown(&env, &mut vcx), Some(storage_key("local")));
+    }
+
+    /// A problem about a row that doesn't exist does nothing when clicked:
+    /// no selection, no overview, nothing pending.
+    #[test]
+    fn problem_click_on_missing_row_does_nothing() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        let (_, view) = health(&env, &mut cx);
+        view.update(&mut cx, |_, cx| {
+            cx.emit(ServerHealthEvent::Open(guest_key(999)))
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&env, &mut cx), Some(server_key("s1")));
+        assert_eq!(sidebar_selected(&env, &mut cx), Some(server_key("s1")));
         assert!(
             env.ws
-                .read_with(&cx, |ws, _| ws.overviews.guest("s1", 101).is_none())
+                .read_with(&cx, |ws, _| ws.pending_selection.is_none())
         );
+        assert!(
+            env.ws
+                .read_with(&cx, |ws, _| ws.overviews.guest("s1", 999).is_none())
+        );
+    }
+
+    /// A standalone host (no cluster entry) has no quorum line; a
+    /// two-node cluster has one.
+    #[test]
+    fn standalone_server_page_has_no_quorum_line() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        servers(&env, &mut cx).update(&mut cx, |s, cx| s.set_quorum_for_test("s1", None, cx));
+        cx.run_until_parked();
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(vcx.debug_bounds("health-header").is_some());
+        assert!(vcx.debug_bounds("health-quorum").is_none());
+
+        let quorum = proxmox_api::Quorum {
+            nodes: 2,
+            quorate: true,
+        };
+        servers(&env, &mut vcx).update(&mut vcx, |s, cx| {
+            s.set_quorum_for_test("s1", Some(quorum), cx)
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(vcx.debug_bounds("health-quorum").is_some());
+    }
+
+    /// Maximized, the bottom dock is drawn in the centre's place: the
+    /// server page stops polling, and starts again on restore.
+    #[test]
+    fn maximized_server_page_does_not_poll() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        select(&env, server_key("s1"), &mut vcx);
+        let (data, _) = health(&env, &mut vcx);
+        assert!(data.read_with(&vcx, |d, _| d.visible));
+
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        tmux.settle(&mut vcx);
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.maximized()));
+        assert!(!data.read_with(&vcx, |d, _| d.visible), "hidden: no polls");
+
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        tmux.settle(&mut vcx);
+        assert!(data.read_with(&vcx, |d, _| d.visible));
+    }
+
+    /// ⌘⇧R refreshes whichever overview has focus: the server page's
+    /// health, the node page's series, a guest's sections.
+    #[test]
+    fn cmd_shift_r_refreshes_each_overview() {
+        use crate::guest_detail::DetailKind;
+
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+
+        focus_overview(&env, server_key("s1"), &mut vcx);
+        let (health, _) = health(&env, &mut vcx);
+        assert_eq!(health.read_with(&vcx, |d, _| d.refreshes()), 0);
+        vcx.simulate_keystrokes("cmd-shift-r");
+        assert_eq!(health.read_with(&vcx, |d, _| d.refreshes()), 1);
+
+        focus_overview(&env, node_row(), &mut vcx);
+        let node = node_data(&env, "pve1", &mut vcx);
+        assert_eq!(node.read_with(&vcx, |d, _| d.refreshes()), 0);
+        vcx.simulate_keystrokes("cmd-shift-r");
+        assert_eq!(node.read_with(&vcx, |d, _| d.refreshes()), 1);
+        assert_eq!(
+            health.read_with(&vcx, |d, _| d.refreshes()),
+            1,
+            "only the focused page"
+        );
+
+        focus_overview(&env, guest_key(102), &mut vcx);
+        let guest = data(&env, 102, &mut vcx);
+        assert!(!guest.read_with(&vcx, |d, _| d.wanted(DetailKind::Snapshots)));
+        vcx.simulate_keystrokes("cmd-shift-r");
+        guest.read_with(&vcx, |d, _| {
+            for kind in DetailKind::ALL {
+                assert!(d.wanted(kind), "{kind:?}");
+            }
+        });
     }
 
     /// The overview's state lives while the app runs: a node's range
@@ -2187,7 +2386,7 @@ mod workspace_tests {
         assert_eq!(visible(&mut vcx), (false, [false, false]));
         vcx.simulate_visibility_change(WindowVisibility::Visible);
         assert_eq!(visible(&mut vcx), (true, [false, false]));
-        // A placeholder shows: no overview polls.
+        // The server page shows: no node or guest overview polls.
         select(&env, server_key("s1"), &mut vcx);
         assert_eq!(visible(&mut vcx), (false, [false, false]));
     }
@@ -3320,7 +3519,7 @@ mod workspace_tests {
         let centre = env.ws.read_with(&vcx, |ws, _| ws.centre_focus.clone());
         assert!(
             overview_focused(&env, |_| centre.clone(), &mut vcx),
-            "the server's placeholder: the centre itself"
+            "the server's page, in the centre"
         );
         assert!(
             env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()),
@@ -3571,7 +3770,7 @@ mod workspace_tests {
             .update(&mut vcx, |ws, window, cx| {
                 (
                     ws.terminal_focus.contains_focused(window, cx),
-                    ws.centre_focus.is_focused(window),
+                    ws.centre_target(cx).is_focused(window),
                 )
             })
             .unwrap();

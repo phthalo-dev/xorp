@@ -1,6 +1,6 @@
-//! The guest and node overviews' entities: the M4 guest detail and the M5
-//! node page, made when their row is first selected and cached in
-//! [`super::overview::Overviews`].
+//! The guest, node and server overviews' entities: the M4 guest detail,
+//! the M5 node page and the M7 cluster health page, made when their row is
+//! first selected and cached in [`super::overview::Overviews`].
 
 use super::*;
 
@@ -22,6 +22,15 @@ pub(super) struct NodeDetailEntry {
     pub(super) data: Entity<NodeData>,
     pub(super) view: Entity<NodeDetail>,
     /// A guest clicked in a who list.
+    pub(super) _events: Subscription,
+}
+
+/// A server's overview: its cluster health.
+pub(super) struct ServerHealthEntry {
+    pub(super) server: String,
+    pub(super) data: Entity<HealthData>,
+    pub(super) view: Entity<ServerHealth>,
+    /// A problem or node row clicked.
     pub(super) _events: Subscription,
 }
 
@@ -79,6 +88,51 @@ impl Workspace {
             data,
             view,
             _events: events,
+        }
+    }
+
+    /// Server `server`'s health page, hidden (the visibility sync shows it).
+    pub(super) fn new_server_overview(
+        &mut self,
+        server: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ServerHealthEntry {
+        let servers = self.servers.clone();
+        let data = cx.new(|cx| HealthData::new(servers.clone(), server.clone(), cx));
+        let view = cx.new(|cx| ServerHealth::new(servers, data.clone(), cx));
+        let events = cx.subscribe_in(&view, window, Self::on_server_health_event);
+        ServerHealthEntry {
+            server,
+            data,
+            view,
+            _events: events,
+        }
+    }
+
+    /// A problem or node row clicked on a server's health page: its row is
+    /// selected (the tree opened to it) and its overview shown; nothing if
+    /// the row doesn't exist.
+    pub(super) fn on_server_health_event(
+        &mut self,
+        view: &Entity<ServerHealth>,
+        event: &ServerHealthEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self
+            .overviews
+            .servers()
+            .find(|d| d.view == *view)
+            .map(|d| d.server.clone())
+        else {
+            return;
+        };
+        match event {
+            ServerHealthEvent::Open(key) if key.server() == server => {
+                self.select_existing(key.clone(), window, cx)
+            }
+            ServerHealthEvent::Open(_) => {}
         }
     }
 

@@ -1614,7 +1614,6 @@ impl Servers {
 
     /// Tests: stores `quorum` as server `id`'s last `/cluster/status` quorum.
     #[cfg(test)]
-    #[allow(dead_code, reason = "first used by the overview tests")]
     pub(crate) fn set_quorum_for_test(
         &mut self,
         id: &str,

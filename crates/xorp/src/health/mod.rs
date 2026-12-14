@@ -1,6 +1,6 @@
 //! The server health page: problem detection (pure), the per-node fetcher,
-//! and later its view.
-#![expect(dead_code, reason = "used by the health page (Task 4)")]
+//! and its view.
 
 pub mod data;
 pub mod problems;
+pub mod view;

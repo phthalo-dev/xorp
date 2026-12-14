@@ -28,14 +28,14 @@ use super::data::{CachedRows, HistorySource, NodeData, NodeDataEvent, RrdRows};
 use super::series::{self, ChartData, Series, Unit, format_value};
 use super::usage::{self, WhoLabel, WhoRow};
 use crate::keymap::{
-    CHART_RANGE_CONTEXT, NODE_DETAIL_CONTEXT, NodeDetailRefresh, RangeDay, RangeHour, RangeMonth,
-    RangeWeek, RangeYear,
+    CHART_RANGE_CONTEXT, NODE_DETAIL_CONTEXT, RangeDay, RangeHour, RangeMonth, RangeWeek,
+    RangeYear, Refresh,
 };
 use crate::servers::{Servers, ServersEvent};
 use crate::theme::TerminalTheme;
 
 /// How much a stale tab's content is dimmed (as a guest overview's).
-const STALE_OPACITY: f32 = 0.55;
+pub(crate) const STALE_OPACITY: f32 = 0.55;
 /// One who row, and the "Show all" line.
 const WHO_ROW_HEIGHT: f32 = 22.;
 
@@ -180,7 +180,7 @@ pub fn who_text(row: &WhoRow, kind: WhoKind) -> String {
     format!("{name} {value}")
 }
 
-fn tabular() -> FontFeatures {
+pub(crate) fn tabular() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
@@ -906,7 +906,7 @@ impl Render for NodeDetail {
             .id("node-detail")
             .key_context(format!("{NODE_DETAIL_CONTEXT} {CHART_RANGE_CONTEXT}").as_str())
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(|v, _: &NodeDetailRefresh, _, cx| v.refresh(cx)));
+            .on_action(cx.listener(|v, _: &Refresh, _, cx| v.refresh(cx)));
         on_range_keys(root, cx, Self::set_range)
             .size_full()
             .flex()
