@@ -4479,6 +4479,64 @@ mod workspace_tests {
         );
     }
 
+    /// First launch with no server: the full-window add-server form, and a
+    /// theme notice raised at startup is drawn over it.
+    #[test]
+    fn theme_notice_drawn_over_full_window_form() {
+        let mut cx = TestAppContext::single();
+        init_themes(
+            ThemeSetting::Static("Nope".into()),
+            Appearance::Light,
+            &mut cx,
+        );
+        let env = open(Settings::default(), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.full_window());
+            assert!(ws.notice.is_some());
+        });
+        assert!(vcx.debug_bounds("window-notice").is_some(), "drawn");
+    }
+
+    /// Closing the last tab with no server brings back the full-window form;
+    /// an open theme picker goes, and its preview with it.
+    #[test]
+    fn last_tab_closed_drops_theme_picker() {
+        let mut cx = TestAppContext::single();
+        let env = open(Settings::default(), &mut cx);
+        init_themes(ThemeSetting::default(), Appearance::Dark, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.overlay = None;
+                let node = cx.new(|_| NodeSession::waiting(tree_origin("pve1"), String::new()));
+                ws.push_node(node, true, window, cx);
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        let before = active_theme(&mut vcx);
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.toggle_theme_picker(&ToggleThemePicker, window, cx)
+            })
+            .unwrap();
+        assert!(theme_picker_open(&env, &mut vcx));
+        vcx.simulate_keystrokes("up");
+        assert_ne!(active_theme(&mut vcx), before, "previewing");
+
+        env.window
+            .update(&mut vcx, |ws, window, cx| ws.remove_node(0, window, cx))
+            .unwrap();
+        vcx.run_until_parked();
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.full_window());
+            assert!(ws.overlay.is_some(), "the add-server form");
+            assert!(ws.theme_picker.is_none(), "picker dropped");
+        });
+        assert_eq!(active_theme(&mut vcx), before, "preview dropped");
+    }
+
     /// Opening the picker closes an open menu first; with an overlay open,
     /// ⌘K ⌘T does nothing.
     #[test]

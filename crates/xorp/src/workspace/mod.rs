@@ -1730,7 +1730,10 @@ impl Render for Workspace {
             .text_size(px(14.));
 
         if self.full_window() {
-            return root.children(self.overlay.as_ref().map(Overlay::view));
+            // The notice over the form: a theme notice at first launch.
+            return root
+                .children(self.overlay.as_ref().map(Overlay::view))
+                .children(self.window_notice(cx));
         }
         // Maximized, the bottom dock is all there is: no centre.
         let centre = (!self.maximized()).then(|| self.centre(cx));

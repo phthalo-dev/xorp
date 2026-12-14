@@ -326,6 +326,8 @@ impl Workspace {
             self.update_title(window, cx);
             if self.overlay.is_none() {
                 if self.full_window() {
+                    // The form fills the window: nothing stays over it.
+                    self.drop_theme_picker(cx);
                     self.overlay = Some(self.add_server_view(window, cx));
                 } else {
                     self.focus_active(true, window, cx);
