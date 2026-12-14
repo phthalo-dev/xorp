@@ -264,6 +264,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-b", ToggleResourcesDock, workspace),
         KeyBinding::new("cmd-j", ToggleBottomDock, workspace),
         KeyBinding::new("cmd-alt-b", ToggleRightDock, workspace),
+        // ⌘B, ⌘⌥B, ⌘0 and ⌃` un-maximize: the dock they show would not be drawn.
         KeyBinding::new("cmd-shift-escape", ToggleMaximizeBottom, workspace),
         KeyBinding::new("cmd-0", FocusSidebar, workspace),
         KeyBinding::new("ctrl-`", FocusTerminal, workspace),

@@ -291,6 +291,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.drop_stale_maximize(cx);
         if self.modal_open() || self.drawn_panels(side).is_empty() {
             return;
         }
@@ -310,10 +311,20 @@ impl Workspace {
         self.toggle_dock(side, window, cx);
     }
 
+    /// A maximize flag with nothing drawn in the bottom dock (no server
+    /// yet) is cleared, so it neither costs a side dock a press nor
+    /// maximizes the window later on its own.
+    fn drop_stale_maximize(&mut self, cx: &mut Context<Self>) {
+        if self.layout.bottom_maximized() && !self.maximized() {
+            self.update_layout(|l| l.clear_maximized(), cx);
+        }
+    }
+
     /// ⌘⇧Esc: maximizes the bottom dock (showing it first if hidden), or
     /// restores it. Not over an overlay, and not with nothing in the dock to
     /// draw. Focus in the centre or a side dock moves to the dock's panel.
     pub(super) fn toggle_maximize_bottom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_stale_maximize(cx);
         if self.modal_open() || self.drawn_panels(DockSide::Bottom).is_empty() {
             return;
         }

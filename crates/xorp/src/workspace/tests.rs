@@ -825,6 +825,15 @@ mod workspace_tests {
                 .read_with(&vcx, |ws, _| ws.layout.dock_of(PanelId::Tasks)),
             DockSide::Right
         );
+        assert!(
+            !env.ws.read_with(&vcx, |ws, _| ws.layout.bottom_maximized()),
+            "Tasks is drawn on the right"
+        );
+        assert!(
+            env.ws
+                .read_with(&vcx, |ws, _| ws.panel_shown(PanelId::Tasks))
+        );
+        vcx.simulate_keystrokes("cmd-shift-escape");
         assert!(env.ws.read_with(&vcx, |ws, _| ws.layout.bottom_maximized()));
 
         env.window

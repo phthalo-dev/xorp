@@ -158,7 +158,9 @@ impl DockLayout {
             src.active = None;
             src.visible = false;
         }
-        if from == DockSide::Bottom && !self.bottom.visible {
+        // A side dock shown by the move must be drawn: the bottom dock
+        // restores (or, emptied, is hidden).
+        if (from == DockSide::Bottom && !self.bottom.visible) || to != DockSide::Bottom {
             self.bottom_maximized = false;
         }
         let dst = self.dock_mut(to);
@@ -193,6 +195,11 @@ impl DockLayout {
             self.bottom.visible = true;
             self.bottom_maximized = true;
         }
+    }
+
+    /// Drop a maximize flag that has nothing to maximize.
+    pub fn clear_maximized(&mut self) {
+        self.bottom_maximized = false;
     }
 
     pub fn bottom_maximized(&self) -> bool {
@@ -412,7 +419,8 @@ mod tests {
         let mut l = base();
         l.toggle_maximized();
         l.move_panel(PanelId::Tasks, DockSide::Right);
-        assert!(l.bottom_maximized(), "Terminal is still there");
+        assert!(!l.bottom_maximized(), "Tasks must be drawn on the right");
+        l.toggle_maximized();
         l.move_panel(PanelId::Terminal, DockSide::Left);
         assert!(!l.bottom_maximized());
 
