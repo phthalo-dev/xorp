@@ -33,7 +33,7 @@ use crate::tasks::{
     LIMIT, Line, ServerTasks, TaskRow, TaskState, display_lines, drawn_text, elapsed, merge_tasks,
     split_rows, unix_now,
 };
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
 
 pub const ROW_HEIGHT: f32 = 22.;
 /// How often the clock checks whether the drawn times changed.
@@ -229,13 +229,13 @@ impl TasksPanel {
     }
 
     fn state_color(&self, state: &TaskState, cx: &App) -> Hsla {
-        let t = TerminalTheme::from_theme(cx.theme());
+        let c = &cx.theme().colors;
         match state {
-            TaskState::Running => t.ansi[4],
-            TaskState::Ok => t.ansi[2],
-            TaskState::Warnings(_) => t.ansi[3],
-            TaskState::Failed(_) => t.ansi[1],
-            TaskState::Unknown => t.ansi[8],
+            TaskState::Running => c.info.color,
+            TaskState::Ok => c.success.color,
+            TaskState::Warnings(_) => c.warning.color,
+            TaskState::Failed(_) => c.error.color,
+            TaskState::Unknown => c.text_muted,
         }
     }
 
@@ -247,8 +247,9 @@ impl TasksPanel {
     ) -> Vec<AnyElement> {
         let focused = self.focus_handle.contains_focused(window, cx);
         let selected = self.selected_row();
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         let now = unix_now();
         range
             .filter_map(|i| {
@@ -305,21 +306,19 @@ impl TasksPanel {
                 };
                 let cell = |w: f32| div().flex_none().w(px(w)).overflow_hidden().text_ellipsis();
                 let item = base
-                    .text_color(theme.foreground)
+                    .text_color(c.text)
                     .when(is_selected, |d| {
                         d.bg(if focused {
-                            theme.selection
+                            c.element_selected
                         } else {
-                            theme.selection.opacity(0.5)
+                            c.element_background
                         })
                     })
-                    .when(!is_selected, |d| {
-                        d.hover(|s| s.bg(theme.selection.opacity(0.3)))
-                    })
+                    .when(!is_selected, |d| d.hover(|s| s.bg(c.ghost_element_hover)))
                     .child(
                         cell(10.)
                             .text_size(px(9.))
-                            .text_color(theme.ansi[4])
+                            .text_color(c.text_accent)
                             .when(row.ours, |d| d.child("●")),
                     )
                     .children(
@@ -369,8 +368,8 @@ impl Focusable for TasksPanel {
 
 impl Render for TasksPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let bg = theme.ansi[0].opacity(0.6).blend(theme.background);
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         self.drawn = self.drawn_text(unix_now());
         let list = if self.rows.is_empty() {
             div()
@@ -378,7 +377,7 @@ impl Render for TasksPanel {
                 .px(px(14.))
                 .py(px(6.))
                 .text_size(px(12.))
-                .text_color(theme.ansi[8])
+                .text_color(c.text_muted)
                 .child("No tasks")
                 .into_any_element()
         } else {
@@ -403,8 +402,8 @@ impl Render for TasksPanel {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(bg)
-            .text_color(theme.foreground)
+            .bg(c.tab_bar_background)
+            .text_color(c.text)
             .child(list)
     }
 }

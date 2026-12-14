@@ -537,7 +537,8 @@ impl Workspace {
     /// No server configured, a session open: a line and Add server…,
     /// which opens the add-server overlay.
     fn no_server_page(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         div()
             .size_full()
             .flex()
@@ -545,7 +546,7 @@ impl Workspace {
             .items_center()
             .justify_center()
             .gap(px(12.))
-            .child(div().text_color(theme.ansi[8]).child(NO_SERVER_TEXT))
+            .child(div().text_color(c.text_muted).child(NO_SERVER_TEXT))
             .child(
                 div()
                     .id("no-server-add")
@@ -554,9 +555,9 @@ impl Workspace {
                     .py(px(6.))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(theme.selection)
-                    .bg(theme.selection.opacity(0.4))
-                    .hover(|s| s.bg(theme.selection))
+                    .border_color(c.border)
+                    .bg(c.element_hover)
+                    .hover(|s| s.bg(c.element_active))
                     .cursor_pointer()
                     .child("Add server…")
                     .on_click(cx.listener(|ws, _, window, cx| {

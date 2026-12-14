@@ -37,7 +37,8 @@ use crate::keymap::{
     RangeYear, Refresh,
 };
 use crate::servers::{Servers, ServersEvent};
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
+use crate::theme::resolve::ThemeColors;
 
 /// How much a stale tab's content is dimmed (as a guest overview's).
 pub(crate) const STALE_OPACITY: f32 = 0.55;
@@ -225,18 +226,18 @@ pub(crate) fn tabular() -> FontFeatures {
 /// [`on_range_keys`].
 pub fn range_switch<V: 'static>(
     selected: Timeframe,
-    theme: &TerminalTheme,
+    c: &ThemeColors,
     cx: &mut Context<V>,
     on: fn(&mut V, Timeframe, &mut Context<V>),
 ) -> AnyElement {
-    let muted = theme.ansi[8];
+    let muted = c.text_muted;
     div()
         .flex()
         .flex_none()
         .p(px(2.))
         .gap(px(2.))
         .rounded(px(6.))
-        .bg(theme.selection.opacity(0.4))
+        .bg(c.element_hover)
         .text_size(px(12.5))
         .children(Timeframe::ALL.into_iter().enumerate().map(|(i, tf)| {
             let active = tf == selected;
@@ -249,9 +250,9 @@ pub fn range_switch<V: 'static>(
                 .flex()
                 .gap(px(6.))
                 .cursor_pointer()
-                .text_color(if active { theme.foreground } else { muted })
+                .text_color(if active { c.text } else { muted })
                 .when(active, |d| {
-                    d.bg(theme.background).font_weight(FontWeight::MEDIUM)
+                    d.bg(c.background).font_weight(FontWeight::MEDIUM)
                 })
                 .child(range_label(tf))
                 .child(div().text_color(muted).child(range_key(tf)))
@@ -346,8 +347,9 @@ impl Render for WhoList {
         {
             self.renders += 1;
         }
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         let kind = self.kind;
         let rows = self.shown().iter().enumerate().map(|(i, row)| {
             let (name, value) = who_parts(row, kind);
@@ -382,7 +384,7 @@ impl Render for WhoList {
                 .when_some(vmid, |d, vmid| {
                     d.debug_selector(move || format!("who-row:{}:{vmid}", kind.name()))
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme.selection.opacity(0.4)))
+                        .hover(|s| s.bg(c.ghost_element_hover))
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(WhoListEvent::Open(vmid))))
                 })
         });
@@ -394,7 +396,7 @@ impl Render for WhoList {
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .text_color(theme.ansi[4])
+                .text_color(c.text_accent)
                 .child(if self.show_all {
                     "Show fewer"
                 } else {
@@ -506,8 +508,8 @@ impl Section {
         data
     }
 
-    fn render(&self, cx: &App, theme: &TerminalTheme) -> AnyElement {
-        let muted = theme.ansi[8];
+    fn render(&self, cx: &App, c: &ThemeColors) -> AnyElement {
+        let muted = c.text_muted;
         let title = self.title.clone();
         let who_height = self.who.read(cx).height();
         div()
@@ -530,7 +532,7 @@ impl Section {
                     .children(self.note.clone().map(|note| {
                         div()
                             .text_size(px(12.))
-                            .text_color(theme.ansi[3])
+                            .text_color(c.warning.color)
                             .font_features(tabular())
                             .child(note)
                     })),
@@ -844,7 +846,6 @@ impl NodeDetail {
     /// A pool page's header: its name, then its type, node and status
     /// (muted), then its usage.
     fn pool_header(&self, pool: &str, cx: &App) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
         let (kind, usage) = match self.pool_resource(pool, cx) {
             Some(Resource::Storage {
                 node,
@@ -871,20 +872,20 @@ impl NodeDetail {
                     .font_weight(FontWeight::MEDIUM)
                     .child(pool.to_owned()),
             )
-            .child(div().text_color(theme.ansi[8]).child(kind))
+            .child(div().text_color(cx.theme().colors.text_muted).child(kind))
             .child(div().font_features(tabular()).child(usage))
             .into_any_element()
     }
 
     fn header(&self, name: &str, gone: bool, cx: &App) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let c = &cx.theme().colors;
         let dot = if gone {
-            muted.opacity(0.5)
+            // A gone node's dot is fainter than an offline one's; no role.
+            c.status_offline.opacity(0.5)
         } else if self.online {
-            theme.ansi[2]
+            c.status_online
         } else {
-            muted
+            c.status_offline
         };
         div()
             .flex()
@@ -897,7 +898,7 @@ impl NodeDetail {
                     .font_weight(FontWeight::MEDIUM)
                     .child(name.to_owned()),
             )
-            .child(div().text_color(muted).child("Node"))
+            .child(div().text_color(c.text_muted).child("Node"))
             .into_any_element()
     }
 
@@ -939,7 +940,8 @@ impl Focusable for NodeDetail {
 
 impl Render for NodeDetail {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         let (name, server, gone, stale, range) = {
             let data = self.data.read(cx);
             (
@@ -965,15 +967,14 @@ impl Render for NodeDetail {
                 .child(node_gone_text(&name, &label))
                 .into_any_element()
         } else {
-            let switch = range_switch(range, &theme, cx, Self::set_range);
-            let mut sections: Vec<AnyElement> =
-                self.sections().map(|s| s.render(cx, &theme)).collect();
+            let switch = range_switch(range, c, cx, Self::set_range);
+            let mut sections: Vec<AnyElement> = self.sections().map(|s| s.render(cx, c)).collect();
             if let Some(pool) = &self.pool
                 && self.storages.is_empty()
             {
                 sections.push(
                     div()
-                        .text_color(theme.ansi[8])
+                        .text_color(c.text_muted)
                         .child(pool_unavailable_text(pool, &name))
                         .into_any_element(),
                 );
@@ -984,6 +985,7 @@ impl Render for NodeDetail {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
+                // Fades the whole stale tab; no role is an element opacity.
                 .when(stale, |d| d.opacity(STALE_OPACITY))
                 .child(switch)
                 .child(
@@ -1014,8 +1016,8 @@ impl Render for NodeDetail {
             .flex_col()
             .gap(px(14.))
             .p(px(16.))
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(c.background)
+            .text_color(c.text)
             .text_size(px(13.))
             .child(match &self.pool {
                 Some(pool) => self.pool_header(pool, cx),

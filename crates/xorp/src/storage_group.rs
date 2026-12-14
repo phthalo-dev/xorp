@@ -6,7 +6,7 @@
 //! change; it fetches nothing of its own.
 
 use gpui::{
-    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
     InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
     Subscription, Window, div, prelude::FluentBuilder, px,
 };
@@ -16,7 +16,8 @@ use crate::charts::node_view::{bytes, tabular};
 use crate::health::problems::{FULL_PCT, used_pct};
 use crate::meter::{fraction, meter};
 use crate::servers::{Servers, ServersEvent};
-use crate::theme::{ActiveThemeExt, ChartTheme, TerminalTheme};
+use crate::theme::ActiveThemeExt;
+use crate::theme::resolve::ThemeColors;
 use crate::tree::RowKey;
 
 /// Widths of the type, status, bar, figures and percentage columns.
@@ -85,6 +86,16 @@ pub fn warn(used: Option<u64>, total: Option<u64>) -> bool {
     used_pct(used, total).is_some_and(|p| p >= FULL_PCT)
 }
 
+/// The usage bar's fill for a pool `pct` full: the warning colour at
+/// [`FULL_PCT`] or more.
+fn bar_fill(pct: u64, colors: &ThemeColors) -> Hsla {
+    if pct >= FULL_PCT {
+        colors.meter_warning
+    } else {
+        colors.meter_fill
+    }
+}
+
 // ---- the view ----
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -148,14 +159,13 @@ impl StorageGroup {
 
     /// The muted titles over the columns, lined up with the rows.
     fn column_titles(&self, cx: &App) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
         let cell = |width: f32| div().flex_none().w(px(width));
         div()
             .flex()
             .gap(px(12.))
             .px(px(6.))
             .text_size(px(12.))
-            .text_color(theme.ansi[8])
+            .text_color(cx.theme().colors.text_muted)
             .child(div().flex_1().child("Name"))
             .child(cell(TYPE_COLUMN).child("Type"))
             .child(cell(STATUS_COLUMN).child("Status"))
@@ -165,25 +175,21 @@ impl StorageGroup {
     }
 
     fn pool_row(&self, i: usize, row: &PoolRow, cx: &mut Context<Self>) -> AnyElement {
-        let chart = ChartTheme::from_theme(cx.theme());
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         let key = RowKey::Storage {
             server: self.server.clone(),
             node: self.node.clone(),
             storage: row.storage.clone(),
         };
         let name = row.storage.clone();
-        let warned = warn(row.used, row.total);
-        let fill = if warned {
-            theme.ansi[3]
+        let pct = used_pct(row.used, row.total);
+        let fill = bar_fill(pct.unwrap_or(0), c);
+        let pct_color = if warn(row.used, row.total) {
+            c.warning.color
         } else {
-            chart.series[0]
-        };
-        let pct_color = if warned {
-            theme.ansi[3]
-        } else {
-            theme.foreground
+            c.text
         };
         let cell = |width: f32| div().flex_none().w(px(width)).font_features(tabular());
         div()
@@ -196,7 +202,7 @@ impl StorageGroup {
             .py(px(2.))
             .rounded(px(4.))
             .cursor_pointer()
-            .hover(|s| s.bg(theme.selection.opacity(0.4)))
+            .hover(|s| s.bg(c.ghost_element_hover))
             .child(
                 div()
                     .flex_1()
@@ -218,7 +224,7 @@ impl StorageGroup {
                 fraction(row.used, row.total).unwrap_or(0.),
                 BAR_COLUMN,
                 fill,
-                theme.foreground.opacity(0.10),
+                c.meter_track,
             )))
             .child(
                 cell(SIZE_COLUMN)
@@ -247,8 +253,9 @@ impl Focusable for StorageGroup {
 
 impl Render for StorageGroup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         let rows: Vec<AnyElement> = self
             .rows
             .clone()
@@ -264,8 +271,8 @@ impl Render for StorageGroup {
             .flex_col()
             .gap(px(14.))
             .p(px(16.))
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(c.background)
+            .text_color(c.text)
             .text_size(px(13.))
             .child(
                 div()
@@ -351,5 +358,12 @@ mod tests {
         assert!(!warn(Some(89), Some(100)));
         assert!(!warn(None, Some(100)));
         assert!(!warn(Some(90), Some(0)));
+    }
+
+    #[test]
+    fn warn_bar_uses_meter_warning() {
+        let colors = &crate::theme::resolve::xorp_dark().colors;
+        assert_eq!(bar_fill(93, colors), colors.meter_warning);
+        assert_eq!(bar_fill(50, colors), colors.meter_fill);
     }
 }

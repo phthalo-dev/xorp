@@ -109,6 +109,8 @@ pub struct ThemeColors {
     pub meter_warning: Hsla,
     pub status_online: Hsla,
     pub status_offline: Hsla,
+    /// A guest in a state other than running, stopped or paused.
+    pub status_other: Hsla,
     pub terminal_cursor: Hsla,
     pub terminal_selection: Hsla,
 }
@@ -269,6 +271,7 @@ pub fn resolve(content: &ThemeContent, base: &Theme) -> Theme {
                 b.status_online,
             ),
             status_offline: xorp("status.offline", &[own("text.muted")], b.status_offline),
+            status_other: xorp("status.other", &[ansi("magenta")], b.status_other),
             terminal_cursor: xorp(
                 "terminal.cursor",
                 &[player.cursor, own("text.accent")],
@@ -364,6 +367,7 @@ fn placeholder(c: Hsla) -> Theme {
             meter_warning: c,
             status_online: c,
             status_offline: c,
+            status_other: c,
             terminal_cursor: c,
             terminal_selection: c,
         },
@@ -495,6 +499,7 @@ pub(crate) mod tests {
         assert_eq!(c.meter_warning, b.meter_warning);
         assert_eq!(c.status_online, b.status_online);
         assert_eq!(c.status_offline, b.status_offline);
+        assert_eq!(c.status_other, b.status_other);
         assert_eq!(c.terminal_cursor, b.terminal_cursor);
         assert_eq!(c.terminal_selection, b.terminal_selection);
         assert_eq!(t.appearance, Appearance::Dark);
@@ -553,6 +558,28 @@ pub(crate) mod tests {
             &xorp_dark(),
         );
         assert_close(t.colors.terminal_cursor, lit(0x0000ff, 1.));
+    }
+
+    #[test]
+    fn status_other_chains_to_magenta() {
+        let t = resolve(
+            &content("dark", r##"{"terminal.ansi.magenta": "#00ff00"}"##),
+            &xorp_dark(),
+        );
+        assert_close(t.colors.status_other, lit(0x00ff00, 1.));
+        let t = resolve(
+            &content(
+                "dark",
+                r##"{"terminal.ansi.magenta": "#00ff00", "xorp.status.other": "#0000ff"}"##,
+            ),
+            &xorp_dark(),
+        );
+        assert_close(t.colors.status_other, lit(0x0000ff, 1.));
+        let base = xorp_dark();
+        let t = resolve(&content("dark", "{}"), &base);
+        assert_eq!(t.colors.status_other, base.colors.status_other);
+        // Today's sidebar dot for a guest in another state: ANSI magenta.
+        assert_close(base.colors.status_other, lit(TERMINAL_ANSI[5], 1.));
     }
 
     #[test]

@@ -27,7 +27,8 @@ use crate::charts::node_view::{
 use crate::charts::series::{self, ChartData, Unit, format_value};
 use crate::guest_detail::DetailData;
 use crate::servers::Servers;
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
+use crate::theme::resolve::ThemeColors;
 
 /// The charts' titles, in drawing order.
 pub const TITLES: [&str; 4] = ["CPU", "Memory", "Network", "Disk I/O"];
@@ -76,7 +77,7 @@ impl Panel {
         data
     }
 
-    fn render(&self, theme: &TerminalTheme) -> AnyElement {
+    fn render(&self, c: &ThemeColors) -> AnyElement {
         let title = self.title;
         div()
             .flex()
@@ -91,7 +92,7 @@ impl Panel {
                     .child(div().font_weight(FontWeight::MEDIUM).child(title))
                     .child(
                         div()
-                            .text_color(theme.ansi[8])
+                            .text_color(c.text_muted)
                             .font_features(tabular())
                             .child(self.header.clone()),
                     ),
@@ -256,10 +257,14 @@ impl ChartsSection {
 
 impl Render for ChartsSection {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
         let range = self.history.read(cx).range;
-        let switch = range_switch(range, &theme, cx, Self::set_range);
-        let panels: Vec<AnyElement> = self.panels.iter().map(|p| p.render(&theme)).collect();
+        let switch = range_switch(range, &theme.colors, cx, Self::set_range);
+        let panels: Vec<AnyElement> = self
+            .panels
+            .iter()
+            .map(|p| p.render(&theme.colors))
+            .collect();
         div()
             .size_full()
             .flex()

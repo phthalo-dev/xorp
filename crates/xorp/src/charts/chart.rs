@@ -410,6 +410,7 @@ fn paint_fill(
     if let Ok(path) = b.build() {
         window.paint_path(
             path,
+            // The fill fades the series colour itself; no role is a gradient.
             linear_gradient(
                 180.,
                 linear_color_stop(color.opacity(alpha), 0.),

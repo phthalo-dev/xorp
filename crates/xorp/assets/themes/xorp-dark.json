@@ -91,6 +91,7 @@
         "xorp.meter.warning": "#e5c07b",
         "xorp.status.online": "#98c379",
         "xorp.status.offline": "#5c6370",
+        "xorp.status.other": "#c678dd",
         "xorp.terminal.cursor": "#528bff",
         "xorp.terminal.selection": "#3e4451"
       }

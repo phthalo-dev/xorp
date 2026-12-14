@@ -185,11 +185,11 @@ use crate::tab_bar::{
 use crate::tasks::finish_notice;
 use crate::tasks_panel::{TasksPanel, TasksPanelEvent};
 use crate::terminal::{CellMetrics, TerminalPane, cell_metrics, size_for_bounds};
+use crate::theme::ActiveThemeExt;
 use crate::theme::global::{
     ThemeNotices, ThemeState, preview, set_setting, set_system_appearance, take_theme_notices,
 };
 use crate::theme::picker::{ThemePicker, ThemePickerEvent};
-use crate::theme::{ActiveThemeExt, TerminalTheme};
 use crate::tree::RowKey;
 use crate::tree_shell::{
     CHANGE_USER, GuestHost, GuestInfo, NodeOrigin, Primary, QueueStep, Removal, START_GUEST_FIRST,
@@ -1660,7 +1660,7 @@ impl Workspace {
         child: impl IntoElement,
         cx: &App,
     ) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let c = &cx.theme().colors;
         div()
             .id(id)
             .absolute()
@@ -1670,6 +1670,7 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_center()
+            // A scrim that dims the window behind; no role for it.
             .bg(gpui::black().opacity(0.45))
             .occlude()
             .child(
@@ -1679,7 +1680,8 @@ impl Workspace {
                     .rounded(px(10.))
                     .overflow_hidden()
                     .border_1()
-                    .border_color(theme.selection)
+                    .border_color(c.border)
+                    .bg(c.surface_background)
                     .shadow_lg()
                     .child(child),
             )
@@ -1688,7 +1690,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
         let root = div()
             .relative()
             .size_full()
@@ -1723,8 +1725,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::focus_sidebar))
             .on_action(cx.listener(Self::focus_terminal))
             .on_action(cx.listener(Self::toggle_theme_picker))
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(theme.colors.background)
+            .text_color(theme.colors.text)
             .text_size(px(14.));
 
         if self.full_window() {

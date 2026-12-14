@@ -24,7 +24,7 @@ use super::{Workspace, Zone};
 use crate::dock::{DockLayout, DockSide, PanelId};
 use crate::keymap::{DockBottom, DockLeft, DockRight, MenuClose, PANEL_MENU_CONTEXT};
 use crate::settings;
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
 
 /// A dock header's height.
 const HEADER_HEIGHT: f32 = 26.;
@@ -113,8 +113,9 @@ impl Focusable for PanelMenu {
 
 impl Render for PanelMenu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         let rows = self.items().into_iter().map(|(side, enabled)| {
             div()
                 .id(("panel-menu-item", side as usize))
@@ -123,10 +124,9 @@ impl Render for PanelMenu {
                 .flex()
                 .items_center()
                 .rounded(px(4.))
-                .text_color(if enabled { theme.foreground } else { muted })
+                .text_color(if enabled { c.text } else { muted })
                 .when(enabled, |d| {
-                    d.cursor_pointer()
-                        .hover(|s| s.bg(theme.selection.opacity(0.5)))
+                    d.cursor_pointer().hover(|s| s.bg(c.ghost_element_hover))
                 })
                 .child(side_label(side))
                 .on_click(cx.listener(move |menu, _, _, cx| menu.choose(side, cx)))
@@ -148,10 +148,10 @@ impl Render for PanelMenu {
             .flex_col()
             .rounded(px(6.))
             .border_1()
-            .border_color(theme.selection)
-            .bg(theme.background)
+            .border_color(c.border)
+            .bg(c.surface_background)
             .shadow_lg()
-            .text_color(theme.foreground)
+            .text_color(c.text)
             .text_size(px(13.))
             .children(rows)
     }
@@ -646,8 +646,7 @@ impl Workspace {
         let shown = self.shown_panel(side)?;
         let height = f32::from(window.viewport_size().height);
         let size = px(self.layout.size(side, height));
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let border = theme.selection.opacity(0.6);
+        let border = cx.theme().colors.border_variant;
         let body = match shown {
             PanelId::Resources => self
                 .sidebar
@@ -698,9 +697,9 @@ impl Workspace {
         shown: PanelId,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
-        let bg = theme.ansi[0].opacity(0.6).blend(theme.background);
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         let tabs = self.drawn_panels(side).into_iter().map(|panel| {
             let active = panel == shown;
             div()
@@ -710,9 +709,9 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .text_color(if active { theme.foreground } else { muted })
+                .text_color(if active { c.text } else { muted })
                 .when(active, |d| d.font_weight(FontWeight::MEDIUM))
-                .when(!active, |d| d.hover(|s| s.text_color(theme.foreground)))
+                .when(!active, |d| d.hover(|s| s.text_color(c.text)))
                 .child(self.panel_label(panel, cx))
                 .on_click(cx.listener(move |ws, _, window, cx| {
                     ws.activate_panel(panel, window, cx);
@@ -734,7 +733,7 @@ impl Workspace {
             .items_center()
             .cursor_pointer()
             .text_color(muted)
-            .hover(|s| s.text_color(theme.foreground))
+            .hover(|s| s.text_color(c.text))
             .child("⋯")
             .on_mouse_down(
                 MouseButton::Left,
@@ -749,9 +748,9 @@ impl Workspace {
             .w_full()
             .flex()
             .items_center()
-            .bg(bg)
+            .bg(c.tab_bar_background)
             .border_b_1()
-            .border_color(theme.selection.opacity(0.6))
+            .border_color(c.border_variant)
             .text_size(px(12.))
             .whitespace_nowrap()
             .child(div().flex_1().min_w_0().h_full().flex().children(tabs))

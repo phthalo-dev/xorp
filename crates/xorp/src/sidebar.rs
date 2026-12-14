@@ -47,7 +47,7 @@ use crate::keymap::{
     SidebarDown, SidebarEnter, SidebarEscape, SidebarExpand, SidebarUp,
 };
 use crate::servers::{ServerState, Servers};
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
 use crate::tree::{
     Row, RowKey, RowStatus, TreeAction, TreeServer, find_row, flatten, keep_selection, on_enter,
     on_left, on_right, seed_expanded, toggle,
@@ -478,14 +478,14 @@ impl Sidebar {
     }
 
     fn status_color(&self, status: RowStatus, cx: &App) -> Option<Hsla> {
-        let t = TerminalTheme::from_theme(cx.theme());
+        let c = &cx.theme().colors;
         Some(match status {
-            RowStatus::Online | RowStatus::Running => t.ansi[2],
-            RowStatus::Offline => t.ansi[1],
-            RowStatus::Stopped => t.ansi[8],
-            RowStatus::Paused => t.ansi[3],
-            RowStatus::Other => t.ansi[5],
-            RowStatus::Pending => t.ansi[4],
+            RowStatus::Online | RowStatus::Running => c.status_online,
+            RowStatus::Offline => c.error.color,
+            RowStatus::Stopped => c.status_offline,
+            RowStatus::Paused => c.warning.color,
+            RowStatus::Other => c.status_other,
+            RowStatus::Pending => c.info.color,
             RowStatus::None => return None,
         })
     }
@@ -510,16 +510,18 @@ impl Sidebar {
     ) -> Vec<AnyElement> {
         let focused = self.focus_handle.contains_focused(window, cx);
         let selected = self.selected_index();
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         range
             .filter_map(|i| {
                 let row = self.rows.get(i)?;
                 let is_selected = selected == Some(i);
-                let mut fg = theme.foreground;
+                let mut fg = c.text;
                 let mut detail_fg = muted;
                 if row.dimmed {
-                    fg = fg.opacity(0.5);
+                    fg = c.text_disabled;
+                    // Dimmer than the label; no role below text_disabled.
                     detail_fg = detail_fg.opacity(0.6);
                 }
                 let disclosure = div()
@@ -543,6 +545,7 @@ impl Sidebar {
                     self.status_color(row.status, cx),
                     |d, color| {
                         d.bg(if row.dimmed {
+                            // A dimmed row fades its status; no role for that.
                             color.opacity(0.5)
                         } else {
                             color
@@ -564,14 +567,12 @@ impl Sidebar {
                     .text_color(fg)
                     .when(is_selected, |d| {
                         d.bg(if focused {
-                            theme.selection
+                            c.element_selected
                         } else {
-                            theme.selection.opacity(0.5)
+                            c.element_background
                         })
                     })
-                    .when(!is_selected, |d| {
-                        d.hover(|s| s.bg(theme.selection.opacity(0.3)))
-                    })
+                    .when(!is_selected, |d| d.hover(|s| s.bg(c.ghost_element_hover)))
                     .child(disclosure)
                     .child(dot)
                     .child(
@@ -632,16 +633,18 @@ pub(crate) struct Tooltip(pub(crate) SharedString);
 
 impl Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let c = &cx.theme().colors;
         div()
             .max_w(px(360.))
             .px(px(8.))
             .py(px(4.))
             .rounded(px(4.))
-            .bg(theme.selection)
+            .bg(c.elevated_surface_background)
             .border_1()
-            .border_color(theme.ansi[8].opacity(0.5))
-            .text_color(theme.foreground)
+            // Every border role is the elevated surface's own colour in Xorp
+            // Dark, so none would show here.
+            .border_color(c.text_muted.opacity(0.5))
+            .text_color(c.text)
             .text_size(px(12.))
             .child(self.0.clone())
     }
@@ -655,8 +658,8 @@ impl Focusable for Sidebar {
 
 impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let bg = theme.ansi[0].opacity(0.6).blend(theme.background);
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         let filter = (!self.filter.is_empty()).then(|| {
             div()
                 .flex_none()
@@ -671,8 +674,8 @@ impl Render for Sidebar {
                         .py(px(3.))
                         .rounded(px(4.))
                         .border_1()
-                        .border_color(theme.selection)
-                        .bg(theme.background)
+                        .border_color(c.border)
+                        .bg(c.surface_background)
                         .text_size(px(12.))
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -685,7 +688,7 @@ impl Render for Sidebar {
                 .px(px(14.))
                 .py(px(8.))
                 .text_size(px(12.))
-                .text_color(theme.ansi[8])
+                .text_color(c.text_muted)
                 .child("No matches")
                 .into_any_element()
         } else {
@@ -716,8 +719,8 @@ impl Render for Sidebar {
             .flex()
             .flex_col()
             .pt(px(4.))
-            .bg(bg)
-            .text_color(theme.foreground)
+            .bg(c.tab_bar_background)
+            .text_color(c.text)
             .children(filter)
             .child(body)
     }
