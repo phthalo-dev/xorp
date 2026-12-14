@@ -198,6 +198,17 @@ pub enum Resource {
         name: Option<String>,
         status: String,
         template: bool,
+        cpu: Option<f64>,
+        maxcpu: Option<u32>,
+        mem: Option<u64>,
+        maxmem: Option<u64>,
+        /// What the guest costs the host (PVE 9); `mem` is the in-guest figure.
+        memhost: Option<u64>,
+        disk: Option<u64>,
+        maxdisk: Option<u64>,
+        /// Cumulative byte counters; a rate needs two polls.
+        netin: Option<u64>,
+        netout: Option<u64>,
     },
     Storage {
         node: String,
@@ -238,6 +249,12 @@ struct RawResource {
     disk: Option<u64>,
     #[serde(default, deserialize_with = "de_lenient")]
     maxdisk: Option<u64>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    memhost: Option<u64>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    netin: Option<u64>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    netout: Option<u64>,
     #[serde(default, deserialize_with = "de_flag")]
     template: bool,
 }
@@ -264,6 +281,15 @@ impl RawResource {
                 name: self.name,
                 status: self.status.unwrap_or_default(),
                 template: self.template,
+                cpu: self.cpu,
+                maxcpu: self.maxcpu,
+                mem: self.mem,
+                maxmem: self.maxmem,
+                memhost: self.memhost,
+                disk: self.disk,
+                maxdisk: self.maxdisk,
+                netin: self.netin,
+                netout: self.netout,
             }),
             "storage" => Some(Resource::Storage {
                 node: self.node?,
@@ -287,6 +313,131 @@ pub fn parse_resources(json: &str) -> Result<Vec<Resource>, ParseError> {
                 .ok()?
                 .into_resource()
         })
+        .collect())
+}
+
+// ---- RRD history and storage content -----------------------------------------
+
+/// The `timeframe` of an `rrddata` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Timeframe {
+    Hour,
+    Day,
+    Week,
+    Month,
+    Year,
+}
+
+impl Timeframe {
+    pub const ALL: [Timeframe; 5] = [
+        Timeframe::Hour,
+        Timeframe::Day,
+        Timeframe::Week,
+        Timeframe::Month,
+        Timeframe::Year,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Timeframe::Hour => "hour",
+            Timeframe::Day => "day",
+            Timeframe::Week => "week",
+            Timeframe::Month => "month",
+            Timeframe::Year => "year",
+        }
+    }
+}
+
+/// Defines an RRD row (public, `time` required) with its wire twin (`time`
+/// optional, so rows without one are skipped) and the sorted parser. Every
+/// value is a lenient number: `null`, absent or odd values are gaps.
+macro_rules! rrd_row {
+    ($(#[$meta:meta])* $row:ident, $raw:ident, $parse:ident { $($f:ident),* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq)]
+        pub struct $row {
+            pub time: i64,
+            $(pub $f: Option<f64>,)*
+        }
+
+        #[derive(Deserialize)]
+        struct $raw {
+            #[serde(default, deserialize_with = "de_opt_num")]
+            time: Option<i64>,
+            $(#[serde(default, deserialize_with = "de_lenient")] $f: Option<f64>,)*
+        }
+
+        /// Rows sorted by `time`; rows without a `time` are skipped.
+        pub fn $parse(json: &str) -> Result<Vec<$row>, ParseError> {
+            let mut rows: Vec<$row> = data_array(json)?
+                .into_iter()
+                .filter_map(|v| serde_json::from_value::<$raw>(v).ok())
+                .filter_map(|r| Some($row { time: r.time?, $($f: r.$f),* }))
+                .collect();
+            rows.sort_by_key(|r| r.time);
+            Ok(rows)
+        }
+    };
+}
+
+rrd_row!(
+    /// One `/nodes/{node}/rrddata` row.
+    NodeRrdRow,
+    RawNodeRrdRow,
+    parse_node_rrd {
+        cpu,
+        maxcpu,
+        memused,
+        memtotal,
+        memavailable,
+        arcsize,
+        netin,
+        netout
+    }
+);
+rrd_row!(
+    /// One `/nodes/{node}/storage/{storage}/rrddata` row.
+    StorageRrdRow,
+    RawStorageRrdRow,
+    parse_storage_rrd { used, total }
+);
+rrd_row!(
+    /// One `/nodes/{node}/{qemu|lxc}/{vmid}/rrddata` row.
+    GuestRrdRow,
+    RawGuestRrdRow,
+    parse_guest_rrd {
+        cpu,
+        maxcpu,
+        mem,
+        memhost,
+        maxmem,
+        diskread,
+        diskwrite,
+        netin,
+        netout
+    }
+);
+
+/// One volume of `/nodes/{node}/storage/{storage}/content`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct StorageVolume {
+    pub volid: String,
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub vmid: Option<u32>,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub size: Option<u64>,
+    #[serde(default, deserialize_with = "de_lenient")]
+    pub used: Option<u64>,
+}
+
+/// Parses `/nodes/{node}/storage/{storage}/content`; entries without a
+/// `volid` are skipped.
+pub fn parse_storage_content(json: &str) -> Result<Vec<StorageVolume>, ParseError> {
+    Ok(data_array(json)?
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<StorageVolume>(v).ok())
         .collect())
 }
 

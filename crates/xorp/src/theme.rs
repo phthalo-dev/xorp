@@ -1,5 +1,5 @@
-//! Terminal color theme. M1 ships one fixed dark palette; full Zed-format
-//! themes arrive in M6.
+//! Terminal and chart colour themes. M1 ships one fixed dark palette; full
+//! Zed-format themes arrive in M6.
 
 use gpui::{Hsla, Rgba};
 use xorp_terminal::TermColor;
@@ -81,6 +81,43 @@ impl TerminalTheme {
                 rgb8(level, level, level)
             }
             TermColor::Rgb(r, g, b) => rgb8(r, g, b),
+        }
+    }
+}
+
+/// Chart colours, built the same way as [`TerminalTheme`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartTheme {
+    /// Line colour of each series, in order.
+    pub series: [Hsla; 4],
+    /// The band stacked above series 0 (a lighter tint of it, translucent).
+    pub band: Hsla,
+    /// Opacity of the fill under a line at the plot's top; it fades to 0 at
+    /// the baseline.
+    pub fill_alpha: f32,
+    pub limit: Hsla,
+    pub grid: Hsla,
+    pub axis_text: Hsla,
+    /// Values in the hover readout.
+    pub foreground: Hsla,
+    pub crosshair: Hsla,
+    pub readout_bg: Hsla,
+}
+
+impl ChartTheme {
+    /// Fits [`TerminalTheme::default_dark`]: its blue, magenta, cyan and
+    /// green for the series, its comment grey for the limit.
+    pub fn default_dark() -> Self {
+        Self {
+            series: [hex(0x61afef), hex(0xc678dd), hex(0x56b6c2), hex(0x98c379)],
+            band: hex(0xa8d2f7).opacity(0.32),
+            fill_alpha: 0.30,
+            limit: hex(0x7f848e),
+            grid: hex(0xabb2bf).opacity(0.07),
+            axis_text: hex(0x7f848e),
+            foreground: hex(0xabb2bf),
+            crosshair: hex(0xabb2bf).opacity(0.28),
+            readout_bg: hex(0x21252b).opacity(0.96),
         }
     }
 }

@@ -16,7 +16,7 @@
 //! collapse and expand (or walk to the parent and first child), Enter opens
 //! and closes a server or storage branch and emits
 //! [`SidebarEvent::Primary`] on any other row, ⌘↩ emits
-//! [`SidebarEvent::Menu`]. Other typing filters the tree, shown in a small
+//! [`SidebarEvent::Menu`], ⌘I [`SidebarEvent::Details`]. Other typing filters the tree, shown in a small
 //! field at the top; Esc clears the filter first, then emits
 //! [`SidebarEvent::Escape`] (the workspace focuses the active pane).
 //!
@@ -37,8 +37,8 @@ use gpui::{
 };
 
 use crate::keymap::{
-    OpenActionMenu, SIDEBAR_CONTEXT, SidebarBackspace, SidebarCollapse, SidebarDown, SidebarEnter,
-    SidebarEscape, SidebarExpand, SidebarUp,
+    OpenActionMenu, SIDEBAR_CONTEXT, SidebarBackspace, SidebarCollapse, SidebarDetails,
+    SidebarDown, SidebarEnter, SidebarEscape, SidebarExpand, SidebarUp,
 };
 use crate::servers::{ServerState, Servers};
 use crate::theme::TerminalTheme;
@@ -61,6 +61,8 @@ pub enum SidebarEvent {
     /// ⌘↩ or a right click: the row's action menu, anchored at the point
     /// (window coordinates).
     Menu(RowKey, Point<Pixels>),
+    /// ⌘I: the selected row's detail tab (a node's or a guest's).
+    Details(RowKey),
     /// Esc with an empty filter: give focus back.
     Escape,
 }
@@ -327,6 +329,13 @@ impl Sidebar {
         );
         drop(state);
         cx.emit(SidebarEvent::Menu(self.rows[i].key.clone(), anchor));
+    }
+
+    /// ⌘I on the selected row.
+    fn details(&mut self, cx: &mut Context<Self>) {
+        if let Some(i) = self.selected_index() {
+            cx.emit(SidebarEvent::Details(self.rows[i].key.clone()));
+        }
     }
 
     fn escape(&mut self, cx: &mut Context<Self>) {
@@ -636,6 +645,7 @@ impl Render for Sidebar {
             .on_action(cx.listener(|s, _: &SidebarEscape, _, cx| s.escape(cx)))
             .on_action(cx.listener(|s, _: &SidebarBackspace, _, cx| s.backspace(cx)))
             .on_action(cx.listener(|s, _: &OpenActionMenu, _, cx| s.open_menu(cx)))
+            .on_action(cx.listener(|s, _: &SidebarDetails, _, cx| s.details(cx)))
             .on_key_down(cx.listener(|s, e, _, cx| s.key_down(e, cx)))
             .flex_none()
             .w(self.width)
@@ -818,6 +828,15 @@ mod view_tests {
             name: Some(name.into()),
             status: "running".into(),
             template: false,
+            cpu: None,
+            maxcpu: None,
+            mem: None,
+            maxmem: None,
+            memhost: None,
+            disk: None,
+            maxdisk: None,
+            netin: None,
+            netout: None,
         };
         vec![guest(100, "web"), guest(102, "db"), guest(104, "mail")]
     }

@@ -44,6 +44,13 @@
 //! the active one's data polls, and none while the window is hidden. They
 //! have no panes: ⌘D, ⌘⇧D, ⌘⌥arrows, ⌘T and ⌘R do nothing there.
 //!
+//! A node's detail tab ([`NodeDetail`], keyed by server and node name,
+//! labelled with the node's name) opens from the node's menu (Open details)
+//! or ⌘I on its sidebar row; ⌘I on a guest row opens the guest's tab. A
+//! guest clicked in one of its who lists opens that guest's tab. It is
+//! saved, restored and polled like a guest's detail tab. Enter on a node
+//! row still opens its shell.
+//!
 //! SSH to a guest (its menu item, its Summary's button or an address's
 //! SSH) opens or focuses the guest's own session ([`NodeOrigin::Guest`],
 //! labelled with its name, its tree row marked while open). Its address is
@@ -101,6 +108,8 @@ use crate::action_menu::{
     ActionMenu, ActionMenuEvent, MenuItem, ServerAction, menu_for, server_action,
 };
 use crate::add_server::{AddServer, AddServerEvent};
+use crate::charts::data::NodeData;
+use crate::charts::node_view::{NodeDetail, NodeDetailEvent};
 use crate::connect_view::{
     AlreadyOpen, ConnectView, OnConnected, SwitchToAddServer, TrustCancelled,
 };
@@ -140,7 +149,7 @@ use crate::theme::TerminalTheme;
 use crate::tree::RowKey;
 use crate::tree_shell::{
     CHANGE_USER, GuestHost, GuestInfo, NodeOrigin, Primary, QueueStep, Removal, Restored,
-    START_GUEST_FIRST, StartWait, WaitStep, forget_waits, guest_hosts, guest_name,
+    START_GUEST_FIRST, StartWait, WaitStep, details_action, forget_waits, guest_hosts, guest_name,
     guest_waiting_text, no_address_text, primary_action, prompt_cancelled, queued_step,
     removal_plan, restore_list, start_begun, start_finished, tree_containers, wait_step,
     waiting_text,
@@ -222,12 +231,39 @@ impl DetailEntry {
     }
 }
 
+/// A node's detail tab.
+struct NodeDetailEntry {
+    server: String,
+    node: String,
+    data: Entity<NodeData>,
+    view: Entity<NodeDetail>,
+    /// Its staleness and goneness dim the tab: re-render on its changes.
+    _observe: Subscription,
+    /// A guest clicked in a who list.
+    _events: Subscription,
+}
+
+impl NodeDetailEntry {
+    fn key(&self) -> TabKey {
+        TabKey::NodeDetail {
+            server: self.server.clone(),
+            name: self.node.clone(),
+        }
+    }
+
+    fn is(&self, server: &str, node: &str) -> bool {
+        self.server == server && self.node == node
+    }
+}
+
 /// What sits at a place in the tab bar, in the order opened: the next
-/// node of `nodes` or the next detail tab of `details`.
+/// node of `nodes`, the next detail tab of `details` or the next node tab
+/// of `node_details`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Slot {
     Node,
     Detail,
+    NodeDetail,
 }
 
 /// The place in `slots` of the `n`th slot of `kind`.
@@ -294,6 +330,8 @@ pub struct Workspace {
     nodes: Vec<NodeEntry>,
     /// Guests' detail tabs, in the order opened.
     details: Vec<DetailEntry>,
+    /// Nodes' detail tabs, in the order opened.
+    node_details: Vec<NodeDetailEntry>,
     /// Nodes and detail tabs interleaved in the order opened: the tab
     /// bar's groups.
     slots: Vec<Slot>,
@@ -531,6 +569,7 @@ impl Workspace {
         let mut ws = Self {
             nodes: Vec::new(),
             details: Vec::new(),
+            node_details: Vec::new(),
             slots: Vec::new(),
             window_visible: true,
             _visibility: None,
@@ -619,6 +658,10 @@ impl Workspace {
                         ws.push_detail(server, vmid, window, cx);
                         continue;
                     }
+                    Restored::NodeDetail { server, node } => {
+                        ws.push_node_detail(server, node, window, cx);
+                        continue;
+                    }
                 };
                 let node = match &origin {
                     NodeOrigin::Ssh { host } => {
@@ -664,7 +707,7 @@ impl Workspace {
 
     /// Any node or detail tab is open.
     fn has_tabs(&self) -> bool {
-        !self.nodes.is_empty() || !self.details.is_empty()
+        !self.nodes.is_empty() || !self.details.is_empty() || !self.node_details.is_empty()
     }
 
     // ---- sidebar ----
@@ -764,6 +807,31 @@ impl Workspace {
             SidebarEvent::Escape => self.focus_active(true, window, cx),
             SidebarEvent::Menu(key, anchor) => self.open_menu(key.clone(), *anchor, window, cx),
             SidebarEvent::Primary(key) => self.primary(key, window, cx),
+            SidebarEvent::Details(key) => self.row_details(key, window, cx),
+        }
+    }
+
+    /// ⌘I on a row: see [`details_action`].
+    fn row_details(&mut self, key: &RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        let action = {
+            let servers = self.servers.read(cx);
+            let guest = match key {
+                RowKey::Guest { server, vmid } => servers
+                    .state(server)
+                    .and_then(|s| GuestInfo::find(&s.resources, *vmid)),
+                _ => None,
+            };
+            details_action(key, guest)
+        };
+        match action {
+            Primary::Detail { server, vmid } => self.open_detail(&server, vmid, window, cx),
+            Primary::NodeDetail { server, node } => {
+                self.open_node_detail(&server, &node, window, cx)
+            }
+            Primary::Shell { .. } | Primary::Nothing => {}
         }
     }
 
@@ -787,6 +855,9 @@ impl Workspace {
                 self.open_tree_node(&server, &node, window, cx);
             }
             Primary::Detail { server, vmid } => self.open_detail(&server, vmid, window, cx),
+            Primary::NodeDetail { server, node } => {
+                self.open_node_detail(&server, &node, window, cx)
+            }
             Primary::Nothing => {}
         }
     }
@@ -930,6 +1001,103 @@ impl Workspace {
         }
         self.activate(key, window, cx);
         self.focus_active(true, window, cx);
+    }
+
+    // ---- node detail tabs ----
+
+    /// Opens node `node`'s detail tab, or focuses it if it is open.
+    pub fn open_node_detail(
+        &mut self,
+        server: &str,
+        node: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = TabKey::NodeDetail {
+            server: server.to_owned(),
+            name: node.to_owned(),
+        };
+        if !self.node_details.iter().any(|d| d.is(server, node)) {
+            if self.servers.read(cx).state(server).is_none() {
+                self.show_window_notice("That server was removed.".to_owned(), cx);
+                return;
+            }
+            self.push_node_detail(server.to_owned(), node.to_owned(), window, cx);
+            self.rebuild(Some, window, cx);
+            self.save_open_nodes(cx);
+        }
+        self.activate(key, window, cx);
+        self.focus_active(true, window, cx);
+    }
+
+    /// Adds node `node`'s tab (hidden: the visibility sync shows it). Tabs
+    /// are not rebuilt.
+    fn push_node_detail(
+        &mut self,
+        server: String,
+        node: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let servers = self.servers.clone();
+        let data = cx.new(|cx| NodeData::new(servers.clone(), server.clone(), node.clone(), cx));
+        let view = cx.new(|cx| NodeDetail::new(servers, data.clone(), cx));
+        let observe = cx.observe(&data, |_, _, cx| cx.notify());
+        let events = cx.subscribe_in(&view, window, Self::on_node_detail_event);
+        self.node_details.push(NodeDetailEntry {
+            server,
+            node,
+            data,
+            view,
+            _observe: observe,
+            _events: events,
+        });
+        self.slots.push(Slot::NodeDetail);
+    }
+
+    fn on_node_detail_event(
+        &mut self,
+        view: &Entity<NodeDetail>,
+        event: &NodeDetailEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self
+            .node_details
+            .iter()
+            .find(|d| d.view == *view)
+            .map(|d| d.server.clone())
+        else {
+            return;
+        };
+        match event {
+            NodeDetailEvent::OpenGuest { vmid } => self.open_detail(&server, *vmid, window, cx),
+        }
+    }
+
+    /// Closes node tab `index` (of `node_details`); a neighbour takes
+    /// focus.
+    fn close_node_detail(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.node_details.len() {
+            return;
+        }
+        let entry = self.node_details.remove(index);
+        entry.data.update(cx, |d, cx| d.set_visible(false, cx));
+        if let Some(at) = slot_position(&self.slots, Slot::NodeDetail, index) {
+            self.slots.remove(at);
+        }
+        let closed = entry.key();
+        self.rebuild(|k| (k != closed).then_some(k), window, cx);
+        self.save_open_nodes(cx);
+        self.after_last_tab(window, cx);
+    }
+
+    /// The node tab `key` stands for, if it is one.
+    fn node_detail(&self, key: &TabKey) -> Option<&NodeDetailEntry> {
+        let TabKey::NodeDetail { server, name } = key else {
+            return None;
+        };
+        self.node_details.iter().find(|d| d.is(server, name))
     }
 
     // ---- guest sessions ----
@@ -1446,11 +1614,15 @@ impl Workspace {
         self.after_last_tab(window, cx);
     }
 
-    /// Shows the active detail tab's data (polling) and hides every other
-    /// one's; none while the window is hidden.
+    /// Shows the active detail or node tab's data (polling) and hides
+    /// every other one's; none while the window is hidden.
     fn sync_detail_visibility(&mut self, cx: &mut Context<Self>) {
         let active = self.active_key();
         for entry in &self.details {
+            let visible = self.window_visible && active.as_ref() == Some(&entry.key());
+            entry.data.update(cx, |d, cx| d.set_visible(visible, cx));
+        }
+        for entry in &self.node_details {
             let visible = self.window_visible && active.as_ref() == Some(&entry.key());
             entry.data.update(cx, |d, cx| d.set_visible(visible, cx));
         }
@@ -1779,6 +1951,9 @@ impl Workspace {
                     Err(message) => self.show_window_notice(message, cx),
                 }
             }
+            (MenuItem::OpenDetails, RowKey::Node { server, node }) => {
+                self.open_node_detail(server, node, window, cx)
+            }
             (MenuItem::Shell, RowKey::Node { server, node }) => {
                 self.open_tree_node(server, node, window, cx);
             }
@@ -2078,6 +2253,13 @@ impl Workspace {
         for index in details.into_iter().rev() {
             self.close_detail(index, window, cx);
         }
+        // And its nodes' tabs.
+        let node_details: Vec<usize> = (0..self.node_details.len())
+            .filter(|&i| self.node_details[i].server == server)
+            .collect();
+        for index in node_details.into_iter().rev() {
+            self.close_node_detail(index, window, cx);
+        }
         self.servers.update(cx, |s, cx| s.remove(server, cx));
         if self.has_tabs() {
             // Converted nodes are labelled by their host now.
@@ -2285,6 +2467,7 @@ impl Workspace {
     /// The open nodes and detail tabs as saved, in tab order.
     fn open_entries(&self, cx: &App) -> Vec<settings::OpenNode> {
         let (mut nodes, mut details) = (self.nodes.iter(), self.details.iter());
+        let mut node_details = self.node_details.iter();
         self.slots
             .iter()
             .filter_map(|slot| match slot {
@@ -2293,6 +2476,13 @@ impl Workspace {
                     Restored::Detail {
                         server: d.server.clone(),
                         vmid: d.vmid,
+                    }
+                    .open_node()
+                }),
+                Slot::NodeDetail => node_details.next().map(|d| {
+                    Restored::NodeDetail {
+                        server: d.server.clone(),
+                        node: d.node.clone(),
                     }
                     .open_node()
                 }),
@@ -2560,9 +2750,14 @@ impl Workspace {
     /// The tab bar's groups: nodes and detail tabs in the order opened.
     fn tab_groups(&self, cx: &App) -> Vec<TabGroup> {
         let (mut nodes, mut details) = (self.nodes.iter(), self.details.iter());
+        let mut node_details = self.node_details.iter();
         self.slots
             .iter()
             .filter_map(|slot| match slot {
+                Slot::NodeDetail => node_details.next().map(|d| TabGroup::NodeDetail {
+                    server: d.server.clone(),
+                    name: d.node.clone(),
+                }),
                 Slot::Node => nodes.next().map(|entry| {
                     let node = entry.node.read(cx);
                     TabGroup::Node(match &node.state {
@@ -2648,6 +2843,7 @@ impl Workspace {
             TabKey::Detail { ref server, vmid } => {
                 return detail_label(self.servers.read(cx), server, vmid);
             }
+            TabKey::NodeDetail { ref name, .. } => return name.clone(),
             TabKey::Window { node, .. } | TabKey::Plain { node } | TabKey::Status { node } => {
                 self.nodes[node].node.read(cx)
             }
@@ -2662,9 +2858,10 @@ impl Workspace {
                     .unwrap_or("");
                 format!("{}: {name}", node.label())
             }
-            TabKey::Plain { .. } | TabKey::Status { .. } | TabKey::Detail { .. } => {
-                node.label().to_owned()
-            }
+            TabKey::Plain { .. }
+            | TabKey::Status { .. }
+            | TabKey::Detail { .. }
+            | TabKey::NodeDetail { .. } => node.label().to_owned(),
         }
     }
 
@@ -2716,6 +2913,7 @@ impl Workspace {
                 .map(|shell| shell.focus_handle(cx)),
             TabKey::Status { .. } => None,
             TabKey::Detail { .. } => self.detail(&key).map(|d| d.view.focus_handle(cx)),
+            TabKey::NodeDetail { .. } => self.node_detail(&key).map(|d| d.view.focus_handle(cx)),
         };
         Some(handle.unwrap_or_else(|| self.status_focus.clone()))
     }
@@ -2955,6 +3153,11 @@ impl Workspace {
             TabKey::Detail { server, vmid } => {
                 if let Some(index) = self.details.iter().position(|d| d.is(&server, vmid)) {
                     self.close_detail(index, window, cx);
+                }
+            }
+            TabKey::NodeDetail { server, name } => {
+                if let Some(index) = self.node_details.iter().position(|d| d.is(&server, &name)) {
+                    self.close_node_detail(index, window, cx);
                 }
             }
         }
@@ -3465,6 +3668,14 @@ impl Workspace {
                     .into_any_element(),
                 None => div().size_full().into_any_element(),
             },
+            Some(key @ TabKey::NodeDetail { .. }) => match self.node_detail(&key) {
+                Some(d) => d
+                    .view
+                    .clone()
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element(),
+                None => div().size_full().into_any_element(),
+            },
             None => div().size_full().into_any_element(),
         }
     }
@@ -3723,10 +3934,16 @@ impl Render for Workspace {
                         self.nodes[node].node.read(cx).state,
                         NodeState::Attached | NodeState::Plain { .. }
                     ),
-                    None => self.detail(key).is_none_or(|d| {
-                        let data = d.data.read(cx);
-                        data.stale() || data.gone
-                    }),
+                    None => match self.node_detail(key) {
+                        Some(d) => {
+                            let data = d.data.read(cx);
+                            data.stale || data.gone
+                        }
+                        None => self.detail(key).is_none_or(|d| {
+                            let data = d.data.read(cx);
+                            data.stale() || data.gone
+                        }),
+                    },
                 };
                 TabView {
                     label: self.label(key, cx),
@@ -3952,6 +4169,7 @@ mod workspace_tests {
     use super::*;
     use crate::session::Connector;
     use crate::settings::{OpenNode, Settings};
+    use proxmox_api::Timeframe;
 
     /// No address can be resolved from it: an open fails before any I/O.
     const NO_SUCH_ADDRESS: &str = "pve2:not-a-port";
@@ -4318,6 +4536,15 @@ mod workspace_tests {
                     name: Some("db".into()),
                     status: "stopped".into(),
                     template: false,
+                    cpu: None,
+                    maxcpu: None,
+                    mem: None,
+                    maxmem: None,
+                    memhost: None,
+                    disk: None,
+                    maxdisk: None,
+                    netin: None,
+                    netout: None,
                 }],
                 cx,
             );
@@ -4481,6 +4708,15 @@ mod workspace_tests {
             name: Some(name.into()),
             status: status.into(),
             template: vmid >= 9000,
+            cpu: None,
+            maxcpu: None,
+            mem: None,
+            maxmem: None,
+            memhost: None,
+            disk: None,
+            maxdisk: None,
+            netin: None,
+            netout: None,
         }
     }
 
@@ -4830,6 +5066,331 @@ mod workspace_tests {
         vcx.simulate_keystrokes("cmd-w");
         assert!(!closed.read_with(&vcx, |d, _| d.visible));
         assert!(data(&env, 102, &mut vcx).read_with(&vcx, |d, _| d.visible));
+    }
+
+    // ---- node detail tabs ----
+
+    fn node_key(server: &str, name: &str) -> TabKey {
+        TabKey::NodeDetail {
+            server: server.into(),
+            name: name.into(),
+        }
+    }
+
+    /// Server s1's resources: node pve1 with the guests of
+    /// [`set_guests`]. Told as a change.
+    fn set_lab(env: &Env, cx: &mut TestAppContext) {
+        use proxmox_api::GuestKind::{Lxc, Qemu};
+        let resources = vec![
+            proxmox_api::Resource::Node {
+                node: "pve1".into(),
+                status: "online".into(),
+                cpu: None,
+                maxcpu: None,
+                mem: None,
+                maxmem: None,
+            },
+            guest_row(Lxc, 101, "web", "running"),
+            guest_row(Qemu, 102, "win", "stopped"),
+        ];
+        servers(env, cx).update(cx, |s, cx| {
+            s.set_resources_for_test("s1", resources, cx);
+            s.emit_for_test(ServersEvent::Changed("s1".into()), cx);
+        });
+        cx.run_until_parked();
+    }
+
+    fn open_node_detail(env: &Env, node: &str, cx: &mut TestAppContext) {
+        env.window
+            .update(cx, |ws, window, cx| {
+                ws.open_node_detail("s1", node, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn node_view(env: &Env, node: &str, cx: &mut TestAppContext) -> Entity<NodeDetail> {
+        env.ws.read_with(cx, |ws, _| {
+            ws.node_details
+                .iter()
+                .find(|d| d.is("s1", node))
+                .map(|d| d.view.clone())
+                .expect("the node tab is open")
+        })
+    }
+
+    fn node_data(env: &Env, node: &str, cx: &mut TestAppContext) -> Entity<NodeData> {
+        env.ws.read_with(cx, |ws, _| {
+            ws.node_details
+                .iter()
+                .find(|d| d.is("s1", node))
+                .map(|d| d.data.clone())
+                .expect("the node tab is open")
+        })
+    }
+
+    /// Focuses the sidebar and walks it to the row `key`.
+    fn select_row(env: &Env, key: &RowKey, vcx: &mut VisualTestContext) {
+        vcx.simulate_keystrokes("cmd-0");
+        let sidebar = env.ws.read_with(vcx, |ws, _| ws.sidebar.clone());
+        for step in ["up", "down"] {
+            for _ in 0..20 {
+                if sidebar.read_with(vcx, |s, _| s.selected() == Some(key)) {
+                    return;
+                }
+                vcx.simulate_keystrokes(step);
+            }
+        }
+        panic!("no row {key:?}");
+    }
+
+    fn node_row() -> RowKey {
+        RowKey::Node {
+            server: "s1".into(),
+            node: "pve1".into(),
+        }
+    }
+
+    /// ⌘I on a node row opens its node tab, focused and saved; ⌘I again
+    /// focuses it, adding nothing.
+    #[test]
+    fn cmd_i_opens_node_tab_then_focuses() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        select_row(&env, &node_row(), &mut vcx);
+        vcx.simulate_keystrokes("cmd-i");
+        assert_eq!(
+            env.ws
+                .read_with(&vcx, |ws, _| (ws.order.clone(), ws.active)),
+            (vec![node_key("s1", "pve1")], Some(0))
+        );
+        let focused = |vcx: &mut VisualTestContext| {
+            let view = node_view(&env, "pve1", vcx);
+            env.window
+                .update(vcx, |_, window, cx| {
+                    view.focus_handle(cx).is_focused(window)
+                })
+                .unwrap()
+        };
+        assert!(focused(&mut vcx));
+        let label = env
+            .ws
+            .read_with(&vcx, |ws, cx| ws.label(&node_key("s1", "pve1"), cx));
+        assert_eq!(label, "pve1");
+        assert_eq!(
+            saved_details(&env),
+            vec![OpenNode::NodeDetail {
+                server: "s1".into(),
+                node_detail: "pve1".into()
+            }]
+        );
+
+        select_row(&env, &node_row(), &mut vcx);
+        vcx.simulate_keystrokes("cmd-i");
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.order.len()), 1);
+        assert!(focused(&mut vcx));
+        assert!(nodes(&env, &mut vcx).is_empty(), "no shell opened");
+    }
+
+    /// ⌘I on a guest row opens the guest's (M4) detail tab.
+    #[test]
+    fn cmd_i_on_guest_opens_guest_tab() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let guest = RowKey::Guest {
+            server: "s1".into(),
+            vmid: 102,
+        };
+        select_row(&env, &guest, &mut vcx);
+        vcx.simulate_keystrokes("cmd-i");
+        assert_eq!(
+            env.ws
+                .read_with(&vcx, |ws, _| (ws.order.clone(), ws.active)),
+            (vec![detail_key("s1", 102)], Some(0))
+        );
+        // On a server row it does nothing.
+        select_row(&env, &RowKey::Server("s1".into()), &mut vcx);
+        vcx.simulate_keystrokes("cmd-i");
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.order.len()), 1);
+    }
+
+    /// Enter on a node row still opens its shell, not its node tab.
+    #[test]
+    fn enter_on_node_still_opens_shell() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_nodes_for_test("s1", vec![cluster_node("pve1", NO_SUCH_ADDRESS)], cx)
+        });
+        set_lab(&env, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        select_row(&env, &node_row(), &mut vcx);
+        vcx.simulate_keystrokes("enter");
+        let origins: Vec<NodeOrigin> = nodes(&env, &mut vcx).into_iter().map(|n| n.0).collect();
+        assert_eq!(origins, vec![tree_origin("pve1")]);
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.node_details.is_empty()));
+    }
+
+    /// ⌘↩ on a node: Open details opens its node tab.
+    #[test]
+    fn menu_open_details_on_node() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        env.window
+            .update(&mut cx, |ws, window, cx| {
+                ws.run_menu_item(&node_row(), MenuItem::OpenDetails, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            order(&env, &mut cx),
+            (vec![node_key("s1", "pve1")], Some(0))
+        );
+    }
+
+    /// A saved node tab entry reopens on launch, labelled by the node.
+    #[test]
+    fn node_tab_restores() {
+        let entry: OpenNode =
+            serde_json::from_str(r#"{"server":"a","node_detail":"pve1"}"#).unwrap();
+        let mut config = lab();
+        config.id = "a".into();
+        let mut settings = Settings::default();
+        settings.upsert_server(config);
+        settings.set_open_nodes(std::slice::from_ref(&entry));
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        assert_eq!(order(&env, &mut cx), (vec![node_key("a", "pve1")], Some(0)));
+        let label = env
+            .ws
+            .read_with(&cx, |ws, cx| ws.label(&node_key("a", "pve1"), cx));
+        assert_eq!(label, "pve1");
+        assert_eq!(saved_details(&env), vec![entry]);
+        let visible = env
+            .ws
+            .read_with(&cx, |ws, cx| ws.node_details[0].data.read(cx).visible);
+        assert!(visible, "the active tab polls");
+    }
+
+    /// A node tab entry of a server no longer configured is dropped, and
+    /// the file rewritten without it.
+    #[test]
+    fn node_tab_for_removed_server_dropped() {
+        let kept = OpenNode::NodeDetail {
+            server: "s1".into(),
+            node_detail: "pve1".into(),
+        };
+        let settings = with_lab(&[
+            OpenNode::NodeDetail {
+                server: "gone".into(),
+                node_detail: "pve1".into(),
+            },
+            kept.clone(),
+        ]);
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        assert_eq!(
+            order(&env, &mut cx),
+            (vec![node_key("s1", "pve1")], Some(0))
+        );
+        assert_eq!(saved_details(&env), vec![kept]);
+    }
+
+    /// Removing a server closes its node tabs.
+    #[test]
+    fn remove_server_closes_node_tabs() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        open_node_detail(&env, "pve1", &mut cx);
+        env.window
+            .update(&mut cx, |ws, window, cx| ws.remove_server("s1", window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(order(&env, &mut cx), (vec![], None));
+        assert_eq!(saved_details(&env), vec![]);
+    }
+
+    /// A guest clicked in a who list opens (or focuses) its tab.
+    #[test]
+    fn who_row_opens_guest_tab() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        open_node_detail(&env, "pve1", &mut cx);
+        node_view(&env, "pve1", &mut cx).update(&mut cx, |_, cx| {
+            cx.emit(NodeDetailEvent::OpenGuest { vmid: 101 })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            order(&env, &mut cx),
+            (vec![node_key("s1", "pve1"), detail_key("s1", 101)], Some(1))
+        );
+    }
+
+    /// `1`…`5` pick the range while the node tab has focus; ⌘⇧R and ⌘W
+    /// work there too.
+    #[test]
+    fn range_keys_switch_range() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        open_node_detail(&env, "pve1", &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let data = node_data(&env, "pve1", &mut vcx);
+        let range = |vcx: &mut VisualTestContext| data.read_with(vcx, |d, _| d.range);
+        assert_eq!(range(&mut vcx), Timeframe::Day);
+        vcx.simulate_keystrokes("3");
+        assert_eq!(range(&mut vcx), Timeframe::Week);
+        vcx.simulate_keystrokes("5");
+        assert_eq!(range(&mut vcx), Timeframe::Year);
+        vcx.simulate_keystrokes("4");
+        assert_eq!(range(&mut vcx), Timeframe::Month);
+        vcx.simulate_keystrokes("1");
+        assert_eq!(range(&mut vcx), Timeframe::Hour);
+        vcx.simulate_keystrokes("2");
+        assert_eq!(range(&mut vcx), Timeframe::Day);
+        vcx.simulate_keystrokes("cmd-shift-r");
+        // Not in the sidebar: typing there filters.
+        vcx.simulate_keystrokes("cmd-0 3");
+        assert_eq!(range(&mut vcx), Timeframe::Day);
+        vcx.simulate_keystrokes("escape escape");
+        vcx.simulate_keystrokes("cmd-w");
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.order.len()), 0);
+        assert!(!data.read_with(&vcx, |d, _| d.visible), "closed: hidden");
+    }
+
+    /// Only the active node tab is visible (polls), and none while the
+    /// window is hidden.
+    #[test]
+    fn node_tab_visibility_follows_active() {
+        use gpui::WindowVisibility;
+
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        open_node_detail(&env, "pve1", &mut cx);
+        open_detail(&env, 101, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let node = node_data(&env, "pve1", &mut vcx);
+        let visible = |vcx: &mut VisualTestContext| {
+            (
+                node.read_with(vcx, |d, _| d.visible),
+                data(&env, 101, vcx).read_with(vcx, |d, _| d.visible),
+            )
+        };
+        assert_eq!(visible(&mut vcx), (false, true));
+        vcx.simulate_keystrokes("cmd-1");
+        assert_eq!(visible(&mut vcx), (true, false));
+        vcx.simulate_visibility_change(WindowVisibility::Hidden);
+        assert_eq!(visible(&mut vcx), (false, false));
+        vcx.simulate_visibility_change(WindowVisibility::Visible);
+        assert_eq!(visible(&mut vcx), (true, false));
     }
 
     // ---- guest sessions ----

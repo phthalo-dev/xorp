@@ -4,8 +4,10 @@
 //! - A header: the guest's name, VMID, VM or Container, its node and a
 //!   status dot.
 //! - A segmented switch between the sections, Summary (the default),
-//!   Config and Snapshots; ⌥1 ⌥2 ⌥3 switch too. Config and Snapshots load
-//!   when first shown ([`DetailData::want`]); ⌘⇧R loads everything again.
+//!   Config, Snapshots and Charts; ⌥1 ⌥2 ⌥3 ⌥4 switch too. Config and
+//!   Snapshots load when first shown ([`DetailData::want`]); ⌘⇧R loads
+//!   everything again. Charts' history polls only while the tab is visible
+//!   and Charts is selected.
 //! - Below it the section's body ([`GuestDetail::section_body`]), dimmed
 //!   with an `Updated {hh:mm}` stamp while the server's data is stale; a
 //!   guest that no longer exists shows only the copy table's text instead.
@@ -21,13 +23,16 @@ use gpui::{
     InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement, Styled,
     Subscription, Task, Window, div, prelude::FluentBuilder, px,
 };
-use proxmox_api::GuestKind;
+use proxmox_api::{GuestKind, Timeframe};
 
+use crate::charts::node_view::on_range_keys;
+use crate::guest_detail::charts::ChartsSection;
 use crate::guest_detail::config::ConfigSection;
 use crate::guest_detail::snapshots::SnapshotsSection;
 use crate::guest_detail::{DetailData, DetailKind};
 use crate::keymap::{
-    DetailConfig, DetailRefresh, DetailSnapshots, DetailSummary, GUEST_DETAIL_CONTEXT,
+    CHART_RANGE_CONTEXT, DetailCharts, DetailConfig, DetailRefresh, DetailSnapshots, DetailSummary,
+    GUEST_DETAIL_CONTEXT,
 };
 use crate::servers::{Servers, ServersEvent};
 use crate::sidebar::local_hh_mm;
@@ -43,32 +48,40 @@ pub enum Section {
     Summary,
     Config,
     Snapshots,
+    Charts,
 }
 
 impl Section {
-    pub const ALL: [Section; 3] = [Section::Summary, Section::Config, Section::Snapshots];
+    pub const ALL: [Section; 4] = [
+        Section::Summary,
+        Section::Config,
+        Section::Snapshots,
+        Section::Charts,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Section::Summary => "Summary",
             Section::Config => "Config",
             Section::Snapshots => "Snapshots",
+            Section::Charts => "Charts",
         }
     }
 
-    /// Its key in the switch: ⌥1 ⌥2 ⌥3.
+    /// Its key in the switch: ⌥1 ⌥2 ⌥3 ⌥4.
     pub fn key_hint(self) -> &'static str {
         match self {
             Section::Summary => "⌥1",
             Section::Config => "⌥2",
             Section::Snapshots => "⌥3",
+            Section::Charts => "⌥4",
         }
     }
 
     /// The data it needs loaded when first shown, beyond what always polls.
     pub fn wants(self) -> Option<DetailKind> {
         match self {
-            Section::Summary => None,
+            Section::Summary | Section::Charts => None,
             Section::Config => Some(DetailKind::Config),
             Section::Snapshots => Some(DetailKind::Snapshots),
         }
@@ -115,7 +128,7 @@ pub struct GuestDetail {
     pub(super) servers: Entity<Servers>,
     section: Section,
     /// Each section has been shown since the tab opened.
-    shown: [bool; 3],
+    shown: [bool; 4],
     focus_handle: FocusHandle,
     pub(super) theme: TerminalTheme,
     /// Summary lists every address, hidden ones too.
@@ -126,6 +139,8 @@ pub struct GuestDetail {
     config: Option<Entity<ConfigSection>>,
     /// The Snapshots section, made when first shown.
     snapshots: Option<Entity<SnapshotsSection>>,
+    /// The Charts section, made when first shown.
+    charts: Option<Entity<ChartsSection>>,
     _data_observe: Subscription,
     _servers_events: Subscription,
 }
@@ -133,7 +148,11 @@ pub struct GuestDetail {
 impl GuestDetail {
     /// The tab over `data`, on Summary.
     pub fn new(servers: Entity<Servers>, data: Entity<DetailData>, cx: &mut Context<Self>) -> Self {
-        let data_observe = cx.observe(&data, |_, _, cx| cx.notify());
+        // Its visibility decides whether Charts' history polls.
+        let data_observe = cx.observe(&data, |this, _, cx| {
+            this.sync_history(cx);
+            cx.notify();
+        });
         let server = data.read(cx).server.clone();
         // A rename, or the server's label, changes the header or the gone
         // text.
@@ -142,7 +161,7 @@ impl GuestDetail {
                 cx.notify();
             }
         });
-        let mut shown = [false; 3];
+        let mut shown = [false; 4];
         shown[Section::Summary.index()] = true;
         // Summary, shown first, lists the config's static addresses when
         // there are no live ones.
@@ -158,6 +177,7 @@ impl GuestDetail {
             copied: None,
             config: None,
             snapshots: None,
+            charts: None,
             _data_observe: data_observe,
             _servers_events: servers_events,
         }
@@ -184,6 +204,10 @@ impl GuestDetail {
             let (servers, data) = (self.servers.clone(), self.data.clone());
             self.snapshots = Some(cx.new(|cx| SnapshotsSection::new(servers, data, cx)));
         }
+        if section == Section::Charts && self.charts.is_none() {
+            let (servers, data) = (self.servers.clone(), self.data.clone());
+            self.charts = Some(cx.new(|cx| ChartsSection::new(servers, &data, cx)));
+        }
         if let (true, Some(kind)) = (first, section.wants()) {
             self.data.update(cx, |d, cx| d.want(kind, cx));
         }
@@ -191,11 +215,16 @@ impl GuestDetail {
             self.section = section;
             cx.notify();
         }
+        self.sync_history(cx);
     }
 
-    /// ⌘⇧R: everything again.
+    /// ⌘⇧R: everything again; on Charts, its history too.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         self.data.update(cx, |d, cx| d.refresh_all(cx));
+        if let (Section::Charts, Some(charts)) = (self.section, &self.charts) {
+            let history = charts.read(cx).history().clone();
+            history.update(cx, |h, cx| h.refresh_all(cx));
+        }
     }
 
     fn header(&self, cx: &App) -> AnyElement {
@@ -283,6 +312,29 @@ impl GuestDetail {
         self.snapshots.as_ref()
     }
 
+    /// The Charts section, once it has been shown.
+    pub fn charts(&self) -> Option<&Entity<ChartsSection>> {
+        self.charts.as_ref()
+    }
+
+    /// `1`…`5` on Charts: its range.
+    fn set_chart_range(&mut self, range: Timeframe, cx: &mut Context<Self>) {
+        if let Some(charts) = &self.charts {
+            charts.update(cx, |c, cx| c.set_range(range, cx));
+        }
+    }
+
+    /// Charts' history polls only while the tab is visible and Charts is
+    /// selected.
+    fn sync_history(&mut self, cx: &mut Context<Self>) {
+        let Some(charts) = &self.charts else {
+            return;
+        };
+        let visible = self.section == Section::Charts && self.data.read(cx).visible;
+        let history = charts.read(cx).history().clone();
+        history.update(cx, |h, cx| h.set_visible(visible, cx));
+    }
+
     /// The shown section's body.
     pub fn section_body(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let text = match self.section {
@@ -294,6 +346,10 @@ impl GuestDetail {
             Section::Snapshots => match &self.snapshots {
                 Some(snapshots) => return snapshots.clone().into_any_element(),
                 None => "Snapshots",
+            },
+            Section::Charts => match &self.charts {
+                Some(charts) => return charts.clone().into_any_element(),
+                None => "Charts",
             },
         };
         div()
@@ -355,9 +411,15 @@ impl Render for GuestDetail {
                 )
                 .into_any_element()
         };
-        div()
+        // The range keys only while Charts is shown.
+        let context = if self.section == Section::Charts {
+            format!("{GUEST_DETAIL_CONTEXT} {CHART_RANGE_CONTEXT}")
+        } else {
+            GUEST_DETAIL_CONTEXT.to_owned()
+        };
+        let root = div()
             .id("guest-detail")
-            .key_context(GUEST_DETAIL_CONTEXT)
+            .key_context(context.as_str())
             .track_focus(&self.focus_handle)
             .on_action(
                 cx.listener(|v, _: &DetailSummary, _, cx| v.show_section(Section::Summary, cx)),
@@ -368,7 +430,11 @@ impl Render for GuestDetail {
             .on_action(
                 cx.listener(|v, _: &DetailSnapshots, _, cx| v.show_section(Section::Snapshots, cx)),
             )
-            .on_action(cx.listener(|v, _: &DetailRefresh, _, cx| v.refresh(cx)))
+            .on_action(
+                cx.listener(|v, _: &DetailCharts, _, cx| v.show_section(Section::Charts, cx)),
+            )
+            .on_action(cx.listener(|v, _: &DetailRefresh, _, cx| v.refresh(cx)));
+        on_range_keys(root, cx, Self::set_chart_range)
             .size_full()
             .flex()
             .flex_col()

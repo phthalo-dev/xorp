@@ -115,7 +115,7 @@ impl NodeOrigin {
                 server: server.clone(),
                 vmid: *guest,
             }),
-            OpenNode::Detail { .. } => None,
+            OpenNode::Detail { .. } | OpenNode::NodeDetail { .. } => None,
         }
     }
 }
@@ -226,6 +226,7 @@ impl<'a> GuestInfo<'a> {
                 name,
                 status,
                 template,
+                ..
             } => Some(GuestInfo {
                 kind: *kind,
                 vmid: *vmid,
@@ -265,6 +266,8 @@ pub enum Primary {
     /// running or not, templates too. (A running container's `pct enter`
     /// is its menu's Shell (pct enter) now.)
     Detail { server: String, vmid: u32 },
+    /// Open or focus the node's detail tab (⌘I on a node row).
+    NodeDetail { server: String, node: String },
     /// Nothing here (a server toggles in the sidebar; storage; a guest
     /// that is gone).
     Nothing,
@@ -285,6 +288,20 @@ pub fn primary_action(key: &RowKey, guest: Option<GuestInfo<'_>>) -> Primary {
     }
 }
 
+/// What ⌘I does on `key`: a node row's detail tab, a guest row's detail
+/// tab (`guest` is the row's guest, if it still exists); nothing on any
+/// other row.
+pub fn details_action(key: &RowKey, guest: Option<GuestInfo<'_>>) -> Primary {
+    match (key, guest) {
+        (RowKey::Node { server, node }, _) => Primary::NodeDetail {
+            server: server.clone(),
+            node: node.clone(),
+        },
+        (RowKey::Guest { .. }, Some(_)) => primary_action(key, guest),
+        _ => Primary::Nothing,
+    }
+}
+
 /// A saved entry that comes back on launch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Restored {
@@ -292,6 +309,8 @@ pub enum Restored {
     Node(NodeOrigin),
     /// A guest's detail tab; it waits for its server's data.
     Detail { server: String, vmid: u32 },
+    /// A node's detail tab; it waits for its server's data.
+    NodeDetail { server: String, node: String },
 }
 
 impl Restored {
@@ -302,6 +321,10 @@ impl Restored {
             Restored::Detail { server, vmid } => OpenNode::Detail {
                 server: server.clone(),
                 detail: *vmid,
+            },
+            Restored::NodeDetail { server, node } => OpenNode::NodeDetail {
+                server: server.clone(),
+                node_detail: node.clone(),
             },
         }
     }
@@ -325,7 +348,17 @@ pub fn restorable(saved: &[OpenNode], server_exists: impl Fn(&str) -> bool) -> V
                     vmid: *detail,
                 })
             }
-            OpenNode::Tree { .. } | OpenNode::Detail { .. } | OpenNode::Guest { .. } => None,
+            OpenNode::NodeDetail {
+                server,
+                node_detail,
+            } if server_exists(server) => Some(Restored::NodeDetail {
+                server: server.clone(),
+                node: node_detail.clone(),
+            }),
+            OpenNode::Tree { .. }
+            | OpenNode::Detail { .. }
+            | OpenNode::NodeDetail { .. }
+            | OpenNode::Guest { .. } => None,
         })
         .collect()
 }
@@ -725,6 +758,70 @@ mod tests {
         }
     }
 
+    /// ⌘I: a node row's detail tab, a guest row's detail tab; nothing for a
+    /// gone guest, a server or storage.
+    #[test]
+    fn cmd_i_action() {
+        let node = RowKey::Node {
+            server: "s1".into(),
+            node: "pve1".into(),
+        };
+        assert_eq!(
+            details_action(&node, None),
+            Primary::NodeDetail {
+                server: "s1".into(),
+                node: "pve1".into()
+            }
+        );
+        let key = RowKey::Guest {
+            server: "s1".into(),
+            vmid: 101,
+        };
+        let g = guest(GuestKind::Qemu, "stopped", true);
+        assert_eq!(
+            details_action(&key, Some(g)),
+            Primary::Detail {
+                server: "s1".into(),
+                vmid: 101
+            }
+        );
+        assert_eq!(details_action(&key, None), Primary::Nothing, "gone");
+        assert_eq!(
+            details_action(&RowKey::Server("s1".into()), None),
+            Primary::Nothing
+        );
+        let storage = RowKey::Storage {
+            server: "s1".into(),
+            node: "pve1".into(),
+            storage: "local".into(),
+        };
+        assert_eq!(details_action(&storage, None), Primary::Nothing);
+    }
+
+    /// A node detail entry comes back; one of a removed server is dropped.
+    #[test]
+    fn restorable_brings_node_tabs_back() {
+        let saved = [
+            OpenNode::NodeDetail {
+                server: "s1".into(),
+                node_detail: "pve1".into(),
+            },
+            OpenNode::NodeDetail {
+                server: "gone".into(),
+                node_detail: "pve1".into(),
+            },
+        ];
+        let restored = restorable(&saved, |id| id == "s1");
+        assert_eq!(
+            restored,
+            vec![Restored::NodeDetail {
+                server: "s1".into(),
+                node: "pve1".into()
+            }]
+        );
+        assert_eq!(restored[0].open_node(), saved[0]);
+    }
+
     /// Detail entries come back in order with the nodes; one of a removed
     /// server is dropped; guest sessions are skipped (Task 8).
     #[test]
@@ -905,6 +1002,15 @@ mod tests {
             name: Some(format!("ct{vmid}")),
             status: status.into(),
             template,
+            cpu: None,
+            maxcpu: None,
+            mem: None,
+            maxmem: None,
+            memhost: None,
+            disk: None,
+            maxdisk: None,
+            netin: None,
+            netout: None,
         }
     }
 
@@ -922,6 +1028,15 @@ mod tests {
                 name: None,
                 status: "running".into(),
                 template: false,
+                cpu: None,
+                maxcpu: None,
+                mem: None,
+                maxmem: None,
+                memhost: None,
+                disk: None,
+                maxdisk: None,
+                netin: None,
+                netout: None,
             },
             Resource::Other,
         ];

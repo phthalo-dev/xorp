@@ -20,11 +20,13 @@ use rustls::client::danger::ServerCertVerifier;
 
 use crate::error::ApiError;
 use crate::model::{
-    ClusterNode, ConfigApplied, ConfigEdit, GuestConfig, GuestInterface, GuestKind, GuestStatus,
-    ParseError, PendingEntry, Resource, Snapshot, TaskStatus, TaskSummary, Version,
-    parse_agent_interfaces, parse_cluster_status, parse_cluster_tasks, parse_guest_config,
-    parse_guest_pending, parse_guest_status, parse_lxc_interfaces, parse_resources,
-    parse_snapshots, parse_task_log, parse_task_status, parse_upid_response, parse_version,
+    ClusterNode, ConfigApplied, ConfigEdit, GuestConfig, GuestInterface, GuestKind, GuestRrdRow,
+    GuestStatus, NodeRrdRow, ParseError, PendingEntry, Resource, Snapshot, StorageRrdRow,
+    StorageVolume, TaskStatus, TaskSummary, Timeframe, Version, parse_agent_interfaces,
+    parse_cluster_status, parse_cluster_tasks, parse_guest_config, parse_guest_pending,
+    parse_guest_rrd, parse_guest_status, parse_lxc_interfaces, parse_node_rrd, parse_resources,
+    parse_snapshots, parse_storage_content, parse_storage_rrd, parse_task_log, parse_task_status,
+    parse_upid_response, parse_version,
 };
 use crate::tls::{CertTrust, ObservedTrust, TrustObserver, client_config, client_config_with_base};
 use crate::upid::Upid;
@@ -256,7 +258,7 @@ impl ApiClient {
 
     /// `GET /version`.
     pub async fn version(&self) -> Result<Version, ApiError> {
-        let body = self.call(Method::GET, &["version"], None).await?;
+        let body = self.call(Method::GET, &["version"], &[]).await?;
         self.parse(parse_version(&body))
     }
 
@@ -277,7 +279,7 @@ impl ApiClient {
                 &self.probe_observer,
                 Method::GET,
                 &["version"],
-                None,
+                &[],
             )
             .await?;
         let version = self.parse(parse_version(&body))?;
@@ -293,20 +295,20 @@ impl ApiClient {
     /// `GET /cluster/resources`.
     pub async fn cluster_resources(&self) -> Result<Vec<Resource>, ApiError> {
         let body = self
-            .call(Method::GET, &["cluster", "resources"], None)
+            .call(Method::GET, &["cluster", "resources"], &[])
             .await?;
         self.parse(parse_resources(&body))
     }
 
     /// `GET /cluster/status`.
     pub async fn cluster_status(&self) -> Result<Vec<ClusterNode>, ApiError> {
-        let body = self.call(Method::GET, &["cluster", "status"], None).await?;
+        let body = self.call(Method::GET, &["cluster", "status"], &[]).await?;
         self.parse(parse_cluster_status(&body))
     }
 
     /// `GET /cluster/tasks`.
     pub async fn cluster_tasks(&self) -> Result<Vec<TaskSummary>, ApiError> {
-        let body = self.call(Method::GET, &["cluster", "tasks"], None).await?;
+        let body = self.call(Method::GET, &["cluster", "tasks"], &[]).await?;
         self.parse(parse_cluster_tasks(&body))
     }
 
@@ -320,14 +322,14 @@ impl ApiClient {
     ) -> Result<Upid, ApiError> {
         let vmid = vmid.to_string();
         let path = ["nodes", node, kind.path(), &vmid, "status", action.path()];
-        let body = self.call(Method::POST, &path, None).await?;
+        let body = self.call(Method::POST, &path, &[]).await?;
         self.parse(parse_upid_response(&body))
     }
 
     /// `GET /nodes/{node}/tasks/{upid}/status`.
     pub async fn task_status(&self, node: &str, upid: &Upid) -> Result<TaskStatus, ApiError> {
         let path = ["nodes", node, "tasks", &upid.0, "status"];
-        let body = self.call(Method::GET, &path, None).await?;
+        let body = self.call(Method::GET, &path, &[]).await?;
         self.parse(parse_task_status(&body))
     }
 
@@ -340,9 +342,7 @@ impl ApiClient {
     ) -> Result<Vec<String>, ApiError> {
         let path = ["nodes", node, "tasks", &upid.0, "log"];
         let limit = limit.to_string();
-        let body = self
-            .call(Method::GET, &path, Some(("limit", &limit)))
-            .await?;
+        let body = self.call(Method::GET, &path, &[("limit", &limit)]).await?;
         self.parse(parse_task_log(&body))
     }
 
@@ -355,7 +355,7 @@ impl ApiClient {
     ) -> Result<GuestStatus, ApiError> {
         let vmid = vmid.to_string();
         let path = ["nodes", node, kind.path(), &vmid, "status", "current"];
-        let body = self.call(Method::GET, &path, None).await?;
+        let body = self.call(Method::GET, &path, &[]).await?;
         self.parse(parse_guest_status(&body))
     }
 
@@ -379,12 +379,12 @@ impl ApiClient {
                     "agent",
                     "network-get-interfaces",
                 ];
-                let body = self.call(Method::GET, &path, None).await?;
+                let body = self.call(Method::GET, &path, &[]).await?;
                 self.parse(parse_agent_interfaces(&body))
             }
             GuestKind::Lxc => {
                 let path = [base[0], base[1], base[2], base[3], "interfaces"];
-                let body = self.call(Method::GET, &path, None).await?;
+                let body = self.call(Method::GET, &path, &[]).await?;
                 self.parse(parse_lxc_interfaces(&body))
             }
         }
@@ -399,7 +399,7 @@ impl ApiClient {
     ) -> Result<GuestConfig, ApiError> {
         let vmid = vmid.to_string();
         let path = ["nodes", node, kind.path(), &vmid, "config"];
-        let body = self.call(Method::GET, &path, None).await?;
+        let body = self.call(Method::GET, &path, &[]).await?;
         self.parse(parse_guest_config(&body))
     }
 
@@ -412,7 +412,7 @@ impl ApiClient {
     ) -> Result<Vec<PendingEntry>, ApiError> {
         let vmid = vmid.to_string();
         let path = ["nodes", node, kind.path(), &vmid, "pending"];
-        let body = self.call(Method::GET, &path, None).await?;
+        let body = self.call(Method::GET, &path, &[]).await?;
         self.parse(parse_guest_pending(&body))
     }
 
@@ -455,7 +455,7 @@ impl ApiClient {
     ) -> Result<(Vec<Snapshot>, Option<String>), ApiError> {
         let vmid = vmid.to_string();
         let path = ["nodes", node, kind.path(), &vmid, "snapshot"];
-        let body = self.call(Method::GET, &path, None).await?;
+        let body = self.call(Method::GET, &path, &[]).await?;
         self.parse(parse_snapshots(&body))
     }
 
@@ -500,7 +500,7 @@ impl ApiClient {
             name,
             "rollback",
         ];
-        let body = self.call(Method::POST, &path, None).await?;
+        let body = self.call(Method::POST, &path, &[]).await?;
         self.parse(parse_upid_response(&body))
     }
 
@@ -514,17 +514,62 @@ impl ApiClient {
     ) -> Result<Upid, ApiError> {
         let vmid = vmid.to_string();
         let path = ["nodes", node, kind.path(), &vmid, "snapshot", name];
-        let body = self.call(Method::DELETE, &path, None).await?;
+        let body = self.call(Method::DELETE, &path, &[]).await?;
         self.parse(parse_upid_response(&body))
     }
 
-    fn url(&self, path: &[&str], query: Option<(&str, &str)>) -> Url {
+    /// `GET /nodes/{node}/rrddata`.
+    pub async fn node_rrd(&self, node: &str, tf: Timeframe) -> Result<Vec<NodeRrdRow>, ApiError> {
+        let body = self
+            .call(Method::GET, &["nodes", node, "rrddata"], &rrd_query(tf))
+            .await?;
+        self.parse(parse_node_rrd(&body))
+    }
+
+    /// `GET /nodes/{node}/storage/{storage}/rrddata`.
+    pub async fn storage_rrd(
+        &self,
+        node: &str,
+        storage: &str,
+        tf: Timeframe,
+    ) -> Result<Vec<StorageRrdRow>, ApiError> {
+        let path = ["nodes", node, "storage", storage, "rrddata"];
+        let body = self.call(Method::GET, &path, &rrd_query(tf)).await?;
+        self.parse(parse_storage_rrd(&body))
+    }
+
+    /// `GET /nodes/{node}/{qemu|lxc}/{vmid}/rrddata`.
+    pub async fn guest_rrd(
+        &self,
+        node: &str,
+        kind: GuestKind,
+        vmid: u32,
+        tf: Timeframe,
+    ) -> Result<Vec<GuestRrdRow>, ApiError> {
+        let vmid = vmid.to_string();
+        let path = ["nodes", node, kind.path(), &vmid, "rrddata"];
+        let body = self.call(Method::GET, &path, &rrd_query(tf)).await?;
+        self.parse(parse_guest_rrd(&body))
+    }
+
+    /// `GET /nodes/{node}/storage/{storage}/content`.
+    pub async fn storage_content(
+        &self,
+        node: &str,
+        storage: &str,
+    ) -> Result<Vec<StorageVolume>, ApiError> {
+        let path = ["nodes", node, "storage", storage, "content"];
+        let body = self.call(Method::GET, &path, &[]).await?;
+        self.parse(parse_storage_content(&body))
+    }
+
+    fn url(&self, path: &[&str], query: &[(&str, &str)]) -> Url {
         let mut url = self.base.clone();
         url.path_segments_mut()
             .expect("base URL checked in build")
             .extend(path);
-        if let Some((key, value)) = query {
-            url.query_pairs_mut().append_pair(key, value);
+        if !query.is_empty() {
+            url.query_pairs_mut().extend_pairs(query);
         }
         url
     }
@@ -541,7 +586,7 @@ impl ApiClient {
         &self,
         method: Method,
         path: &[&str],
-        query: Option<(&str, &str)>,
+        query: &[(&str, &str)],
     ) -> Result<String, ApiError> {
         self.call_with(&self.http, &self.observer, method, path, query)
             .await
@@ -560,7 +605,7 @@ impl ApiClient {
         let body = encoder.query().unwrap_or_default().to_string();
         let request = self
             .http
-            .request(method, self.url(path, None))
+            .request(method, self.url(path, &[]))
             .header(AUTHORIZATION, self.auth.clone())
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(body);
@@ -573,7 +618,7 @@ impl ApiClient {
         observer: &TrustObserver,
         method: Method,
         path: &[&str],
-        query: Option<(&str, &str)>,
+        query: &[(&str, &str)],
     ) -> Result<String, ApiError> {
         let request = http
             .request(method, self.url(path, query))
@@ -769,6 +814,10 @@ fn body_reason(body: &str) -> Option<String> {
         .collect::<Vec<_>>()
         .join("; ");
     (!joined.is_empty()).then_some(joined)
+}
+
+fn rrd_query(tf: Timeframe) -> [(&'static str, &'static str); 2] {
+    [("timeframe", tf.as_str()), ("cf", "AVERAGE")]
 }
 
 #[cfg(test)]

@@ -308,6 +308,8 @@ impl DetailData {
             return;
         }
         self.visible = visible;
+        // Observers learn of it: the Charts section's history follows.
+        cx.notify();
         if !visible {
             self.timer = None;
             return;
@@ -962,6 +964,15 @@ mod tests {
                 name: Some(format!("g{vmid}")),
                 status: "running".into(),
                 template: false,
+                cpu: None,
+                maxcpu: None,
+                mem: None,
+                maxmem: None,
+                memhost: None,
+                disk: None,
+                maxdisk: None,
+                netin: None,
+                netout: None,
             })
             .collect()
     }

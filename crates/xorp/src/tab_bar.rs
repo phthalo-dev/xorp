@@ -29,6 +29,8 @@ pub enum TabKey {
     Status { node: usize },
     /// A guest's detail tab.
     Detail { server: String, vmid: u32 },
+    /// A node's detail tab (its charts), keyed by server id and node name.
+    NodeDetail { server: String, name: String },
 }
 
 impl TabKey {
@@ -38,7 +40,7 @@ impl TabKey {
             TabKey::Window { node, .. } | TabKey::Plain { node } | TabKey::Status { node } => {
                 Some(node)
             }
-            TabKey::Detail { .. } => None,
+            TabKey::Detail { .. } | TabKey::NodeDetail { .. } => None,
         }
     }
 }
@@ -59,6 +61,7 @@ pub enum NodeTabs {
 pub enum TabGroup {
     Node(NodeTabs),
     Detail { server: String, vmid: u32 },
+    NodeDetail { server: String, name: String },
 }
 
 /// Tabs in the order their nodes and detail tabs were opened; a node's tabs
@@ -73,6 +76,13 @@ pub fn tab_order(groups: &[TabGroup]) -> Vec<TabKey> {
                 order.push(TabKey::Detail {
                     server: server.clone(),
                     vmid: *vmid,
+                });
+                continue;
+            }
+            TabGroup::NodeDetail { server, name } => {
+                order.push(TabKey::NodeDetail {
+                    server: server.clone(),
+                    name: name.clone(),
                 });
                 continue;
             }
@@ -143,7 +153,7 @@ pub fn without_node(key: TabKey, removed: usize) -> Option<TabKey> {
         TabKey::Window { window, .. } => TabKey::Window { node, window },
         TabKey::Plain { .. } => TabKey::Plain { node },
         TabKey::Status { .. } => TabKey::Status { node },
-        TabKey::Detail { .. } => key,
+        TabKey::Detail { .. } | TabKey::NodeDetail { .. } => key,
     })
 }
 
@@ -180,7 +190,7 @@ pub fn retarget(
                 .position(|k| same_node(k) && !matches!(k, TabKey::Window { .. })),
             TabKey::Plain { .. } | TabKey::Status { .. } => new.iter().position(same_node),
             // A closed detail tab: a neighbour, as for any closed tab.
-            TabKey::Detail { .. } => None,
+            TabKey::Detail { .. } | TabKey::NodeDetail { .. } => None,
         };
         if successor.is_some() {
             return successor;

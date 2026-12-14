@@ -34,7 +34,16 @@ fn resources_parse_nodes_guests_storage() {
             node: "pve1".into(),
             name: Some("debian-tpl".into()),
             status: "stopped".into(),
-            template: true
+            template: true,
+            cpu: Some(0.0),
+            maxcpu: Some(2),
+            mem: Some(0),
+            maxmem: Some(2147483648),
+            memhost: None,
+            disk: Some(0),
+            maxdisk: Some(34359738368),
+            netin: Some(0),
+            netout: Some(0),
         }
     );
     assert!(matches!(
@@ -100,7 +109,16 @@ fn resources_tolerate_odd_entries() {
             node: "pve1".into(),
             name: None,
             status: "running".into(),
-            template: true
+            template: true,
+            cpu: None,
+            maxcpu: None,
+            mem: None,
+            maxmem: Some(1073741824),
+            memhost: None,
+            disk: None,
+            maxdisk: None,
+            netin: None,
+            netout: None,
         }
     );
     assert!(matches!(
@@ -378,4 +396,142 @@ fn snapshots_drop_current() {
     assert!(!snaps[0].vmstate);
     assert!(snaps[1].vmstate);
     assert_eq!(snaps[1].parent, None);
+}
+
+#[test]
+fn node_rrd_pve9_parses() {
+    let rows = parse_node_rrd(&fx("node_rrd_pve9_handwritten.json")).unwrap();
+    assert_eq!(rows.len(), 5);
+    let first = &rows[0];
+    assert_eq!(first.time, 1765600140);
+    assert_eq!(first.memavailable, Some(26843545600.0));
+    assert_eq!(first.arcsize, Some(15032385536.0));
+    assert_eq!(first.cpu, Some(0.21));
+    assert_eq!(rows[1].netin, Some(1250000.5));
+    // null fields are gaps
+    let null_row = rows.iter().find(|r| r.time == 1765600260).unwrap();
+    assert_eq!(null_row.cpu, None);
+    assert_eq!(null_row.memused, None);
+    assert_eq!(null_row.memavailable, None);
+    assert_eq!(null_row.arcsize, None);
+    assert_eq!(null_row.memtotal, Some(68719476736.0));
+    // absent fields are gaps too
+    let sparse = rows.iter().find(|r| r.time == 1765600320).unwrap();
+    assert_eq!(sparse.cpu, None);
+    assert_eq!(sparse.netout, None);
+}
+
+#[test]
+fn node_rrd_pve8_parses() {
+    let rows = parse_node_rrd(&fx("node_rrd_pve8_handwritten.json")).unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].memavailable, None);
+    assert_eq!(rows[0].arcsize, None);
+    assert_eq!(rows[0].memused, Some(12884901888.0));
+}
+
+#[test]
+fn rows_sorted_and_timeless_skipped() {
+    let rows = parse_node_rrd(&fx("node_rrd_pve9_handwritten.json")).unwrap();
+    let times: Vec<i64> = rows.iter().map(|r| r.time).collect();
+    assert_eq!(
+        times,
+        vec![1765600140, 1765600200, 1765600260, 1765600320, 1765600380]
+    );
+    let rows = parse_guest_rrd(&fx("guest_rrd_handwritten.json")).unwrap();
+    let times: Vec<i64> = rows.iter().map(|r| r.time).collect();
+    assert_eq!(times, vec![1765600080, 1765600140, 1765600200]);
+    let rows = parse_storage_rrd(&fx("storage_rrd_handwritten.json")).unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2].used, None);
+    assert_eq!(rows[2].total, Some(102005473280.0));
+    assert!(parse_node_rrd(r#"{"data":[]}"#).unwrap().is_empty());
+    assert!(
+        parse_node_rrd(r#"{"data":[{"cpu":1.0}]}"#)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn guest_rrd_memhost() {
+    let rows = parse_guest_rrd(&fx("guest_rrd_handwritten.json")).unwrap();
+    // sorted: 1765600080 (no memhost), 1765600140 (memhost), 1765600200 (nulls)
+    assert_eq!(rows[0].memhost, Some(1400000000.0));
+    assert_eq!(rows[1].memhost, Some(1342177280.0));
+    assert_eq!(rows[1].mem, Some(1073741824.0));
+    assert_eq!(rows[1].maxmem, Some(4294967296.0));
+    assert_eq!(rows[1].diskwrite, Some(20480.5));
+    assert_eq!(rows[2].memhost, None);
+    assert_eq!(rows[2].cpu, None);
+    assert_eq!(rows[2].netout, None);
+}
+
+#[test]
+fn storage_content_parses() {
+    let v = parse_storage_content(&fx("storage_content_handwritten.json")).unwrap();
+    assert_eq!(v.len(), 5);
+    assert_eq!(v[0].volid, "local-lvm:vm-101-disk-0");
+    assert_eq!(v[0].vmid, Some(101));
+    assert_eq!(v[0].content, "images");
+    assert_eq!(v[0].size, Some(53687091200));
+    assert_eq!(v[0].used, Some(8589934592));
+    assert_eq!(v[1].content, "rootdir");
+    assert_eq!(v[1].used, None);
+    assert_eq!(v[2].content, "backup");
+    assert_eq!(v[2].vmid, Some(101));
+    assert_eq!(v[3].content, "iso");
+    assert_eq!(v[3].vmid, None);
+}
+
+#[test]
+fn resources_guest_usage() {
+    let r = parse_resources(&fx("resources_usage_handwritten.json")).unwrap();
+    let Resource::Guest {
+        vmid,
+        mem,
+        maxmem,
+        memhost,
+        netin,
+        netout,
+        cpu,
+        maxcpu,
+        disk,
+        maxdisk,
+        ..
+    } = &r[2]
+    else {
+        panic!("expected guest");
+    };
+    assert_eq!(*vmid, 102);
+    assert_eq!(*mem, Some(17179869184));
+    assert_eq!(*maxmem, Some(34359738368));
+    assert_eq!(*memhost, None);
+    assert_eq!(*netin, Some(5_000_000_000));
+    assert_eq!(*netout, Some(4_000_000_000));
+    assert_eq!((*cpu, *maxcpu), (Some(0.31), Some(8)));
+    assert_eq!((*disk, *maxdisk), (Some(0), Some(107374182400)));
+    assert!(matches!(
+        &r[1],
+        Resource::Guest {
+            memhost: Some(1342177280),
+            ..
+        }
+    ));
+    // a stopped guest with no usage fields
+    assert!(matches!(
+        &r[4],
+        Resource::Guest {
+            mem: None,
+            netin: None,
+            cpu: None,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn timeframe_strings() {
+    let all: Vec<&str> = Timeframe::ALL.iter().map(|t| t.as_str()).collect();
+    assert_eq!(all, ["hour", "day", "week", "month", "year"]);
 }

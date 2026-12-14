@@ -1,0 +1,5 @@
+{"_note":"hand-written; field names to be confirmed against a real PVE 9 host","data":[
+{"time":1765600140,"used":21474836480,"total":102005473280},
+{"time":1765600200,"used":21474900000,"total":102005473280},
+{"time":1765600260,"used":null,"total":102005473280}
+]}
