@@ -20,13 +20,14 @@ use rustls::client::danger::ServerCertVerifier;
 
 use crate::error::ApiError;
 use crate::model::{
-    ClusterNode, ConfigApplied, ConfigEdit, GuestConfig, GuestInterface, GuestKind, GuestRrdRow,
-    GuestStatus, NodeRrdRow, ParseError, PendingEntry, Resource, Snapshot, StorageRrdRow,
-    StorageVolume, TaskStatus, TaskSummary, Timeframe, Version, parse_agent_interfaces,
-    parse_cluster_status, parse_cluster_tasks, parse_guest_config, parse_guest_pending,
-    parse_guest_rrd, parse_guest_status, parse_lxc_interfaces, parse_node_rrd, parse_resources,
-    parse_snapshots, parse_storage_content, parse_storage_rrd, parse_task_log, parse_task_status,
-    parse_upid_response, parse_version,
+    ClusterStatus, ConfigApplied, ConfigEdit, Disk, GuestConfig, GuestInterface, GuestKind,
+    GuestRrdRow, GuestStatus, NodeRrdRow, ParseError, PendingEntry, Resource, Snapshot,
+    StorageRrdRow, StorageVolume, TaskStatus, TaskSummary, Timeframe, Version, ZfsPool,
+    parse_agent_interfaces, parse_cluster_status, parse_cluster_tasks, parse_disks,
+    parse_guest_config, parse_guest_pending, parse_guest_rrd, parse_guest_status,
+    parse_lxc_interfaces, parse_node_rrd, parse_resources, parse_snapshots, parse_storage_content,
+    parse_storage_rrd, parse_task_log, parse_task_status, parse_upid_response, parse_version,
+    parse_zfs_pools,
 };
 use crate::tls::{CertTrust, ObservedTrust, TrustObserver, client_config, client_config_with_base};
 use crate::upid::Upid;
@@ -301,7 +302,7 @@ impl ApiClient {
     }
 
     /// `GET /cluster/status`.
-    pub async fn cluster_status(&self) -> Result<Vec<ClusterNode>, ApiError> {
+    pub async fn cluster_status(&self) -> Result<ClusterStatus, ApiError> {
         let body = self.call(Method::GET, &["cluster", "status"], &[]).await?;
         self.parse(parse_cluster_status(&body))
     }
@@ -561,6 +562,33 @@ impl ApiClient {
         let path = ["nodes", node, "storage", storage, "content"];
         let body = self.call(Method::GET, &path, &[]).await?;
         self.parse(parse_storage_content(&body))
+    }
+
+    /// `GET /nodes/{node}/disks/zfs`.
+    pub async fn node_zfs(&self, node: &str) -> Result<Vec<ZfsPool>, ApiError> {
+        let body = self
+            .call(Method::GET, &["nodes", node, "disks", "zfs"], &[])
+            .await?;
+        self.parse(parse_zfs_pools(&body))
+    }
+
+    /// `GET /nodes/{node}/disks/list`.
+    pub async fn node_disks(&self, node: &str) -> Result<Vec<Disk>, ApiError> {
+        let body = self
+            .call(Method::GET, &["nodes", node, "disks", "list"], &[])
+            .await?;
+        self.parse(parse_disks(&body))
+    }
+
+    /// `GET /nodes/{node}/tasks?since={since}&limit=500`: every task, not
+    /// only failures, so a later successful run can clear an older failure.
+    pub async fn node_tasks(&self, node: &str, since: i64) -> Result<Vec<TaskSummary>, ApiError> {
+        let since = since.to_string();
+        let query = [("since", since.as_str()), ("limit", "500")];
+        let body = self
+            .call(Method::GET, &["nodes", node, "tasks"], &query)
+            .await?;
+        self.parse(parse_cluster_tasks(&body))
     }
 
     fn url(&self, path: &[&str], query: &[(&str, &str)]) -> Url {

@@ -1,6 +1,7 @@
-//! The guest and node overviews' entities: the M4 guest detail and the M5
-//! node page, made when their row is first selected and cached in
-//! [`super::overview::Overviews`].
+//! The guest, node, storage pool and server overviews' entities: the M4
+//! guest detail, the M5 node page (also, in pool mode, a storage pool's
+//! page) and the M7 cluster health page, made when their row is first
+//! selected and cached in [`super::overview::Overviews`].
 
 use super::*;
 
@@ -16,12 +17,30 @@ pub(super) struct DetailEntry {
     pub(super) _events: Subscription,
 }
 
-/// A node's overview: the M5 node page.
+/// A node's overview, the M5 node page, or a storage pool's: that page in
+/// pool mode.
 pub(super) struct NodeDetailEntry {
     pub(super) server: String,
     pub(super) data: Entity<NodeData>,
     pub(super) view: Entity<NodeDetail>,
     /// A guest clicked in a who list.
+    pub(super) _events: Subscription,
+}
+
+/// A server's overview: its cluster health.
+pub(super) struct ServerHealthEntry {
+    pub(super) server: String,
+    pub(super) data: Entity<HealthData>,
+    pub(super) view: Entity<ServerHealth>,
+    /// A problem or node row clicked.
+    pub(super) _events: Subscription,
+}
+
+/// A node's storage folder page: its pools.
+pub(super) struct StorageGroupEntry {
+    pub(super) server: String,
+    pub(super) view: Entity<StorageGroup>,
+    /// A pool row clicked.
     pub(super) _events: Subscription,
 }
 
@@ -71,7 +90,34 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> NodeDetailEntry {
         let servers = self.servers.clone();
-        let data = cx.new(|cx| NodeData::new(servers.clone(), server.clone(), node, cx));
+        let data = cx.new(|cx| NodeData::new(servers, server.clone(), node, cx));
+        self.node_page(server, data, window, cx)
+    }
+
+    /// Storage pool `storage` on node `node`'s page, hidden (the visibility
+    /// sync shows it).
+    pub(super) fn new_storage_overview(
+        &mut self,
+        server: String,
+        node: String,
+        storage: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> NodeDetailEntry {
+        let servers = self.servers.clone();
+        let data = cx.new(|cx| NodeData::new_pool(servers, server.clone(), node, storage, cx));
+        self.node_page(server, data, window, cx)
+    }
+
+    /// The node page drawing `data`, its who-list clicks handled.
+    fn node_page(
+        &mut self,
+        server: String,
+        data: Entity<NodeData>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> NodeDetailEntry {
+        let servers = self.servers.clone();
         let view = cx.new(|cx| NodeDetail::new(servers, data.clone(), cx));
         let events = cx.subscribe_in(&view, window, Self::on_node_detail_event);
         NodeDetailEntry {
@@ -82,8 +128,96 @@ impl Workspace {
         }
     }
 
-    /// A guest clicked in a node's who list: its row is selected (its node
-    /// opened in the tree) and its overview shown.
+    /// Server `server`'s health page, hidden (the visibility sync shows it).
+    pub(super) fn new_server_overview(
+        &mut self,
+        server: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ServerHealthEntry {
+        let servers = self.servers.clone();
+        let data = cx.new(|cx| HealthData::new(servers.clone(), server.clone(), cx));
+        let view = cx.new(|cx| ServerHealth::new(servers, data.clone(), cx));
+        let events = cx.subscribe_in(&view, window, Self::on_server_health_event);
+        ServerHealthEntry {
+            server,
+            data,
+            view,
+            _events: events,
+        }
+    }
+
+    /// Node `node`'s storage folder page.
+    pub(super) fn new_storage_group_overview(
+        &mut self,
+        server: String,
+        node: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> StorageGroupEntry {
+        let servers = self.servers.clone();
+        let view = cx.new(|cx| StorageGroup::new(servers, server.clone(), node, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_storage_group_event);
+        StorageGroupEntry {
+            server,
+            view,
+            _events: events,
+        }
+    }
+
+    /// A pool row clicked on a storage folder page: its row is selected, if
+    /// it exists; otherwise nothing.
+    pub(super) fn on_storage_group_event(
+        &mut self,
+        view: &Entity<StorageGroup>,
+        event: &StorageGroupEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self
+            .overviews
+            .groups()
+            .find(|d| d.view == *view)
+            .map(|d| d.server.clone())
+        else {
+            return;
+        };
+        match event {
+            StorageGroupEvent::Open(key) if key.server() == server => {
+                self.select_existing(key.clone(), window, cx)
+            }
+            StorageGroupEvent::Open(_) => {}
+        }
+    }
+
+    /// A problem or node row clicked on a server's health page: its row is
+    /// selected (the tree opened to it) and its overview shown; nothing if
+    /// the row doesn't exist.
+    pub(super) fn on_server_health_event(
+        &mut self,
+        view: &Entity<ServerHealth>,
+        event: &ServerHealthEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self
+            .overviews
+            .servers()
+            .find(|d| d.view == *view)
+            .map(|d| d.server.clone())
+        else {
+            return;
+        };
+        match event {
+            ServerHealthEvent::Open(key) if key.server() == server => {
+                self.select_existing(key.clone(), window, cx)
+            }
+            ServerHealthEvent::Open(_) => {}
+        }
+    }
+
+    /// A guest clicked in a node's or a pool's who list: its row is
+    /// selected (its node opened in the tree) and its overview shown.
     pub(super) fn on_node_detail_event(
         &mut self,
         view: &Entity<NodeDetail>,

@@ -24,8 +24,9 @@ use std::time::{Duration, Instant, SystemTime};
 use gpui::{AppContext, Context, EventEmitter, Task};
 use proxmox_api::tls::{CertProblem, CertTrust, Fingerprint, ObservedTrust};
 use proxmox_api::{
-    ApiClient, ApiError, ClusterNode, ConfigApplied, ConfigEdit, Endpoint, GuestKind, PowerAction,
-    Resource, Secret, SecretError, SecretStore, TaskStatus, TaskSummary, Upid, Version,
+    ApiClient, ApiError, ClusterNode, ClusterStatus, ConfigApplied, ConfigEdit, Endpoint,
+    GuestKind, PowerAction, Quorum, Resource, Secret, SecretError, SecretStore, TaskStatus,
+    TaskSummary, Upid, Version,
 };
 
 use crate::poll::{PollClock, PollKind};
@@ -310,7 +311,7 @@ impl fmt::Display for ServerError {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PollData {
     Resources(Vec<Resource>),
-    Status(Vec<ClusterNode>),
+    Status(ClusterStatus),
     Tasks(Vec<TaskSummary>),
 }
 
@@ -321,7 +322,7 @@ pub enum Job {
     Poll(Result<PollData, ApiError>),
     /// `Status`: the probe, and only if it succeeded, its handshake record
     /// and `/cluster/status`'s result.
-    Status(Result<(ObservedTrust, Result<Vec<ClusterNode>, ApiError>), ApiError>),
+    Status(Result<(ObservedTrust, Result<ClusterStatus, ApiError>), ApiError>),
 }
 
 /// What applying a job asks of the caller.
@@ -344,6 +345,8 @@ pub struct ServerState {
     pub client: Option<ApiClient>,
     pub resources: Vec<Resource>,
     pub nodes: Vec<ClusterNode>,
+    /// From `/cluster/status`; `None` when standalone or not yet answered.
+    pub quorum: Option<Quorum>,
     pub tasks: Vec<TaskSummary>,
     /// When a poll last succeeded. Not a `Changed` trigger on its own.
     pub last_ok: Option<SystemTime>,
@@ -367,6 +370,11 @@ pub struct ServerState {
     /// so a reader can tell a list fetched after some moment from one
     /// fetched before.
     resources_seq: u64,
+    /// Successful answers per poll kind (changed or not). Never reset.
+    answered: HashMap<PollKind, u64>,
+    /// `answered` when the last (re)connect or endpoint change began: see
+    /// [`answered_since_connect`](Self::answered_since_connect).
+    answered_at_connect: HashMap<PollKind, u64>,
     /// Tasks Xorp started here, oldest first.
     pub tracked: Vec<TrackedTask>,
     /// Fetched (or loading) logs, by UPID: failed tracked tasks', and those
@@ -404,6 +412,7 @@ impl ServerState {
             client: None,
             resources: Vec::new(),
             nodes: Vec::new(),
+            quorum: None,
             tasks: Vec::new(),
             last_ok: None,
             stale: false,
@@ -414,6 +423,8 @@ impl ServerState {
             endpoint_gen: 0,
             resources_started: None,
             resources_seq: 0,
+            answered: HashMap::new(),
+            answered_at_connect: HashMap::new(),
             tracked: Vec::new(),
             logs: HashMap::new(),
             log_queue: Vec::new(),
@@ -467,12 +478,31 @@ impl ServerState {
         self.resources_seq
     }
 
+    /// How many successful answers of `kind` have been taken so far. Never
+    /// reset, like [`resources_seq`](Self::resources_seq).
+    pub fn answered(&self, kind: PollKind) -> u64 {
+        self.answered.get(&kind).copied().unwrap_or(0)
+    }
+
+    /// Whether `kind` has answered at least once since the last (re)connect
+    /// or endpoint change began.
+    pub fn answered_since_connect(&self, kind: PollKind) -> bool {
+        self.answered(kind) > self.answered_at_connect.get(&kind).copied().unwrap_or(0)
+    }
+
+    /// From now on, [`answered_since_connect`](Self::answered_since_connect)
+    /// waits for a fresh answer of each kind.
+    fn mark_answered_baseline(&mut self) {
+        self.answered_at_connect = self.answered.clone();
+    }
+
     /// Starts a (re)connect: drops the client and in-flight requests, shuts
     /// the clock until the next successful probe and clears errors. Returns
     /// the generation the connect's result must carry.
     fn begin_connect(&mut self, now: Instant) -> u64 {
         self.connect_gen += 1;
         self.connecting = true;
+        self.mark_answered_baseline();
         self.requests.clear();
         self.task_requests.clear();
         self.resources_started = None;
@@ -550,6 +580,7 @@ impl ServerState {
     /// left to finish; their answers are dropped ([`Self::apply_power`]).
     fn reset_for_endpoint(&mut self) {
         self.endpoint_gen += 1;
+        self.mark_answered_baseline();
         self.pending.clear();
         self.pending_marks.clear();
         self.tracked.clear();
@@ -885,12 +916,17 @@ impl ServerState {
         let before = (self.error_message(), self.stale);
         match result {
             Ok(data) => {
+                *self.answered.entry(kind).or_insert(0) += 1;
                 outcome.changed = match data {
                     PollData::Resources(v) => {
                         self.resources_seq += 1;
                         replace(&mut self.resources, v)
                     }
-                    PollData::Status(v) => replace(&mut self.nodes, v),
+                    PollData::Status(v) => {
+                        let nodes = replace(&mut self.nodes, v.nodes);
+                        let quorum = replace(&mut self.quorum, v.quorum);
+                        nodes | quorum
+                    }
                     PollData::Tasks(v) => {
                         let changed = replace(&mut self.tasks, v);
                         self.prune_logs();
@@ -1151,6 +1187,7 @@ impl Servers {
             state.resources.clear();
             state.nodes.clear();
             state.tasks.clear();
+            state.quorum = None;
             state.last_ok = None;
             state.reset_for_endpoint();
         }
@@ -1557,6 +1594,7 @@ impl Servers {
         if let Some(state) = self.state_mut(id) {
             state.resources = resources;
             state.resources_seq += 1;
+            *state.answered.entry(PollKind::Resources).or_insert(0) += 1;
             cx.notify();
         }
     }
@@ -1571,6 +1609,7 @@ impl Servers {
     ) {
         if let Some(state) = self.state_mut(id) {
             state.tasks = tasks;
+            *state.answered.entry(PollKind::Tasks).or_insert(0) += 1;
             cx.emit(ServersEvent::Changed(id.to_owned()));
             cx.notify();
         }
@@ -1586,9 +1625,40 @@ impl Servers {
     ) {
         if let Some(state) = self.state_mut(id) {
             state.nodes = nodes;
+            *state.answered.entry(PollKind::Status).or_insert(0) += 1;
             cx.emit(ServersEvent::Changed(id.to_owned()));
             cx.notify();
         }
+    }
+
+    /// Tests: stores `quorum` as server `id`'s last `/cluster/status` quorum.
+    #[cfg(test)]
+    pub(crate) fn set_quorum_for_test(
+        &mut self,
+        id: &str,
+        quorum: Option<Quorum>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(state) = self.state_mut(id) {
+            state.quorum = quorum;
+            *state.answered.entry(PollKind::Status).or_insert(0) += 1;
+            cx.emit(ServersEvent::Changed(id.to_owned()));
+            cx.notify();
+        }
+    }
+
+    /// Tests: server `id` now points elsewhere, as an edit would, without
+    /// the `Reset` event.
+    #[cfg(test)]
+    pub(crate) fn bump_endpoint_gen_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.edit_state_for_test(
+            id,
+            |state| {
+                state.endpoint_gen += 1;
+                state.mark_answered_baseline();
+            },
+            cx,
+        );
     }
 
     /// Tests: emits `event` as if the registry had.
@@ -2090,7 +2160,38 @@ mod tests {
     }
 
     fn ok_status(observed: ObservedTrust, nodes: Vec<ClusterNode>) -> Job {
-        Job::Status(Ok((observed, Ok(nodes))))
+        Job::Status(Ok((
+            observed,
+            Ok(ClusterStatus {
+                nodes,
+                quorum: None,
+            }),
+        )))
+    }
+
+    #[test]
+    fn answered_counts_each_kind() {
+        let mut s = ServerState::new(config("a"), Instant::now());
+        assert_eq!(s.answered(PollKind::Status), 0);
+        apply(
+            &mut s,
+            PollKind::Status,
+            ok_status(ObservedTrust::default(), vec![node("pve1", None, true)]),
+        );
+        assert_eq!(s.answered(PollKind::Status), 1);
+        assert_eq!(s.answered(PollKind::Resources), 0);
+        assert_eq!(s.answered(PollKind::Tasks), 0);
+        apply(&mut s, PollKind::Status, Job::Status(Err(timeout())));
+        apply(&mut s, PollKind::Resources, Job::Poll(Err(timeout())));
+        assert_eq!(s.answered(PollKind::Status), 1);
+        assert_eq!(s.answered(PollKind::Resources), 0);
+        apply(
+            &mut s,
+            PollKind::Tasks,
+            Job::Poll(Ok(PollData::Tasks(Vec::new()))),
+        );
+        assert_eq!(s.answered(PollKind::Tasks), 1);
+        assert_eq!(s.answered(PollKind::Status), 1);
     }
 
     fn message(s: &ServerState) -> Option<String> {
@@ -3122,6 +3223,65 @@ mod tests {
             assert!(state.pending.is_empty() && state.tracked.is_empty());
             assert_eq!(state.endpoint_gen, 1);
         });
+    }
+
+    /// An edit that points the server elsewhere drops the old cluster's
+    /// quorum; a label edit keeps it.
+    #[test]
+    fn update_clears_quorum_on_an_endpoint_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.upsert_server(config("x"));
+        settings.save(&path).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        // No secret: it never connects.
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let servers = cx.new(|cx| Servers::new(Some(path), store, cx));
+        cx.run_until_parked();
+        let lost = Quorum {
+            nodes: 3,
+            quorate: false,
+        };
+        servers.update(&mut cx, |s, cx| s.set_quorum_for_test("x", Some(lost), cx));
+        let quorum = |cx: &mut gpui::TestAppContext| {
+            servers.read_with(cx, |s, _| s.state("x").unwrap().quorum)
+        };
+
+        let mut relabelled = config("x");
+        relabelled.label = "Lab 2".into();
+        servers.update(&mut cx, |s, cx| s.update(relabelled, None, cx));
+        cx.run_until_parked();
+        assert_eq!(quorum(&mut cx), Some(lost));
+
+        let mut moved = config("x");
+        moved.host = "pve2.lan".into();
+        servers.update(&mut cx, |s, cx| s.update(moved, None, cx));
+        cx.run_until_parked();
+        assert_eq!(quorum(&mut cx), None);
+    }
+
+    /// `answered_since_connect` counts only answers after the last
+    /// (re)connect or endpoint change began.
+    #[test]
+    fn answered_since_connect_resets_on_connect_and_endpoint_change() {
+        let mut s = ServerState::new(config("a"), Instant::now());
+        let tasks = || Job::Poll(Ok(PollData::Tasks(Vec::new())));
+        assert!(!s.answered_since_connect(PollKind::Tasks));
+        apply(&mut s, PollKind::Tasks, tasks());
+        assert!(s.answered_since_connect(PollKind::Tasks));
+        assert!(!s.answered_since_connect(PollKind::Status));
+
+        s.begin_connect(Instant::now());
+        assert!(!s.answered_since_connect(PollKind::Tasks));
+        apply(&mut s, PollKind::Tasks, tasks());
+        assert!(s.answered_since_connect(PollKind::Tasks));
+
+        s.reset_for_endpoint();
+        assert!(!s.answered_since_connect(PollKind::Tasks));
+        apply(&mut s, PollKind::Tasks, tasks());
+        assert!(s.answered_since_connect(PollKind::Tasks));
+        assert_eq!(s.answered(PollKind::Tasks), 3, "never reset");
     }
 
     #[test]

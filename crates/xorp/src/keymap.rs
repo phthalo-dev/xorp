@@ -51,6 +51,8 @@ pub const SNAPSHOT_CONFIRM_CONTEXT: &str = "SnapshotConfirm";
 
 /// Key context of a focused node overview.
 pub const NODE_DETAIL_CONTEXT: &str = "NodeDetail";
+/// Key context of a focused server overview (its cluster health).
+pub const SERVER_HEALTH_CONTEXT: &str = "ServerHealth";
 /// Key context of anything with a chart range switch (the node overview,
 /// a guest overview's Charts section): `1`…`5` pick the range.
 pub const CHART_RANGE_CONTEXT: &str = "ChartRange";
@@ -115,13 +117,7 @@ actions!(tasks_panel, [TasksUp, TasksDown, TasksEnter, TasksEscape]);
 
 actions!(
     guest_detail,
-    [
-        DetailSummary,
-        DetailConfig,
-        DetailSnapshots,
-        DetailCharts,
-        DetailRefresh
-    ]
+    [DetailSummary, DetailConfig, DetailSnapshots, DetailCharts]
 );
 
 actions!(
@@ -129,7 +125,8 @@ actions!(
     [RangeHour, RangeDay, RangeWeek, RangeMonth, RangeYear]
 );
 
-actions!(node_detail, [NodeDetailRefresh]);
+// ⌘⇧R in any overview (guest, node, server): its data again, at once.
+actions!(overview, [Refresh]);
 
 actions!(
     sidebar,
@@ -218,6 +215,7 @@ pub fn bind_keys(cx: &mut App) {
     let config = Some(GUEST_CONFIG_CONTEXT);
     let snapshot_confirm = Some(SNAPSHOT_CONFIRM_CONTEXT);
     let node_detail = Some(NODE_DETAIL_CONTEXT);
+    let server_health = Some(SERVER_HEALTH_CONTEXT);
     let range = Some(CHART_RANGE_PREDICATE);
     cx.bind_keys([
         KeyBinding::new("cmd-q", Quit, None),
@@ -284,9 +282,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-2", DetailConfig, detail),
         KeyBinding::new("alt-3", DetailSnapshots, detail),
         KeyBinding::new("alt-4", DetailCharts, detail),
-        KeyBinding::new("cmd-shift-r", DetailRefresh, detail),
-        // A node overview's refresh, and any chart range switch's keys.
-        KeyBinding::new("cmd-shift-r", NodeDetailRefresh, node_detail),
+        // Any overview's refresh, and any chart range switch's keys.
+        KeyBinding::new("cmd-shift-r", Refresh, detail),
+        KeyBinding::new("cmd-shift-r", Refresh, node_detail),
+        KeyBinding::new("cmd-shift-r", Refresh, server_health),
         KeyBinding::new("1", RangeHour, range),
         KeyBinding::new("2", RangeDay, range),
         KeyBinding::new("3", RangeWeek, range),
@@ -426,6 +425,28 @@ mod tests {
         );
         assert_eq!(bound("ctrl-`", &ws), vec!["workspace::FocusTerminal"]);
         assert_eq!(bound("cmd-1", &ws), vec!["workspace::SelectTab1"]);
+    }
+
+    /// ⌘⇧R is the one shared refresh in each overview's context, and
+    /// nothing outside them.
+    #[test]
+    fn cmd_shift_r_refreshes_in_each_overview() {
+        for context in [
+            GUEST_DETAIL_CONTEXT,
+            NODE_DETAIL_CONTEXT,
+            SERVER_HEALTH_CONTEXT,
+        ] {
+            let stack = [WORKSPACE_CONTEXT, CENTRE_CONTEXT, context];
+            assert_eq!(
+                bound("cmd-shift-r", &stack),
+                vec!["overview::Refresh"],
+                "{context}"
+            );
+        }
+        assert_eq!(
+            bound("cmd-shift-r", &[WORKSPACE_CONTEXT, CENTRE_CONTEXT]),
+            Vec::<&str>::new()
+        );
     }
 
     /// The range keys match in a chart range context, not with a text

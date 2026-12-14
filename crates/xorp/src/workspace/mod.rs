@@ -41,8 +41,9 @@
 //! The centre ([`overview`]) is the overview of the row selected in
 //! Resources: a click or an arrow shows it at once, focus staying in
 //! Resources. A guest row shows its detail view ([`GuestDetail`]), a node
-//! row its node page ([`NodeDetail`]), a server or storage row a
-//! placeholder ("Overview coming soon"). Overviews are made on first
+//! row its node page ([`NodeDetail`]), a server row its cluster health
+//! ([`ServerHealth`]), a storage pool row the node page in pool mode, a node's
+//! Storage folder its pools ([`StorageGroup`]). Overviews are made on first
 //! selection and cached while the app runs, so a guest's section and
 //! unsaved Config edits, and a node's chart range, survive selecting
 //! another row (nothing is sent). A removed server's overviews are
@@ -52,7 +53,9 @@
 //! first server's row is; the selection is saved in the layout and restored
 //! once its row exists. ⌘I (or a row menu's Open details) selects the row
 //! and focuses its overview; a guest clicked in a node's who list selects
-//! its row (opening its node). With no server but
+//! its row (opening its node), and a problem or node clicked on a
+//! server's page selects its row if it exists. ⌘⇧R refreshes the focused
+//! overview. With no server but
 //! a session open, the centre offers Add server…. The centre has no tabs,
 //! and ⌘W never closes or hides an overview.
 //!
@@ -152,6 +155,8 @@ use crate::guest_addr::{
 use crate::guest_detail::summary::why_line;
 use crate::guest_detail::view::detail_label;
 use crate::guest_detail::{DetailData, GuestDetail, GuestDetailEvent};
+use crate::health::data::HealthData;
+use crate::health::view::{ServerHealth, ServerHealthEvent};
 use crate::host_key_prompt::{HostKeyPrompt, PromptEvent};
 use crate::keymap::{
     AddServer as AddServerAction, CENTRE_CONTEXT, CancelConnect, ClosePane, ContainerShell,
@@ -172,6 +177,7 @@ use crate::session::SshEnv;
 use crate::settings::{self, ServerConfig};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::ssh_address_form::{SshAddressEvent, SshAddressForm};
+use crate::storage_group::{StorageGroup, StorageGroupEvent};
 use crate::tab_bar::{
     NodeTabs, TAB_BAR_HEIGHT, TabKey, TabView, render_tab_bar, retarget, select_tab, step_tab,
     tab_order, without_node,
@@ -203,7 +209,7 @@ use docks::{DockDrag, PanelMenuState};
 use guests::GuestFetch;
 use overview::Overviews;
 #[cfg(test)]
-use overview::{NO_SERVER_TEXT, SELECTION_SAVE_DELAY};
+use overview::{NO_SERVER_TEXT, Overview, SELECTION_SAVE_DELAY};
 use server_admin::RetrustPrompt;
 use terminal::{DividerDrag, NodeEntry, PickerState, SessionMenuState};
 
@@ -528,7 +534,7 @@ impl Workspace {
                 ws.focus_active(true, window, cx);
             }),
             // Likewise a bare spot of the centre, while the shown overview
-            // has a focus of its own (a placeholder's is the centre's).
+            // has a focus of its own (the centre's own is the no-server page's).
             cx.on_focus(&centre_focus, window, |ws, window, cx| {
                 ws.zone = Zone::Centre;
                 if ws.centre_target(cx) != ws.centre_focus {

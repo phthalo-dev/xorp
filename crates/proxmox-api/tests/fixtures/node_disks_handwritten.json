@@ -1,0 +1,5 @@
+{"data":[
+{"devpath":"/dev/sda","model":"Samsung SSD 860","health":"PASSED","size":500107862016,"type":"ssd","serial":"S3Z9NB0K"},
+{"devpath":"/dev/sdb","model":"WDC WD40EFRX","health":"FAILED","size":4000787030016,"type":"hdd","serial":"WD-1234"},
+{"devpath":"/dev/nvme0n1","health":"UNKNOWN","size":1000204886016,"type":"nvme"}
+]}

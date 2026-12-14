@@ -1,0 +1,4 @@
+{"data":[
+{"name":"rpool","health":"ONLINE","size":107374182400,"alloc":21474836480,"free":85899345920,"frag":3,"dedup":1.0},
+{"name":"tank","health":"DEGRADED","size":4000787030016,"alloc":1000000000000,"free":3000787030016,"frag":12,"dedup":1.0}
+]}

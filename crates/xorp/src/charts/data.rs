@@ -310,12 +310,12 @@ fn store_rows<K: Eq + Hash>(
 }
 
 /// The server isn't up to date: what is shown may be old.
-fn state_stale(state: Option<&ServerState>) -> bool {
+pub(crate) fn state_stale(state: Option<&ServerState>) -> bool {
     state.is_none_or(|s| s.halted() || s.stale || s.error().is_some())
 }
 
 /// The server's endpoint generation now (`None`: removed).
-fn endpoint_gen(servers: &Entity<Servers>, server: &str, cx: &gpui::App) -> Option<u64> {
+pub(crate) fn endpoint_gen(servers: &Entity<Servers>, server: &str, cx: &gpui::App) -> Option<u64> {
     servers.read(cx).state(server).map(|s| s.endpoint_gen())
 }
 
@@ -329,7 +329,10 @@ fn resources_seq(servers: &Entity<Servers>, server: &str, cx: &gpui::App) -> u64
 
 /// The 1 s timer of a visible overview, calling `tick` until the entity is
 /// dropped (or the timer is).
-fn tick_timer<T: 'static>(cx: &mut Context<T>, tick: fn(&mut T, &mut Context<T>)) -> Task<()> {
+pub(crate) fn tick_timer<T: 'static>(
+    cx: &mut Context<T>,
+    tick: fn(&mut T, &mut Context<T>),
+) -> Task<()> {
     cx.spawn(async move |this, cx| {
         loop {
             cx.background_executor().timer(TICK).await;
@@ -398,8 +401,12 @@ pub struct NodeData {
     /// Read the selected range's with [`rows`](Self::rows).
     pub cache: HashMap<HistoryKey, CachedRows>,
     /// The active pools on this node (status `available` in the server's
-    /// resources), sorted. Each is a [`HistorySource::Storage`].
+    /// resources), sorted. Each is a [`HistorySource::Storage`]. In pool
+    /// mode, just that pool while it is active.
     pub storages: Vec<String>,
+    /// Pool mode ([`Self::new_pool`]): the one pool shown, and no node
+    /// series.
+    pub pool: Option<String>,
     /// Each active pool's content (or its error text), loaded with its
     /// series.
     pub volumes: HashMap<String, Result<Vec<StorageVolume>, String>>,
@@ -442,6 +449,29 @@ impl NodeData {
         node: String,
         cx: &mut Context<Self>,
     ) -> NodeData {
+        Self::with_pool(servers, server, node, None, cx)
+    }
+
+    /// Storage pool `storage` on node `node` of server `server`: only its
+    /// series and content, never the node's. Hidden: nothing is fetched
+    /// until shown.
+    pub fn new_pool(
+        servers: Entity<Servers>,
+        server: String,
+        node: String,
+        storage: String,
+        cx: &mut Context<Self>,
+    ) -> NodeData {
+        Self::with_pool(servers, server, node, Some(storage), cx)
+    }
+
+    fn with_pool(
+        servers: Entity<Servers>,
+        server: String,
+        node: String,
+        pool: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> NodeData {
         let sub = cx.subscribe(&servers, |this, _, event, cx| this.on_servers(event, cx));
         let seq = resources_seq(&servers, &server, cx);
         let mut data = NodeData {
@@ -450,6 +480,7 @@ impl NodeData {
             range: Timeframe::Day,
             cache: HashMap::new(),
             storages: Vec::new(),
+            pool,
             volumes: HashMap::new(),
             net: (None, None),
             visible: false,
@@ -458,13 +489,14 @@ impl NodeData {
             servers,
             opened_seq: seq,
             net_seq: seq,
-            clock: HistoryClock::new(vec![HistorySource::Node]),
+            clock: HistoryClock::new(Vec::new()),
             requests: HashMap::new(),
             timer: None,
             _servers_sub: sub,
             #[cfg(test)]
             refreshes: 0,
         };
+        data.clock = HistoryClock::new(data.sources());
         data.sync(cx);
         data
     }
@@ -513,9 +545,13 @@ impl NodeData {
         self.refreshes
     }
 
-    /// The sources this overview draws: the node, then each active pool.
+    /// The sources this overview draws: the node (not in pool mode), then
+    /// each active pool.
     pub fn sources(&self) -> Vec<HistorySource> {
-        std::iter::once(HistorySource::Node)
+        self.pool
+            .is_none()
+            .then_some(HistorySource::Node)
+            .into_iter()
             .chain(self.storages.iter().cloned().map(HistorySource::Storage))
             .collect()
     }
@@ -643,7 +679,11 @@ impl NodeData {
                 // Only a list fetched since the overview opened says so.
                 self.gone = true;
             }
-            storages = Some(active_storages(&state.resources, &self.node));
+            let mut active = active_storages(&state.resources, &self.node);
+            if let Some(pool) = &self.pool {
+                active.retain(|s| s == pool);
+            }
+            storages = Some(active);
         }
         let mut changed = before != (self.stale, self.gone);
         if let Some(storages) = storages
@@ -1512,6 +1552,45 @@ mod tests {
         settle(&tab, &mut cx);
         assert_eq!(env.count(0, "/storage/local/rrddata"), 2);
         assert_eq!(env.count(0, "/storage/local/content"), 2);
+        env.stop(&mut cx);
+    }
+
+    /// A pool page fetches its pool's series and content, never the node's
+    /// series nor another pool's; an unavailable pool fetches nothing.
+    #[test]
+    fn pool_mode_fetches_only_its_pool() {
+        let mut cx = TestAppContext::single();
+        let env = env(&mut cx);
+        let pool = |storage: &str, cx: &mut TestAppContext| {
+            let servers = env.servers.clone();
+            let storage = storage.to_owned();
+            cx.new(|cx| NodeData::new_pool(servers, "s1".into(), "pve1".into(), storage, cx))
+        };
+        let tab = pool("local", &mut cx);
+        tab.read_with(&cx, |d, _| {
+            assert_eq!(d.pool.as_deref(), Some("local"));
+            assert_eq!(d.storages, vec!["local".to_owned()]);
+            assert_eq!(d.sources(), vec![local()]);
+        });
+        tab.update(&mut cx, |d, cx| d.set_visible(true, cx));
+        settle(&tab, &mut cx);
+        advance(&tab, 301, &mut cx);
+        assert_eq!(env.count(0, "/nodes/pve1/storage/local/rrddata"), 2);
+        assert_eq!(env.count(0, "/nodes/pve1/storage/local/content"), 2);
+        assert_eq!(env.count(0, "/nodes/pve1/rrddata"), 0, "no node series");
+        assert_eq!(env.count(0, "rrddata"), 2, "nothing else");
+        tab.update(&mut cx, |d, cx| d.set_visible(false, cx));
+
+        let off = pool("off", &mut cx);
+        off.read_with(&cx, |d, _| {
+            assert!(d.storages.is_empty(), "unavailable");
+            assert!(d.sources().is_empty());
+        });
+        let mark = env.mark();
+        off.update(&mut cx, |d, cx| d.set_visible(true, cx));
+        advance(&off, 60, &mut cx);
+        assert_eq!(env.count(mark, "rrddata"), 0);
+        assert_eq!(env.count(mark, "/content"), 0);
         env.stop(&mut cx);
     }
 

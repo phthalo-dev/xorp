@@ -36,7 +36,7 @@ pub struct TextInput {
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
     text_color: Hsla,
-    placeholder_color: Hsla,
+    hint_color: Hsla,
     cursor_color: Hsla,
     selection_color: Hsla,
 }
@@ -66,7 +66,7 @@ impl TextInput {
             last_bounds: None,
             is_selecting: false,
             text_color,
-            placeholder_color: text_color.opacity(0.4),
+            hint_color: text_color.opacity(0.4),
             cursor_color: accent,
             selection_color: accent.opacity(0.35),
         }
@@ -515,7 +515,7 @@ impl Element for TextElement {
         let input = self.input.read(cx);
         let style = window.text_style();
         let (text, color): (SharedString, Hsla) = if input.content.is_empty() {
-            (input.placeholder.clone(), input.placeholder_color)
+            (input.placeholder.clone(), input.hint_color)
         } else {
             (input.display_text().into(), input.text_color)
         };

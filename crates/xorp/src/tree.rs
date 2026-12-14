@@ -610,6 +610,7 @@ mod tests {
             maxcpu: Some(8),
             mem: Some(3 * (1 << 30)),
             maxmem: Some(16 * (1 << 30)),
+            uptime: None,
         }
     }
 
