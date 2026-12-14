@@ -31,7 +31,8 @@ use crate::keymap::{ADD_SERVER_CONTEXT, CancelServer, FocusNext, FocusPrev, Subm
 use crate::servers::{self, Servers};
 use crate::settings::{ServerConfig, new_server_id};
 use crate::text_input::TextInput;
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
+use crate::theme::resolve::ThemeColors;
 use crate::tree_shell::host_key;
 
 /// How to make an API token, and the least it needs.
@@ -285,7 +286,6 @@ impl AddServer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme = TerminalTheme::from_theme(cx.theme());
         let secret_hint = if editing.is_some() {
             "Leave blank to keep the current secret"
         } else {
@@ -299,10 +299,7 @@ impl AddServer {
             "Name (optional): defaults to the host",
         ];
         let inputs: [Entity<TextInput>; 5] = std::array::from_fn(|i| {
-            cx.new(|cx| {
-                TextInput::new(placeholders[i], theme.foreground, theme.cursor, cx)
-                    .masked(i == SECRET)
-            })
+            cx.new(|cx| TextInput::new(placeholders[i], cx).masked(i == SECRET))
         });
         let (port, values) = match &editing {
             Some(c) => (
@@ -646,7 +643,7 @@ impl AddServer {
         }
     }
 
-    fn field(&self, label: &'static str, i: usize, theme: &TerminalTheme) -> gpui::Div {
+    fn field(&self, label: &'static str, i: usize, c: &ThemeColors) -> gpui::Div {
         div()
             .flex()
             .flex_col()
@@ -654,7 +651,7 @@ impl AddServer {
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(theme.ansi[8])
+                    .text_color(c.text_muted)
                     .child(label),
             )
             .child(
@@ -663,8 +660,8 @@ impl AddServer {
                     .py(px(6.))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(theme.selection)
-                    .bg(theme.ansi[0].opacity(0.5))
+                    .border_color(c.border)
+                    .bg(c.element_background)
                     .child(self.inputs[i].clone()),
             )
     }
@@ -678,8 +675,8 @@ impl Focusable for AddServer {
 
 impl Render for AddServer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let c = &cx.theme().colors;
+        let muted = c.text_muted;
 
         let status = match &self.state {
             State::Connecting { host, frame, .. } => Some(div().child(format!(
@@ -688,7 +685,7 @@ impl Render for AddServer {
             ))),
             State::Error(message) => Some(
                 div()
-                    .text_color(theme.ansi[1])
+                    .text_color(c.error.color)
                     .text_size(px(13.))
                     .children(message.lines().map(|l| div().child(l.to_owned()))),
             ),
@@ -715,11 +712,11 @@ impl Render for AddServer {
                 .rounded(px(4.))
                 .border_2()
                 .border_color(if focused {
-                    theme.cursor
+                    c.border_focused
                 } else {
                     gpui::transparent_black()
                 })
-                .text_color(theme.ansi[12])
+                .text_color(c.text_accent)
                 .cursor_pointer()
                 .hover(|s| s.underline())
                 .child("SSH only…")
@@ -730,8 +727,8 @@ impl Render for AddServer {
             "Cancel".into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
-            theme.selection,
-            &theme,
+            c.element_background,
+            c,
         )
         .on_click(cx.listener(|view, _, window, cx| view.cancel(window, cx)));
         let submit = button(
@@ -739,8 +736,8 @@ impl Render for AddServer {
             submit_label.into(),
             &self.submit_focus,
             self.submit_focus.is_focused(window),
-            theme.ansi[4].opacity(0.45),
-            &theme,
+            c.info.background,
+            c,
         )
         .on_click(cx.listener(|view, _, window, cx| view.submit(window, cx)));
 
@@ -765,12 +762,12 @@ impl Render for AddServer {
                 div()
                     .flex()
                     .gap(px(10.))
-                    .child(self.field("Host", HOST, &theme).flex_1())
-                    .child(self.field("Port", PORT, &theme).w(px(90.))),
+                    .child(self.field("Host", HOST, c).flex_1())
+                    .child(self.field("Port", PORT, c).w(px(90.))),
             )
-            .child(self.field("API token ID", TOKEN, &theme))
-            .child(self.field("API token secret", SECRET, &theme))
-            .child(self.field("Name", NAME, &theme))
+            .child(self.field("API token ID", TOKEN, c))
+            .child(self.field("API token secret", SECRET, c))
+            .child(self.field("Name", NAME, c))
             .child(
                 div()
                     .text_size(px(12.))
@@ -805,8 +802,8 @@ impl Render for AddServer {
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(c.surface_background)
+            .text_color(c.text)
             .text_size(px(14.))
             .child(form)
             .when_some(prompt, |d, prompt| d.child(prompt))

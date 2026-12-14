@@ -18,7 +18,7 @@ use proxmox_api::{GuestInterface, GuestKind};
 use super::view::{GuestDetail, GuestDetailEvent};
 use crate::guest_addr::{AddrFailure, AddrSource, AddrState, GuestAddr, config_addrs, ranked};
 use crate::sidebar::Tooltip;
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
 use crate::tree_shell::START_GUEST_FIRST;
 
 pub const NO_AGENT_TEXT: &str =
@@ -194,8 +194,9 @@ pub fn ssh_disabled_reason(running: bool) -> Option<&'static str> {
 impl GuestDetail {
     /// The Summary section.
     pub(super) fn summary_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         let data = self.data.read(cx);
         let config = data
             .config
@@ -221,7 +222,7 @@ impl GuestDetail {
         let link = |id: &'static str, text: String| {
             div()
                 .id(id)
-                .text_color(theme.ansi[4])
+                .text_color(c.text_accent)
                 .cursor_pointer()
                 .hover(|s| s.underline())
                 .child(text)
@@ -238,7 +239,7 @@ impl GuestDetail {
                     .px(px(8.))
                     .py(px(3.))
                     .rounded(px(4.))
-                    .bg(theme.selection.opacity(0.4))
+                    .bg(c.element_hover)
                     .child(
                         div()
                             .id(("summary-addr", i))
@@ -257,10 +258,11 @@ impl GuestDetail {
                             .rounded(px(3.))
                             .text_size(px(11.))
                             .border_1()
+                            // Fainter than the SSH button's outline; no role.
                             .border_color(muted.opacity(0.6))
                             .when(running, |d| {
                                 d.cursor_pointer()
-                                    .hover(|s| s.bg(theme.selection))
+                                    .hover(|s| s.bg(c.element_active))
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.emit(GuestDetailEvent::Ssh(Some(ip)))
                                     }))
@@ -296,7 +298,7 @@ impl GuestDetail {
             .child(SSH_BUTTON)
             .when(disabled.is_none(), |d| {
                 d.cursor_pointer()
-                    .bg(theme.selection)
+                    .bg(c.element_background)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(GuestDetailEvent::Ssh(None))))
             })
             .when_some(disabled, |d, reason| {
@@ -315,7 +317,7 @@ impl GuestDetail {
                 .child(PCT_ENTER_BUTTON)
                 .when(disabled.is_none(), |d| {
                     d.cursor_pointer()
-                        .hover(|s| s.bg(theme.selection))
+                        .hover(|s| s.bg(c.ghost_element_hover))
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(GuestDetailEvent::PctEnter)))
                 })
                 .when_some(disabled, |d, reason| {

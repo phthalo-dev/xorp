@@ -53,9 +53,7 @@ impl EventEmitter<ThemePickerEvent> for ThemePicker {}
 impl ThemePicker {
     /// The picker, focused on its filter, highlighting the active theme.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let colors = &cx.theme().colors;
-        let (text, accent) = (colors.text, colors.text_accent);
-        let input = cx.new(|cx| TextInput::new(PLACEHOLDER, text, accent, cx));
+        let input = cx.new(|cx| TextInput::new(PLACEHOLDER, cx));
         let input_changed =
             cx.observe(&input, |picker: &mut Self, _, cx| picker.filter_changed(cx));
         window.focus(&input.focus_handle(cx), cx);

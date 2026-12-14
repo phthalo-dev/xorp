@@ -24,7 +24,7 @@ use crate::keymap::{
 };
 use crate::servers::{ServerState, Servers, retrust_offer};
 use crate::settings::ServerConfig;
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
 use crate::tree::{RowKey, guest_label};
 use crate::tree_shell::GuestInfo;
 
@@ -381,8 +381,8 @@ impl ActionMenu {
     }
 
     fn render_list(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let c = &cx.theme().colors;
+        let muted = c.text_muted;
         let rows = self.items.iter().enumerate().map(|(i, &(item, enabled))| {
             let highlighted = self.highlighted == Some(i);
             div()
@@ -393,10 +393,10 @@ impl ActionMenu {
                 .items_center()
                 .justify_between()
                 .rounded(px(4.))
-                .text_color(if enabled { theme.foreground } else { muted })
-                .when(highlighted, |d| d.bg(theme.selection))
+                .text_color(if enabled { c.text } else { muted })
+                .when(highlighted, |d| d.bg(c.element_selected))
                 .when(enabled && !highlighted, |d| {
-                    d.hover(|s| s.bg(theme.selection.opacity(0.5)))
+                    d.hover(|s| s.bg(c.ghost_element_hover))
                 })
                 .when(enabled, |d| d.cursor_pointer())
                 .child(item.label())
@@ -441,14 +441,14 @@ impl ActionMenu {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let c = &cx.theme().colors;
         let cancel = button(
             "action-menu-cancel",
             "Cancel".into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
-            theme.selection,
-            &theme,
+            c.element_background,
+            c,
         )
         .on_click(cx.listener(|menu, _, _, cx| {
             if menu.confirm.is_some() {
@@ -460,8 +460,8 @@ impl ActionMenu {
             item.label().trim_end_matches('…').to_owned().into(),
             &self.confirm_focus,
             self.confirm_focus.is_focused(window),
-            theme.ansi[1].opacity(0.55),
-            &theme,
+            c.error.background,
+            c,
         )
         .on_click(cx.listener(move |menu, _, _, cx| {
             if menu.confirm.is_some() {
@@ -495,11 +495,11 @@ impl Focusable for ActionMenu {
 
 impl Render for ActionMenu {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
         let body = match self.confirm.clone() {
             Some((item, text)) => self.render_confirm(item, text, window, cx),
             None => self.render_list(cx),
         };
+        let c = &cx.theme().colors;
         div()
             .id("action-menu")
             .key_context(ACTION_MENU_CONTEXT)
@@ -519,10 +519,10 @@ impl Render for ActionMenu {
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .rounded(px(6.))
             .border_1()
-            .border_color(theme.selection)
-            .bg(theme.background)
+            .border_color(c.border)
+            .bg(c.surface_background)
             .shadow_lg()
-            .text_color(theme.foreground)
+            .text_color(c.text)
             .text_size(px(13.))
             .child(body)
     }

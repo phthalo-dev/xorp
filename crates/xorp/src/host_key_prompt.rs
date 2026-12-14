@@ -19,7 +19,8 @@ use xorp_ssh::{HostSpec, SshConnection, SshError};
 
 use crate::keymap::{CancelPrompt, FocusNext, FocusPrev, HOST_KEY_PROMPT_CONTEXT};
 use crate::session::{self, NewHostKey, OpenFailure, SshEnv};
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
+use crate::theme::resolve::ThemeColors;
 
 /// An open prompt for one presented host key. The owner renders `prompt()`
 /// outside its own key context (so no Enter binding of the screen behind can
@@ -319,14 +320,14 @@ fn two_lines(fingerprint: &str) -> String {
     }
 }
 
-/// A dialog button: `fill`, outlined in the cursor color while focused.
+/// A dialog button: `fill`, outlined in `border_focused` while focused.
 pub(crate) fn button(
     id: &'static str,
     label: SharedString,
     focus: &FocusHandle,
     focused: bool,
     fill: Hsla,
-    theme: &TerminalTheme,
+    c: &ThemeColors,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
@@ -335,24 +336,24 @@ pub(crate) fn button(
         .py(px(6.))
         .rounded(px(5.))
         .border_2()
-        .border_color(if focused { theme.cursor } else { fill })
+        .border_color(if focused { c.border_focused } else { fill })
         .bg(fill)
-        .text_color(theme.ansi[15])
+        .text_color(c.text)
         .cursor_pointer()
         .child(label)
 }
 
 impl Render for HostKeyPrompt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let c = &cx.theme().colors;
         let mono = "Menlo";
         let trust = button(
             "trust-host-key",
             self.trust_label.clone(),
             &self.trust_focus,
             self.trust_focus.is_focused(window),
-            theme.ansi[4].opacity(0.45),
-            &theme,
+            c.info.background,
+            c,
         )
         .on_click(cx.listener(|_, _, _, cx| cx.emit(PromptEvent::Trust)));
         let cancel = button(
@@ -360,8 +361,8 @@ impl Render for HostKeyPrompt {
             CANCEL_LABEL.into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
-            theme.selection,
-            &theme,
+            c.element_background,
+            c,
         )
         .on_click(cx.listener(|_, _, _, cx| cx.emit(PromptEvent::Cancel)));
 
@@ -374,6 +375,7 @@ impl Render for HostKeyPrompt {
             .flex()
             .items_center()
             .justify_center()
+            // A scrim that dims the window behind; no role for it.
             .bg(gpui::black().opacity(0.55))
             .occlude()
             .child(
@@ -387,9 +389,9 @@ impl Render for HostKeyPrompt {
                     .p(px(20.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(theme.selection)
-                    .bg(theme.background)
-                    .text_color(theme.foreground)
+                    .border_color(c.border)
+                    .bg(c.surface_background)
+                    .text_color(c.text)
                     .text_size(px(14.))
                     .flex()
                     .flex_col()
@@ -421,7 +423,7 @@ impl Render for HostKeyPrompt {
                         d.child(
                             div()
                                 .text_size(px(12.))
-                                .text_color(theme.ansi[8])
+                                .text_color(c.text_muted)
                                 .child(self.note.clone()),
                         )
                     })

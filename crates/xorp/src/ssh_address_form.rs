@@ -16,7 +16,7 @@ use gpui::{
 use crate::keymap::{CancelAddress, SSH_ADDRESS_CONTEXT, SubmitAddress};
 use crate::settings::validate_guest_address;
 use crate::text_input::TextInput;
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
 
 const PLACEHOLDER: &str = "e.g. 10.0.0.2 or root@pve2.lan";
 const GUEST_ADDRESS_PLACEHOLDER: &str = "e.g. 10.0.0.5 or web.lan:2222";
@@ -114,9 +114,8 @@ impl SshAddressForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme = TerminalTheme::from_theme(cx.theme());
         let placeholder = placeholder.to_owned();
-        let input = cx.new(|cx| TextInput::new(placeholder, theme.foreground, theme.cursor, cx));
+        let input = cx.new(|cx| TextInput::new(placeholder, cx));
         if let Some(current) = current {
             input.update(cx, |input, cx| input.set_text(current, window, cx));
         }
@@ -166,7 +165,7 @@ impl Focusable for SshAddressForm {
 
 impl Render for SshAddressForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let c = &cx.theme().colors;
         let hint = match self.kind {
             FormKind::NodeAddress { .. } => {
                 "Enter saves, Esc cancels. Empty uses the cluster's address."
@@ -184,8 +183,8 @@ impl Render for SshAddressForm {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(c.surface_background)
+            .text_color(c.text)
             .text_size(px(14.))
             .child(
                 div()
@@ -198,18 +197,18 @@ impl Render for SshAddressForm {
                     .py(px(8.))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(theme.selection)
-                    .bg(theme.ansi[0].opacity(0.5))
+                    .border_color(c.border)
+                    .bg(c.element_background)
                     .child(self.input.clone()),
             )
             .children(
                 self.error
-                    .map(|e| div().text_size(px(12.)).text_color(theme.ansi[1]).child(e)),
+                    .map(|e| div().text_size(px(12.)).text_color(c.error.color).child(e)),
             )
             .child(
                 div()
                     .text_size(px(12.))
-                    .text_color(theme.ansi[8])
+                    .text_color(c.text_muted)
                     .child(hint),
             )
     }

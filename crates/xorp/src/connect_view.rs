@@ -18,7 +18,7 @@ use crate::keymap::{CONNECT_CONTEXT, CancelConnect, Submit};
 use crate::session::{self, OpenFailure, SshEnv, error_message};
 use crate::settings::Settings;
 use crate::text_input::TextInput;
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
 
 const PLACEHOLDER: &str = "Host: e.g. pve1 or root@10.0.0.5";
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -70,8 +70,7 @@ impl ConnectView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let input = cx.new(|cx| TextInput::new(PLACEHOLDER, theme.foreground, theme.cursor, cx));
+        let input = cx.new(|cx| TextInput::new(PLACEHOLDER, cx));
         window.focus(&input.focus_handle(cx), cx);
         let settings = settings_path
             .as_deref()
@@ -308,19 +307,18 @@ impl Focusable for ConnectView {
 
 impl Render for ConnectView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
 
         let status = match &self.state {
-            State::Connecting { host, frame, .. } => {
-                Some(div().text_color(theme.foreground).child(format!(
-                    "{} Connecting to {host}…",
-                    SPINNER[frame % SPINNER.len()]
-                )))
-            }
+            State::Connecting { host, frame, .. } => Some(div().text_color(c.text).child(format!(
+                "{} Connecting to {host}…",
+                SPINNER[frame % SPINNER.len()]
+            ))),
             State::Error(message) => Some(
                 div()
-                    .text_color(theme.ansi[1])
+                    .text_color(c.error.color)
                     .text_size(px(13.))
                     .children(message.lines().map(|l| div().child(l.to_owned()))),
             ),
@@ -348,7 +346,7 @@ impl Render for ConnectView {
                         .py(px(4.))
                         .rounded(px(4.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(theme.selection))
+                        .hover(|s| s.bg(c.ghost_element_hover))
                         .child(label)
                         .on_click(cx.listener(move |view, _, window, cx| {
                             view.connect_recent(host.clone(), window, cx);
@@ -377,8 +375,8 @@ impl Render for ConnectView {
                     .py(px(8.))
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(theme.selection)
-                    .bg(theme.ansi[0].opacity(0.5))
+                    .border_color(c.border)
+                    .bg(c.element_background)
                     .text_size(px(15.))
                     .child(self.input.clone()),
             )
@@ -387,7 +385,7 @@ impl Render for ConnectView {
             .child(
                 div()
                     .id("proxmox-server")
-                    .text_color(theme.ansi[12])
+                    .text_color(c.text_accent)
                     .text_size(px(13.))
                     .cursor_pointer()
                     .hover(|s| s.underline())
@@ -412,8 +410,8 @@ impl Render for ConnectView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(c.surface_background)
+            .text_color(c.text)
             .text_size(px(14.))
             .child(form)
             .when_some(prompt, |d, prompt| d.child(prompt))

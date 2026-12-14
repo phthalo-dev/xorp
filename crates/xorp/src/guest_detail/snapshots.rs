@@ -30,7 +30,7 @@ use crate::keymap::{
 };
 use crate::servers::{Servers, SnapshotAction};
 use crate::text_input::TextInput;
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
 
 /// The copy table's current-state marker.
 pub const HERE_TEXT: &str = "You are here";
@@ -204,10 +204,8 @@ pub struct SnapshotsSection {
 
 impl SnapshotsSection {
     pub fn new(servers: Entity<Servers>, data: Entity<DetailData>, cx: &mut Context<Self>) -> Self {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let (fg, cursor) = (theme.foreground, theme.cursor);
-        let name = cx.new(|cx| TextInput::new("name", fg, cursor, cx));
-        let description = cx.new(|cx| TextInput::new("description (optional)", fg, cursor, cx));
+        let name = cx.new(|cx| TextInput::new("name", cx));
+        let description = cx.new(|cx| TextInput::new("description (optional)", cx));
         let subs = vec![
             cx.observe(&data, |_, _, cx| cx.notify()),
             cx.observe(&servers, |_, _, cx| cx.notify()),
@@ -438,14 +436,15 @@ impl SnapshotsSection {
     }
 
     fn boxed(&self, input: &Entity<TextInput>, cx: &App) -> gpui::Div {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         div()
             .px(px(8.))
             .py(px(4.))
             .rounded(px(5.))
             .border_1()
-            .border_color(theme.selection)
-            .bg(theme.ansi[0].opacity(0.5))
+            .border_color(c.border)
+            .bg(c.element_background)
             .child(input.clone())
     }
 
@@ -456,24 +455,25 @@ impl SnapshotsSection {
         enabled: bool,
         cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         div()
             .id(id)
             .px(px(10.))
             .py(px(3.))
             .rounded(px(5.))
             .border_1()
-            .border_color(theme.selection)
-            .when(enabled, |d| {
-                d.cursor_pointer().bg(theme.selection.opacity(0.6))
-            })
-            .when(!enabled, |d| d.text_color(theme.ansi[8]).opacity(0.6))
+            .border_color(c.border)
+            .when(enabled, |d| d.cursor_pointer().bg(c.element_selected))
+            // Fades the outline with the label; no role is an element opacity.
+            .when(!enabled, |d| d.text_color(c.text_disabled).opacity(0.6))
             .child(text)
     }
 
     fn form(&self, busy: bool, cx: &mut Context<Self>) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         let can_take = self.can_take(cx);
         let ram = self.ram_offered(cx).then(|| {
             let on = self.include_ram;
@@ -508,7 +508,7 @@ impl SnapshotsSection {
             .children(self.name_message(cx).map(|why| {
                 div()
                     .text_size(px(12.))
-                    .text_color(theme.ansi[1])
+                    .text_color(c.error.color)
                     .child(why)
             }))
             .child(
@@ -528,7 +528,7 @@ impl SnapshotsSection {
             .children(
                 self.notice
                     .clone()
-                    .map(|n| div().text_color(theme.ansi[1]).child(n)),
+                    .map(|n| div().text_color(c.error.color).child(n)),
             )
             .into_any_element()
     }
@@ -540,14 +540,15 @@ impl SnapshotsSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         let cancel = button(
             "snapshot-cancel",
             "Cancel".into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
-            theme.selection,
-            &theme,
+            c.element_background,
+            c,
         )
         .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx)));
         let confirm = button(
@@ -555,8 +556,8 @@ impl SnapshotsSection {
             ask.label().into(),
             &self.confirm_focus,
             self.confirm_focus.is_focused(window),
-            theme.ansi[1].opacity(0.55),
-            &theme,
+            c.error.background,
+            c,
         )
         .on_click(cx.listener(|this, _, window, cx| this.confirmed(window, cx)));
         div()
@@ -572,7 +573,7 @@ impl SnapshotsSection {
             .p(px(12.))
             .rounded(px(6.))
             .border_1()
-            .border_color(theme.selection)
+            .border_color(c.border)
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -596,8 +597,9 @@ impl SnapshotsSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         let enabled = !busy && self.confirm.is_none();
         let action = |id: &'static str, label: &'static str, ask: Ask, cx: &mut Context<Self>| {
             self.text_button((id, index), label, enabled, cx)
@@ -644,7 +646,7 @@ impl SnapshotsSection {
                         .px(px(6.))
                         .rounded(px(4.))
                         .text_size(px(11.))
-                        .bg(theme.ansi[4].opacity(0.4))
+                        .bg(c.info.background)
                         .child(HERE_TEXT),
                 )
             });
@@ -654,7 +656,7 @@ impl SnapshotsSection {
             .gap(px(6.))
             .py(px(6.))
             .border_b_1()
-            .border_color(theme.selection.opacity(0.5))
+            .border_color(c.border_variant)
             .child(
                 div()
                     .flex()
@@ -693,14 +695,15 @@ impl Focusable for SnapshotsSection {
 
 impl Render for SnapshotsSection {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         self.drop_orphaned_confirm(window, cx);
         if std::mem::take(&mut self.clear_form) {
             for input in [self.name.clone(), self.description.clone()] {
                 input.update(cx, |i, cx| i.set_text("", window, cx));
             }
         }
-        let muted = theme.ansi[8];
+        let muted = c.text_muted;
         let busy = self.busy(cx);
         let root = div()
             .id("guest-snapshots")

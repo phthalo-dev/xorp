@@ -16,7 +16,7 @@ use xorp_ssh::{ExecOutput, SshConnection};
 use crate::keymap::{CONTAINER_PICKER_CONTEXT, PickerChoose, PickerClose, PickerDown, PickerUp};
 use crate::session::{self, error_message};
 use crate::text_input::TextInput;
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
 
 const PLACEHOLDER: &str = "Filter by id or name";
 const RUNNING: &str = "running";
@@ -231,8 +231,7 @@ impl ContainerPicker {
     }
 
     fn new(host: &str, status: Status, cx: &mut Context<Self>) -> Self {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let input = cx.new(|cx| TextInput::new(PLACEHOLDER, theme.foreground, theme.cursor, cx));
+        let input = cx.new(|cx| TextInput::new(PLACEHOLDER, cx));
         Self {
             host: host.to_owned(),
             status,
@@ -310,8 +309,9 @@ impl Focusable for ContainerPicker {
 
 impl Render for ContainerPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let colors = &theme.colors;
+        let muted = colors.text_muted;
 
         // A new filter starts at the top.
         let query = self.query(cx);
@@ -326,7 +326,7 @@ impl Render for ContainerPicker {
                 .child("Loading containers…")
                 .into_any_element(),
             Status::Message(text) => div()
-                .text_color(theme.foreground)
+                .text_color(colors.text)
                 .children(text.lines().map(|l| div().child(l.to_owned())))
                 .into_any_element(),
             Status::List(all) => {
@@ -357,8 +357,8 @@ impl Render for ContainerPicker {
                                 .px(px(8.))
                                 .py(px(4.))
                                 .rounded(px(4.))
-                                .text_color(if enabled { theme.foreground } else { muted })
-                                .when(is_selected, |d| d.bg(theme.selection))
+                                .text_color(if enabled { colors.text } else { muted })
+                                .when(is_selected, |d| d.bg(colors.element_selected))
                                 .child(div().w(px(56.)).flex_none().child(c.vmid.to_string()))
                                 .child(div().flex_1().child(c.name.clone()))
                                 .child(
@@ -367,7 +367,7 @@ impl Render for ContainerPicker {
                             if enabled {
                                 let chosen = c.clone();
                                 row.cursor_pointer()
-                                    .hover(|s| s.bg(theme.selection))
+                                    .hover(|s| s.bg(colors.element_selected))
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.emit(PickerEvent::Choose(chosen.clone()))
                                     }))
@@ -396,8 +396,8 @@ impl Render for ContainerPicker {
                 .py(px(8.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(theme.selection)
-                .bg(theme.ansi[0].opacity(0.5))
+                .border_color(colors.border)
+                .bg(colors.element_background)
                 .text_size(px(15.))
                 .child(self.input.clone())
         });
@@ -418,8 +418,8 @@ impl Render for ContainerPicker {
             .flex_col()
             .gap(px(12.))
             .p(px(20.))
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(colors.surface_background)
+            .text_color(colors.text)
             .text_size(px(14.))
             .child(
                 div()

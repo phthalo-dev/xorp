@@ -20,6 +20,8 @@ use crate::keymap::{
     Backspace, Delete, End, Home, InputCopy, InputCut, InputPaste, Left, Right, SelectAll,
     SelectLeft, SelectRight, TEXT_INPUT_CONTEXT,
 };
+use crate::theme::ActiveThemeExt;
+use crate::theme::resolve::ThemeColors;
 
 /// What a masked input draws for each character.
 pub const MASK: char = '•';
@@ -35,10 +37,31 @@ pub struct TextInput {
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
     is_selecting: bool,
-    text_color: Hsla,
-    hint_color: Hsla,
-    cursor_color: Hsla,
-    selection_color: Hsla,
+}
+
+/// What an input draws with, read from the active theme at draw time so an
+/// open input follows a theme switch.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InputColors {
+    pub text: Hsla,
+    /// The placeholder, shown while empty.
+    pub hint: Hsla,
+    pub caret: Hsla,
+    /// Behind selected text.
+    pub highlight: Hsla,
+}
+
+impl InputColors {
+    pub fn from_colors(c: &ThemeColors) -> Self {
+        Self {
+            text: c.text,
+            hint: c.text_placeholder,
+            caret: c.terminal_cursor,
+            // A translucent tint of the cursor; no role draws a text
+            // selection in a field.
+            highlight: c.terminal_cursor.opacity(0.35),
+        }
+    }
 }
 
 impl TextInput {
@@ -48,12 +71,7 @@ impl TextInput {
         &self.placeholder
     }
 
-    pub fn new(
-        placeholder: impl Into<SharedString>,
-        text_color: Hsla,
-        accent: Hsla,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(placeholder: impl Into<SharedString>, cx: &mut Context<Self>) -> Self {
         Self {
             focus_handle: cx.focus_handle(),
             content: String::new(),
@@ -65,11 +83,12 @@ impl TextInput {
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
-            text_color,
-            hint_color: text_color.opacity(0.4),
-            cursor_color: accent,
-            selection_color: accent.opacity(0.35),
         }
+    }
+
+    /// The colours this input draws with now.
+    pub fn colors(&self, cx: &App) -> InputColors {
+        InputColors::from_colors(&cx.theme().colors)
     }
 
     /// Draw masks instead of the text, and refuse copy and cut.
@@ -474,8 +493,8 @@ struct TextElement {
 
 struct PrepaintState {
     line: Option<ShapedLine>,
-    cursor: Option<PaintQuad>,
-    selection: Option<PaintQuad>,
+    caret: Option<PaintQuad>,
+    highlight: Option<PaintQuad>,
 }
 
 impl Element for TextElement {
@@ -513,11 +532,12 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
+        let colors = input.colors(cx);
         let style = window.text_style();
         let (text, color): (SharedString, Hsla) = if input.content.is_empty() {
-            (input.placeholder.clone(), input.hint_color)
+            (input.placeholder.clone(), colors.hint)
         } else {
-            (input.display_text().into(), input.text_color)
+            (input.display_text().into(), colors.text)
         };
         let run = TextRun {
             len: text.len(),
@@ -573,7 +593,7 @@ impl Element for TextElement {
                     point(bounds.left() + x, bounds.top()),
                     size(px(2.), bounds.size.height),
                 ),
-                input.cursor_color,
+                colors.caret,
             );
             (None, Some(cursor))
         } else {
@@ -588,14 +608,14 @@ impl Element for TextElement {
                         bounds.bottom(),
                     ),
                 ),
-                input.selection_color,
+                colors.highlight,
             );
             (Some(selection), None)
         };
         PrepaintState {
             line: Some(line),
-            cursor,
-            selection,
+            caret: cursor,
+            highlight: selection,
         }
     }
 
@@ -615,7 +635,7 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
+        if let Some(selection) = prepaint.highlight.take() {
             window.paint_quad(selection);
         }
         let Some(line) = prepaint.line.take() else {
@@ -630,7 +650,7 @@ impl Element for TextElement {
             cx,
         );
         if focus_handle.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
+            && let Some(cursor) = prepaint.caret.take()
         {
             window.paint_quad(cursor);
         }
@@ -705,7 +725,42 @@ fn content_offset(content: &str, display: usize, masked: bool) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use gpui::{AppContext as _, TestAppContext};
+
     use super::*;
+    use crate::settings::ThemeSetting;
+    use crate::theme::global::{init, preview};
+    use crate::theme::registry::{Catalog, ThemeDirs, scan};
+    use crate::theme::resolve::{Appearance, xorp_dark, xorp_light};
+
+    #[gpui::test]
+    fn open_input_follows_a_theme_switch(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let catalog = scan(&ThemeDirs::for_home(tmp.path()), &Catalog::default()).0;
+        cx.update(|cx| {
+            init(
+                catalog,
+                Vec::new(),
+                ThemeSetting::Static("Xorp Dark".into()),
+                Appearance::Dark,
+                cx,
+            )
+        });
+        let input = cx.new(|cx| TextInput::new("hint", cx));
+        let dark = &xorp_dark().colors;
+        let drawn = cx.update(|cx| input.read(cx).colors(cx));
+        assert_eq!(drawn.text, dark.text);
+        assert_eq!(drawn.hint, dark.text_placeholder);
+        assert_eq!(drawn.caret, dark.terminal_cursor);
+
+        cx.update(|cx| preview(Some("Xorp Light".into()), cx));
+        let light = &xorp_light().colors;
+        let drawn = cx.update(|cx| input.read(cx).colors(cx));
+        assert_eq!(drawn.text, light.text);
+        assert_eq!(drawn.hint, light.text_placeholder);
+        assert_eq!(drawn.caret, light.terminal_cursor);
+        assert_ne!(light.text, dark.text);
+    }
 
     #[test]
     fn masked_offsets_map_per_character() {

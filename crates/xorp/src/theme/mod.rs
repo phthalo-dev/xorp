@@ -109,3 +109,54 @@ impl ChartTheme {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    /// What a file outside the theme code must not contain: palette indices,
+    /// the old hard-coded palette, and hand-built terminal or chart themes
+    /// (`::from_theme` is the way in).
+    const FORBIDDEN: [&str; 4] = [".ansi[", "default_dark(", "ChartTheme {", "TerminalTheme {"];
+
+    /// Paths under `src/` the guard skips: the theme code itself and the
+    /// terminal cell code, which indexes the palette by design.
+    const SKIPPED: [&str; 3] = ["theme", "terminal/layout.rs", "terminal/element.rs"];
+
+    fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                rust_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    #[test]
+    fn no_hardcoded_palette_left() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        rust_files(&src, &mut files);
+        files.sort();
+        let mut hits = Vec::new();
+        for file in files {
+            let rel = file.strip_prefix(&src).unwrap();
+            if SKIPPED.iter().any(|s| rel.starts_with(s)) {
+                continue;
+            }
+            let text = std::fs::read_to_string(&file).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                if FORBIDDEN.iter().any(|f| line.contains(f)) {
+                    hits.push(format!("{}:{}: {}", rel.display(), n + 1, line.trim()));
+                }
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "hard-coded palette use left:\n{}",
+            hits.join("\n")
+        );
+    }
+}

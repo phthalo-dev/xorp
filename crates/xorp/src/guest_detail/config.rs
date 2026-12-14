@@ -27,7 +27,7 @@ use crate::guest_detail::{DetailData, DetailKind};
 use crate::keymap::{DiscardConfig, GUEST_CONFIG_CONTEXT, SaveConfig};
 use crate::servers::{Servers, ServersEvent, TaskOutcome};
 use crate::text_input::TextInput;
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
 
 /// The copy table's conflict text.
 pub const CONFLICT_TEXT: &str =
@@ -541,10 +541,9 @@ pub struct ConfigSection {
 
 impl ConfigSection {
     pub fn new(servers: Entity<Servers>, data: Entity<DetailData>, cx: &mut Context<Self>) -> Self {
-        let theme = TerminalTheme::from_theme(cx.theme());
         let input = |placeholder: &str, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_owned();
-            cx.new(|cx| TextInput::new(placeholder, theme.foreground, theme.cursor, cx))
+            cx.new(|cx| TextInput::new(placeholder, cx))
         };
         let inputs = [
             input("", cx),
@@ -892,9 +891,7 @@ impl ConfigSection {
             let entry = match old.iter().position(|(k, _, _)| *k == row.key) {
                 Some(i) => old.swap_remove(i),
                 None => {
-                    let theme = TerminalTheme::from_theme(cx.theme());
-                    let (fg, cursor) = (theme.foreground, theme.cursor);
-                    let input = cx.new(|cx| TextInput::new("", fg, cursor, cx));
+                    let input = cx.new(|cx| TextInput::new("", cx));
                     let key = row.key.clone();
                     let sub = cx.observe(&input, move |this, input, cx| {
                         let text = input.read(cx).text().to_owned();
@@ -920,7 +917,8 @@ impl ConfigSection {
     }
 
     fn boxed(&self, input: &Entity<TextInput>, cx: &App) -> gpui::Div {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         div()
             .flex_1()
             .min_w(px(120.))
@@ -928,25 +926,27 @@ impl ConfigSection {
             .py(px(4.))
             .rounded(px(5.))
             .border_1()
-            .border_color(theme.selection)
-            .bg(theme.ansi[0].opacity(0.5))
+            .border_color(c.border)
+            .bg(c.element_background)
             .child(input.clone())
     }
 
     fn error_line(&self, text: impl Into<String>, cx: &App) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         div()
             .text_size(px(12.))
-            .text_color(theme.ansi[1])
+            .text_color(c.error.color)
             .child(text.into())
             .into_any_element()
     }
 
     /// Key `key`'s pending change, as a line under its row.
     fn pending_line(&self, form: &ConfigForm, key: &str, cx: &App) -> Option<AnyElement> {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         let entry = form.pending().iter().find(|p| p.key == key)?;
-        let muted = theme.ansi[8];
+        let muted = c.text_muted;
         let current = entry.value.clone().unwrap_or_else(|| "—".to_owned());
         if entry.delete {
             return Some(
@@ -954,7 +954,7 @@ impl ConfigSection {
                     .flex()
                     .gap(px(4.))
                     .text_size(px(12.))
-                    .text_color(theme.ansi[3])
+                    .text_color(c.warning.color)
                     .child(div().line_through().child(current))
                     .child(div().text_color(muted).child("(applies on reboot)"))
                     .into_any_element(),
@@ -967,15 +967,16 @@ impl ConfigSection {
         Some(
             div()
                 .text_size(px(12.))
-                .text_color(theme.ansi[3])
+                .text_color(c.warning.color)
                 .child(pending_text(&current, pending))
                 .into_any_element(),
         )
     }
 
     fn field_row(&self, form: &ConfigForm, field: Field, cx: &mut Context<Self>) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         let control =
             match field {
                 Field::OnBoot => {
@@ -1039,8 +1040,9 @@ impl ConfigSection {
         row: &RawRow,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         let value = match self.raw_input(&row.key).filter(|_| row.editable) {
             Some(input) => {
                 let key = row.key.clone();
@@ -1054,7 +1056,7 @@ impl ConfigSection {
                             .id(("config-remove", index))
                             .text_color(muted)
                             .cursor_pointer()
-                            .hover(|s| s.text_color(theme.ansi[1]))
+                            .hover(|s| s.text_color(c.error.color))
                             .child("Remove")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let key = key.clone();
@@ -1099,18 +1101,18 @@ impl ConfigSection {
         enabled: bool,
         cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
         div()
             .id(id)
             .px(px(12.))
             .py(px(4.))
             .rounded(px(5.))
             .border_1()
-            .border_color(theme.selection)
-            .when(enabled, |d| {
-                d.cursor_pointer().bg(theme.selection.opacity(0.6))
-            })
-            .when(!enabled, |d| d.text_color(theme.ansi[8]).opacity(0.6))
+            .border_color(c.border)
+            .when(enabled, |d| d.cursor_pointer().bg(c.element_selected))
+            // Fades the outline with the label; no role is an element opacity.
+            .when(!enabled, |d| d.text_color(c.text_disabled).opacity(0.6))
             .child(text)
     }
 }
@@ -1135,8 +1137,9 @@ impl Render for ConfigSection {
         if self.sync_inputs {
             self.sync(window, cx);
         }
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         let root = div()
             .id("guest-config")
             .key_context(GUEST_CONFIG_CONTEXT)
@@ -1203,8 +1206,8 @@ impl Render for ConfigSection {
         let changed = form.edit().is_some();
         root.children(self.notice.as_ref().map(|n| {
             let color = match n {
-                Notice::Conflict => theme.ansi[3],
-                Notice::Failed(_) => theme.ansi[1],
+                Notice::Conflict => c.warning.color,
+                Notice::Failed(_) => c.error.color,
             };
             div().text_color(color).child(n.text().to_owned())
         }))

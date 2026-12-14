@@ -36,7 +36,7 @@ use crate::keymap::{
 };
 use crate::servers::{Servers, ServersEvent};
 use crate::sidebar::local_hh_mm;
-use crate::theme::{ActiveThemeExt, TerminalTheme};
+use crate::theme::ActiveThemeExt;
 
 /// How much a stale tab's content is dimmed.
 const STALE_OPACITY: f32 = 0.55;
@@ -226,7 +226,7 @@ impl GuestDetail {
     }
 
     fn header(&self, cx: &App) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
+        let c = &cx.theme().colors;
         let data = self.data.read(cx);
         let servers = self.servers.read(cx);
         let name = servers
@@ -240,13 +240,14 @@ impl GuestDetail {
         if !data.node.is_empty() {
             facts.push(data.node.clone());
         }
-        let muted = theme.ansi[8];
+        let muted = c.text_muted;
         let dot = if data.gone {
-            muted.opacity(0.5)
+            // A gone guest's dot is fainter than a stopped one's; no role.
+            c.status_offline.opacity(0.5)
         } else if data.running() {
-            theme.ansi[2]
+            c.status_online
         } else {
-            muted
+            c.status_offline
         };
         let stamp = (data.stale() && !data.gone)
             .then(|| data.fetched_at.iter().flatten().max().copied())
@@ -270,15 +271,16 @@ impl GuestDetail {
     }
 
     fn switch(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
-        let muted = theme.ansi[8];
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let muted = c.text_muted;
         div()
             .flex()
             .flex_none()
             .p(px(2.))
             .gap(px(2.))
             .rounded(px(6.))
-            .bg(theme.selection.opacity(0.4))
+            .bg(c.element_hover)
             .text_size(px(12.5))
             .children(Section::ALL.into_iter().map(|section| {
                 let active = section == self.section;
@@ -290,9 +292,9 @@ impl GuestDetail {
                     .flex()
                     .gap(px(6.))
                     .cursor_pointer()
-                    .text_color(if active { theme.foreground } else { muted })
+                    .text_color(if active { c.text } else { muted })
                     .when(active, |d| {
-                        d.bg(theme.background).font_weight(FontWeight::MEDIUM)
+                        d.bg(c.background).font_weight(FontWeight::MEDIUM)
                     })
                     .child(section.label())
                     .child(div().text_color(muted).child(section.key_hint()))
@@ -336,7 +338,6 @@ impl GuestDetail {
 
     /// The shown section's body.
     pub fn section_body(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
         let text = match self.section {
             Section::Summary => return self.summary_body(cx),
             Section::Config => match &self.config {
@@ -353,13 +354,12 @@ impl GuestDetail {
             },
         };
         div()
-            .text_color(theme.ansi[8])
+            .text_color(cx.theme().colors.text_muted)
             .child(text)
             .into_any_element()
     }
 
     fn gone_body(&self, cx: &App) -> AnyElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
         let data = self.data.read(cx);
         let label = self
             .servers
@@ -372,7 +372,7 @@ impl GuestDetail {
             .flex()
             .items_center()
             .justify_center()
-            .text_color(theme.foreground)
+            .text_color(cx.theme().colors.text)
             .child(gone_text(data.vmid, &label))
             .into_any_element()
     }
@@ -388,7 +388,6 @@ impl Focusable for GuestDetail {
 
 impl Render for GuestDetail {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::from_theme(cx.theme());
         let (gone, stale) = {
             let data = self.data.read(cx);
             (data.gone, data.stale())
@@ -403,6 +402,7 @@ impl Render for GuestDetail {
                 .flex()
                 .flex_col()
                 .gap(px(12.))
+                // Fades the whole stale tab; no role is an element opacity.
                 .when(stale, |d| d.opacity(STALE_OPACITY))
                 .child(self.switch(cx))
                 .child(
@@ -442,8 +442,8 @@ impl Render for GuestDetail {
             .flex_col()
             .gap(px(14.))
             .p(px(16.))
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(cx.theme().colors.background)
+            .text_color(cx.theme().colors.text)
             .text_size(px(13.))
             .child(header)
             .child(content)
