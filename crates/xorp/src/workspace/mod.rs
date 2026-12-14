@@ -6,6 +6,11 @@
 //! a host-key reconnect open the connect view there, prefilled. One overlay
 //! at a time.
 //!
+//! The window is a column: the title bar ([`title_bar`]), then the frame
+//! (the centre and docks), then the status bar; the full-window form has
+//! only the title bar above it. Overlays and window notices lie over the
+//! whole window.
+//!
 //! The docks ([`docks`]): left, right and bottom, holding the Resources
 //! panel (the sidebar's resource tree), the Terminal panel and the Tasks
 //! panel, each movable to any dock from its menu. Resources and Tasks are
@@ -119,14 +124,16 @@
 //! and dragging a divider sends `resize-pane`; the picture changes only when
 //! tmux reports the new layout.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AppContext, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable,
+    App, AppContext, Bounds, Context, CursorStyle, DispatchPhase, Entity, FocusHandle, Focusable,
     FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
     StyleRefinement, Styled, Subscription, Task, Window, anchored, canvas, div, point,
@@ -208,6 +215,7 @@ mod guests;
 mod overview;
 mod server_admin;
 mod terminal;
+mod title_bar;
 
 use docks::{DockDrag, PanelMenuState};
 use guests::GuestFetch;
@@ -216,6 +224,9 @@ use overview::Overviews;
 use overview::{NO_SERVER_TEXT, Overview, SELECTION_SAVE_DELAY};
 use server_admin::RetrustPrompt;
 use terminal::{DividerDrag, NodeEntry, PickerState, SessionMenuState};
+use title_bar::STATUS_BAR_HEIGHT;
+#[cfg(test)]
+use title_bar::TITLE_BAR_HEIGHT;
 
 pub const APP_TITLE: &str = "Xorp";
 const OVERLAY_WIDTH: f32 = 620.;
@@ -315,6 +326,13 @@ pub struct Workspace {
     _theme_notices: Option<Subscription>,
     /// macOS light/dark changes, which re-resolve the theme.
     _appearance: Option<Subscription>,
+    /// The window becoming active or inactive: the title bar's colour.
+    _activation: Option<Subscription>,
+    /// A press on the title bar's empty area: the next drag moves the
+    /// window.
+    title_drag: bool,
+    /// The title bar's server name, as last laid out: its menu's anchor.
+    title_server_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// The Terminal panel's tabs: every node's windows, plain shell or
     /// status tab.
     order: Vec<TabKey>,
@@ -471,6 +489,9 @@ impl Workspace {
             _visibility: None,
             _theme_notices: None,
             _appearance: None,
+            _activation: None,
+            title_drag: false,
+            title_server_bounds: Rc::default(),
             order: Vec::new(),
             active: None,
             zone: Zone::Terminal,
@@ -528,6 +549,7 @@ impl Workspace {
         ws._appearance = Some(cx.observe_window_appearance(window, |_, window, cx| {
             set_system_appearance(window.appearance().into(), cx);
         }));
+        ws._activation = Some(cx.observe_window_activation(window, |_, _, cx| cx.notify()));
         // A hidden window (minimised, fully covered) polls no overview and
         // sizes no tmux client.
         ws._visibility = Some(
@@ -1583,7 +1605,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let height = f32::from(window.viewport_size().height);
+        let height = self.frame_height(window);
         let mut handle = |ws: &Self, side, cx: &mut Context<Self>| {
             ws.render_dock(side, window, cx)
                 .map(|dock| (dock, ws.dock_handle(side, ws.layout.size(side, height), cx)))
@@ -1594,9 +1616,12 @@ impl Workspace {
         // Maximized, there is no inner edge to drag.
         let bottom_handle = bottom_handle.filter(|_| !self.maximized());
         let centre_bg = cx.theme().colors.editor_background;
+        // Between the title bar and the status bar.
         div()
             .relative()
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .flex()
             .children(left)
             .child(
@@ -1701,6 +1726,8 @@ impl Render for Workspace {
         let root = div()
             .relative()
             .size_full()
+            .flex()
+            .flex_col()
             .key_context(WORKSPACE_CONTEXT)
             .on_action(cx.listener(Self::add_server_action))
             .on_action(cx.listener(Self::cancel_connect))
@@ -1739,14 +1766,22 @@ impl Render for Workspace {
         if self.full_window() {
             // The notice over the form: a theme notice at first launch.
             return root
-                .children(self.overlay.as_ref().map(Overlay::view))
+                .child(self.title_bar(window, cx))
+                .children(
+                    self.overlay
+                        .as_ref()
+                        .map(|o| div().flex_1().min_h_0().w_full().child(o.view())),
+                )
                 .children(self.window_notice(cx));
         }
         // Maximized, the bottom dock is all there is: no centre.
         let centre = (!self.maximized()).then(|| self.centre(cx));
         // The centre draws the window's notice; maximized, the window does.
         let notice = self.maximized().then(|| self.window_notice(cx)).flatten();
-        root.child(self.frame(centre, window, cx))
+        root.child(self.title_bar(window, cx))
+            .child(self.frame(centre, window, cx))
+            // The status bar's place, until it is drawn.
+            .child(div().flex_none().h(px(STATUS_BAR_HEIGHT)).w_full())
             .children(notice)
             .children(
                 self.overlay

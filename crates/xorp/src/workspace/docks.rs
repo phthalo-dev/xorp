@@ -45,14 +45,16 @@ pub(super) struct DockDrag {
 
 /// The size of the dock on `side` after dragging its inner edge by `delta`
 /// logical pixels from `start_size`: away from the centre grows it. Not
-/// clamped (the layout clamps); a NaN travel keeps `start_size`.
+/// clamped (the layout clamps); no or NaN travel keeps `start_size`.
 pub(super) fn dragged_size(side: DockSide, start_size: f32, delta: Point<f32>) -> f32 {
     let size = match side {
         DockSide::Left => start_size + delta.x,
         DockSide::Right => start_size - delta.x,
         DockSide::Bottom => start_size - delta.y,
     };
-    if size.is_nan() {
+    // No travel along its axis: the size stands, a fractional default
+    // (40% of the frame) unrounded, so a click doesn't save it.
+    if size.is_nan() || size == start_size {
         start_size
     } else {
         size.round()
@@ -504,7 +506,7 @@ impl Workspace {
         if self.shown_panel(side).is_none() {
             return;
         }
-        let height = f32::from(window.viewport_size().height);
+        let height = self.frame_height(window);
         self.dock_drag = Some(DockDrag {
             side,
             start: at,
@@ -527,7 +529,7 @@ impl Workspace {
         let Some(drag) = self.dock_drag else {
             return;
         };
-        let height = f32::from(window.viewport_size().height);
+        let height = self.frame_height(window);
         let delta = point(
             f32::from(at.x - drag.start.x),
             f32::from(at.y - drag.start.y),
@@ -644,7 +646,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let shown = self.shown_panel(side)?;
-        let height = f32::from(window.viewport_size().height);
+        let height = self.frame_height(window);
         let size = px(self.layout.size(side, height));
         let border = cx.theme().colors.border_variant;
         let body = match shown {

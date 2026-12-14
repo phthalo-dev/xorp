@@ -57,10 +57,15 @@ fn open_main_window(cx: &mut App) {
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            // Xorp draws the title bar; the traffic lights sit centred in it.
             titlebar: Some(TitlebarOptions {
                 title: Some(APP_TITLE.into()),
-                ..Default::default()
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.), px(11.))),
             }),
+            // The title bar moves the window itself (`start_window_move`), so
+            // AppKit neither drags from it nor delays its clicks.
+            app_owns_titlebar_drag: true,
             ..Default::default()
         },
         |window, cx| cx.new(|cx| Workspace::new(window, cx)),

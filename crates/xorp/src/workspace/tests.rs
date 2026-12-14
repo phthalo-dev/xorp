@@ -74,6 +74,8 @@ fn dragged_size_follows_the_pointer() {
     assert_eq!(dragged_size(DockSide::Right, 300., d(-50., 0.)), 350.);
     assert_eq!(dragged_size(DockSide::Bottom, 400., d(70., -100.)), 500.);
     assert_eq!(dragged_size(DockSide::Left, 260., d(f32::NAN, 0.)), 260.);
+    // No travel along the axis: a fractional size stays as it is.
+    assert_eq!(dragged_size(DockSide::Bottom, 407.2, d(30., 0.)), 407.2);
 }
 
 #[test]
@@ -562,11 +564,11 @@ mod workspace_tests {
         let (height, size) = env
             .window
             .update(&mut vcx, |ws, window, _| {
-                let h = f32::from(window.viewport_size().height);
+                let h = ws.frame_height(window);
                 (h, ws.layout.size(DockSide::Bottom, h))
             })
             .unwrap();
-        let at = point(px(600.), px(height - size));
+        let at = point(px(600.), px(TITLE_BAR_HEIGHT + height - size));
         vcx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
         assert!(env.ws.read_with(&vcx, |ws, _| ws.dock_drag.is_some()));
         vcx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
@@ -700,6 +702,13 @@ mod workspace_tests {
             .unwrap()
     }
 
+    /// The docks' frame: the window between the title and status bars.
+    fn frame_height(env: &Env, vcx: &mut VisualTestContext) -> f32 {
+        env.window
+            .update(vcx, |ws, window, _| ws.frame_height(window))
+            .unwrap()
+    }
+
     /// ⌘⇧Esc: the bottom dock fills the window and the centre and side docks
     /// are not drawn; ⌘⇧Esc again restores the saved size. The flag is saved.
     #[test]
@@ -709,7 +718,7 @@ mod workspace_tests {
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
         let mut tmux = fake_node(&env, &mut vcx);
         tmux.settle(&mut vcx);
-        let h = viewport_height(&env, &mut vcx);
+        let h = frame_height(&env, &mut vcx);
         let normal = vcx.debug_bounds("dock-bottom").expect("bottom drawn");
         assert!(f32::from(normal.size.height) < h);
         assert!(vcx.debug_bounds("centre").is_some());
@@ -910,7 +919,7 @@ mod workspace_tests {
             assert_eq!(ws.shown_panel(DockSide::Left), None);
             assert!(!ws.sidebar_shown());
         });
-        let h = viewport_height(&env, &mut vcx);
+        let h = frame_height(&env, &mut vcx);
         assert_eq!(
             env.ws
                 .read_with(&vcx, |ws, _| ws.layout.size(DockSide::Bottom, h)),
@@ -930,7 +939,7 @@ mod workspace_tests {
         let mut cx = TestAppContext::single();
         let env = open(settings, &mut cx);
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
-        let h = viewport_height(&env, &mut vcx);
+        let h = frame_height(&env, &mut vcx);
         let bottom = vcx.debug_bounds("dock-bottom").expect("bottom drawn");
         assert_eq!(f32::from(bottom.size.height), h);
         assert!(vcx.debug_bounds("centre").is_none());
@@ -1094,7 +1103,7 @@ mod workspace_tests {
         let size = |side: DockSide, vcx: &mut VisualTestContext| {
             env.window
                 .update(vcx, |ws, window, _| {
-                    let h = f32::from(window.viewport_size().height);
+                    let h = ws.frame_height(window);
                     ws.layout.size(side, h)
                 })
                 .unwrap()
@@ -1137,24 +1146,22 @@ mod workspace_tests {
         // The bottom dock's top edge, at 40% of the window's height.
         let height = env
             .window
-            .update(&mut vcx, |_, window, _| {
-                f32::from(window.viewport_size().height)
-            })
+            .update(&mut vcx, |ws, window, _| ws.frame_height(window))
             .unwrap();
         let start = size(DockSide::Bottom, &mut vcx);
         assert_eq!(start, (height * 0.4).clamp(120., height - 120.));
-        let top = height - start;
+        let top = TITLE_BAR_HEIGHT + height - start;
         let at = |y: f32| point(px(600.), px(y));
         vcx.simulate_mouse_down(at(top), MouseButton::Left, Modifiers::none());
         assert!(dragging(&mut vcx));
         vcx.simulate_mouse_move(at(top - 50.), left, Modifiers::none());
-        assert_eq!(size(DockSide::Bottom, &mut vcx), start + 50.);
+        assert_eq!(size(DockSide::Bottom, &mut vcx), (start + 50.).round());
         assert_eq!(saved_layout(&env).bottom.size, None, "not saved mid-drag");
-        vcx.simulate_mouse_move(at(height - 5.), left, Modifiers::none());
+        vcx.simulate_mouse_move(at(TITLE_BAR_HEIGHT + height - 5.), left, Modifiers::none());
         assert_eq!(size(DockSide::Bottom, &mut vcx), 120.);
         vcx.simulate_mouse_up(at(top - 20.), MouseButton::Left, Modifiers::none());
         assert!(!dragging(&mut vcx));
-        assert_eq!(size(DockSide::Bottom, &mut vcx), start + 20.);
+        assert_eq!(size(DockSide::Bottom, &mut vcx), (start + 20.).round());
         assert_eq!(
             saved_layout(&env).bottom.size,
             Some((start + 20.).round() as u32)
@@ -1287,6 +1294,90 @@ mod workspace_tests {
             server: "s1".into(),
             vmid,
         }
+    }
+
+    // ---- the title bar ----
+
+    /// The breadcrumb names the chosen row's path from its server down:
+    /// the server's label, the node, the guest's row label.
+    #[test]
+    fn breadcrumb_names_the_selection_path() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_guests(&env, "s1", &mut cx);
+        let crumb = |key: Option<&RowKey>, cx: &mut TestAppContext| {
+            servers(&env, cx).read_with(cx, |s, _| title_bar::breadcrumb(s, key))
+        };
+        assert_eq!(
+            crumb(Some(&guest_key(101)), &mut cx),
+            vec!["Lab", "pve1", "101 web"]
+        );
+        let node = RowKey::Node {
+            server: "s1".into(),
+            node: "pve1".into(),
+        };
+        assert_eq!(crumb(Some(&node), &mut cx), vec!["Lab", "pve1"]);
+        assert_eq!(
+            crumb(Some(&RowKey::Server("s1".into())), &mut cx),
+            vec!["Lab"]
+        );
+        assert!(crumb(None, &mut cx).is_empty());
+    }
+
+    /// A row whose server isn't configured has no breadcrumb.
+    #[test]
+    fn breadcrumb_of_vanished_row_is_empty() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_guests(&env, "s1", &mut cx);
+        let gone = RowKey::Guest {
+            server: "s9".into(),
+            vmid: 101,
+        };
+        let crumb =
+            servers(&env, &mut cx).read_with(&cx, |s, _| title_bar::breadcrumb(s, Some(&gone)));
+        assert!(crumb.is_empty());
+    }
+
+    /// The window is a column: the title bar at the top, then the frame,
+    /// whose bottom dock ends at the status bar's top.
+    #[test]
+    fn title_bar_sits_above_the_frame() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        let bar = vcx.debug_bounds("title-bar").expect("title bar drawn");
+        assert_eq!(f32::from(bar.origin.y), 0.);
+        assert_eq!(f32::from(bar.size.height), TITLE_BAR_HEIGHT);
+        let h = viewport_height(&env, &mut vcx);
+        let bottom = vcx.debug_bounds("dock-bottom").expect("bottom drawn");
+        assert_eq!(f32::from(bottom.bottom()), h - STATUS_BAR_HEIGHT);
+        let frame = env
+            .window
+            .update(&mut vcx, |ws, window, _| ws.frame_height(window))
+            .unwrap();
+        assert_eq!(frame, h - TITLE_BAR_HEIGHT - STATUS_BAR_HEIGHT);
+    }
+
+    /// The server segment opens that server's row menu, anchored at the
+    /// segment, without moving the window.
+    #[test]
+    fn server_segment_opens_the_server_menu() {
+        use gpui::Modifiers;
+
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        let seg = vcx.debug_bounds("title-server").expect("server segment");
+        vcx.simulate_click(seg.center(), Modifiers::none());
+        let menu = env.ws.read_with(&vcx, |ws, _| {
+            ws.menu.as_ref().map(|m| (m.key.clone(), m.anchor))
+        });
+        let (key, anchor) = menu.expect("menu open");
+        assert_eq!(key, RowKey::Server("s1".into()));
+        assert_eq!(anchor, seg.bottom_left());
     }
 
     fn server_key(id: &str) -> RowKey {
@@ -3827,8 +3918,8 @@ mod workspace_tests {
         let top = env
             .window
             .update(&mut vcx, |ws, window, _| {
-                let h = f32::from(window.viewport_size().height);
-                h - ws.layout.size(DockSide::Bottom, h)
+                let h = ws.frame_height(window);
+                TITLE_BAR_HEIGHT + h - ws.layout.size(DockSide::Bottom, h)
             })
             .unwrap();
         let at = |y: f32| point(px(600.), px(y));

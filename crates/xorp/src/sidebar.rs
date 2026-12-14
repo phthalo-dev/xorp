@@ -193,6 +193,11 @@ impl Sidebar {
         self.selected.as_ref()
     }
 
+    /// The row the user chose: [`Self::selected`] unless a filter hides it.
+    pub fn chosen(&self) -> Option<&RowKey> {
+        self.chosen.as_ref()
+    }
+
     pub fn width(&self) -> Pixels {
         self.width
     }
