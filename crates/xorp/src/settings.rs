@@ -12,6 +12,7 @@ use proxmox_api::tls::{CertTrust, Fingerprint};
 use serde::{Deserialize, Serialize};
 
 use crate::dock::PanelId;
+use crate::theme::resolve::Appearance;
 use crate::tree::RowKey;
 use crate::tree_shell::host_key;
 
@@ -241,6 +242,84 @@ impl LayoutSettings {
     }
 }
 
+/// Which appearance a [`ThemeSetting::Dynamic`] follows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+/// The `theme` setting, in Zed's two forms: a theme name, or one name per
+/// appearance with a mode choosing between them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ThemeSetting {
+    Static(String),
+    Dynamic {
+        mode: ThemeMode,
+        light: String,
+        dark: String,
+    },
+}
+
+impl Default for ThemeSetting {
+    fn default() -> Self {
+        ThemeSetting::Dynamic {
+            mode: ThemeMode::System,
+            light: "Xorp Light".into(),
+            dark: "Xorp Dark".into(),
+        }
+    }
+}
+
+impl ThemeSetting {
+    /// The appearance in force given the system's. A `Static` name follows
+    /// the system.
+    pub fn effective_appearance(&self, system: Appearance) -> Appearance {
+        match self {
+            ThemeSetting::Dynamic { mode, .. } => match mode {
+                ThemeMode::System => system,
+                ThemeMode::Light => Appearance::Light,
+                ThemeMode::Dark => Appearance::Dark,
+            },
+            ThemeSetting::Static(_) => system,
+        }
+    }
+
+    /// The theme name in force.
+    pub fn name_for(&self, system: Appearance) -> &str {
+        match self {
+            ThemeSetting::Static(name) => name,
+            ThemeSetting::Dynamic { light, dark, .. } => match self.effective_appearance(system) {
+                Appearance::Light => light,
+                Appearance::Dark => dark,
+            },
+        }
+    }
+
+    /// This setting with `name` chosen: the whole value for `Static`,
+    /// otherwise the slot in force, leaving the mode alone.
+    pub fn with_choice(&self, name: &str, system: Appearance) -> ThemeSetting {
+        match self {
+            ThemeSetting::Static(_) => ThemeSetting::Static(name.into()),
+            ThemeSetting::Dynamic { mode, light, dark } => {
+                let (mut light, mut dark) = (light.clone(), dark.clone());
+                match self.effective_appearance(system) {
+                    Appearance::Light => light = name.into(),
+                    Appearance::Dark => dark = name.into(),
+                }
+                ThemeSetting::Dynamic {
+                    mode: *mode,
+                    light,
+                    dark,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SettingsWire")]
 pub struct Settings {
@@ -257,6 +336,15 @@ pub struct Settings {
     /// rest of the file still loads). Its `tasks_expanded` and
     /// `tasks_height` are dropped.
     pub layout: LayoutSettings,
+    /// The theme in force. A value that doesn't parse leaves the default
+    /// here and is kept in `theme_raw`.
+    #[serde(skip)]
+    pub theme: ThemeSetting,
+    /// What the file holds under `theme`, written back as is until the user
+    /// picks a theme: a malformed value is never lost to a default. `None`
+    /// when the file had none and nothing was chosen.
+    #[serde(rename = "theme", skip_serializing_if = "Option::is_none")]
+    theme_raw: Option<serde_json::Value>,
     /// Set by [`Settings::load_or_default`] when the file existed but could
     /// not be read or parsed: these are then stand-in defaults, and
     /// [`Settings::save`] refuses so they never overwrite the user's file.
@@ -275,6 +363,8 @@ struct SettingsWire {
     servers: Vec<ServerConfig>,
     /// Parsed on its own: a malformed one costs only the layout.
     layout: Option<serde_json::Value>,
+    /// Parsed on its own, like `layout`, and kept as read.
+    theme: Option<serde_json::Value>,
     sidebar: SidebarSettings,
 }
 
@@ -292,11 +382,24 @@ impl From<SettingsWire> for Settings {
                 }
             })
             .unwrap_or_else(|| LayoutSettings::from_sidebar(&w.sidebar));
+        let theme = w
+            .theme
+            .as_ref()
+            .and_then(|v| match ThemeSetting::deserialize(v) {
+                Ok(theme) => Some(theme),
+                Err(e) => {
+                    eprintln!("xorp: using the default theme, not the one in settings ({v}): {e}");
+                    None
+                }
+            })
+            .unwrap_or_default();
         Settings {
             recent_hosts: w.recent_hosts,
             open_nodes: w.open_nodes,
             servers: w.servers,
             layout,
+            theme,
+            theme_raw: w.theme,
             load_failed: false,
         }
     }
@@ -410,6 +513,13 @@ impl Settings {
     }
 
     /// Move `host` to the front, dropping any duplicate; keep `MAX_RECENT`.
+    /// Choose theme `name` for the appearance in force. Replaces whatever
+    /// the file held, a malformed value included.
+    pub fn set_theme_choice(&mut self, name: &str, system: Appearance) {
+        self.theme = self.theme.with_choice(name, system);
+        self.theme_raw = serde_json::to_value(&self.theme).ok();
+    }
+
     pub fn push_recent(&mut self, host: &str) {
         let host = host.trim();
         if host.is_empty() {
@@ -587,6 +697,132 @@ mod tests {
         // Not a list at all is still an error: the file is left alone.
         std::fs::write(&path, br#"{"open_nodes": "pve1"}"#).unwrap();
         assert!(Settings::load(&path).is_err());
+    }
+
+    fn dynamic(mode: ThemeMode, light: &str, dark: &str) -> ThemeSetting {
+        ThemeSetting::Dynamic {
+            mode,
+            light: light.into(),
+            dark: dark.into(),
+        }
+    }
+
+    fn load_json(v: serde_json::Value) -> (tempfile::TempDir, PathBuf, Settings) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+        let s = Settings::load(&path).unwrap();
+        (dir, path, s)
+    }
+
+    fn saved(s: &Settings, path: &Path) -> serde_json::Value {
+        s.save(path).unwrap();
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn theme_absent_is_default_and_not_written() {
+        let (_d, path, s) = load_json(serde_json::json!({"recent_hosts": ["a"]}));
+        assert_eq!(s.theme, ThemeSetting::default());
+        assert_eq!(
+            s.theme,
+            dynamic(ThemeMode::System, "Xorp Light", "Xorp Dark")
+        );
+        assert!(saved(&s, &path).get("theme").is_none());
+    }
+
+    #[test]
+    fn theme_string_form_loads() {
+        let (_d, path, s) = load_json(serde_json::json!({"theme": "One Dark"}));
+        assert_eq!(s.theme, ThemeSetting::Static("One Dark".into()));
+        assert_eq!(saved(&s, &path)["theme"], serde_json::json!("One Dark"));
+    }
+
+    #[test]
+    fn theme_object_form_loads() {
+        let v = serde_json::json!({"mode": "dark", "light": "L", "dark": "D"});
+        let (_d, path, s) = load_json(serde_json::json!({ "theme": v }));
+        assert_eq!(s.theme, dynamic(ThemeMode::Dark, "L", "D"));
+        assert_eq!(saved(&s, &path)["theme"], v);
+    }
+
+    #[test]
+    fn malformed_theme_is_kept_verbatim() {
+        let (_d, path, s) =
+            load_json(serde_json::json!({"recent_hosts": ["a"], "theme": {"mode": 7}}));
+        assert_eq!(s.theme, ThemeSetting::default());
+        assert_eq!(s.recent_hosts, vec!["a".to_string()]);
+        assert_eq!(saved(&s, &path)["theme"], serde_json::json!({"mode": 7}));
+    }
+
+    #[test]
+    fn choice_replaces_malformed_theme() {
+        let (_d, path, mut s) = load_json(serde_json::json!({"theme": {"mode": 7}}));
+        s.set_theme_choice("Picked", Appearance::Dark);
+        assert_eq!(s.theme, dynamic(ThemeMode::System, "Xorp Light", "Picked"));
+        assert_eq!(
+            saved(&s, &path)["theme"],
+            serde_json::json!({"mode": "system", "light": "Xorp Light", "dark": "Picked"})
+        );
+    }
+
+    #[test]
+    fn choice_on_static_writes_a_string() {
+        let (_d, path, mut s) = load_json(serde_json::json!({"theme": "Old"}));
+        s.set_theme_choice("New", Appearance::Light);
+        assert_eq!(saved(&s, &path)["theme"], serde_json::json!("New"));
+    }
+
+    #[test]
+    fn with_choice_static_replaces_string() {
+        let t = ThemeSetting::Static("A".into());
+        assert_eq!(
+            t.with_choice("B", Appearance::Dark),
+            ThemeSetting::Static("B".into())
+        );
+    }
+
+    #[test]
+    fn with_choice_dynamic_system_writes_current_slot() {
+        let t = dynamic(ThemeMode::System, "L", "D");
+        assert_eq!(
+            t.with_choice("X", Appearance::Dark),
+            dynamic(ThemeMode::System, "L", "X")
+        );
+        assert_eq!(
+            t.with_choice("X", Appearance::Light),
+            dynamic(ThemeMode::System, "X", "D")
+        );
+    }
+
+    #[test]
+    fn with_choice_dynamic_forced_light_writes_light_slot_even_when_system_dark() {
+        let t = dynamic(ThemeMode::Light, "L", "D");
+        assert_eq!(
+            t.with_choice("X", Appearance::Dark),
+            dynamic(ThemeMode::Light, "X", "D")
+        );
+    }
+
+    #[test]
+    fn name_for_each_mode() {
+        let sys = dynamic(ThemeMode::System, "L", "D");
+        assert_eq!(sys.name_for(Appearance::Light), "L");
+        assert_eq!(sys.name_for(Appearance::Dark), "D");
+        let light = dynamic(ThemeMode::Light, "L", "D");
+        assert_eq!(light.name_for(Appearance::Dark), "L");
+        assert_eq!(
+            light.effective_appearance(Appearance::Dark),
+            Appearance::Light
+        );
+        let dark = dynamic(ThemeMode::Dark, "L", "D");
+        assert_eq!(dark.name_for(Appearance::Light), "D");
+        let st = ThemeSetting::Static("S".into());
+        assert_eq!(st.name_for(Appearance::Dark), "S");
+        assert_eq!(
+            st.effective_appearance(Appearance::Light),
+            Appearance::Light
+        );
     }
 
     #[test]
