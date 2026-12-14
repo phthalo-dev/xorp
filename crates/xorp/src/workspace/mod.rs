@@ -8,8 +8,9 @@
 //!
 //! The window is a column: the title bar ([`title_bar`]), then the frame
 //! (the centre and docks), then the status bar; the full-window form has
-//! only the title bar above it. Overlays and window notices lie over the
-//! whole window.
+//! only the title bar above it. Overlays, menu backdrops and the window's
+//! own notice lie over everything below the title bar, so the bar still
+//! moves the window while a modal is open.
 //!
 //! The docks ([`docks`]): left, right and bottom, holding the Resources
 //! panel (the sidebar's resource tree), the Terminal panel and the Tasks
@@ -224,9 +225,7 @@ use overview::Overviews;
 use overview::{NO_SERVER_TEXT, Overview, SELECTION_SAVE_DELAY};
 use server_admin::RetrustPrompt;
 use terminal::{DividerDrag, NodeEntry, PickerState, SessionMenuState};
-use title_bar::STATUS_BAR_HEIGHT;
-#[cfg(test)]
-use title_bar::TITLE_BAR_HEIGHT;
+use title_bar::{STATUS_BAR_HEIGHT, TITLE_BAR_HEIGHT};
 
 pub const APP_TITLE: &str = "Xorp";
 const OVERLAY_WIDTH: f32 = 620.;
@@ -1772,7 +1771,7 @@ impl Render for Workspace {
                         .as_ref()
                         .map(|o| div().flex_1().min_h_0().w_full().child(o.view())),
                 )
-                .children(self.window_notice(cx));
+                .children(self.window_notice(cx).map(below_title_bar));
         }
         // Maximized, the bottom dock is all there is: no centre.
         let centre = (!self.maximized()).then(|| self.centre(cx));
@@ -1782,30 +1781,56 @@ impl Render for Workspace {
             .child(self.frame(centre, window, cx))
             // The status bar's place, until it is drawn.
             .child(div().flex_none().h(px(STATUS_BAR_HEIGHT)).w_full())
-            .children(notice)
+            .children(notice.map(below_title_bar))
             .children(
                 self.overlay
                     .as_ref()
-                    .map(|o| self.overlay("form-overlay", o.height(), o.view(), cx)),
+                    .map(|o| self.overlay("form-overlay", o.height(), o.view(), cx))
+                    .map(below_title_bar),
             )
-            .children(self.picker.as_ref().map(|p| {
-                self.overlay(
-                    "container-picker-overlay",
-                    PICKER_HEIGHT,
-                    p.view.clone(),
-                    cx,
-                )
-            }))
             .children(
-                self.theme_picker.as_ref().map(|p| {
-                    self.overlay("theme-picker-overlay", PICKER_HEIGHT, p.view.clone(), cx)
-                }),
+                self.picker
+                    .as_ref()
+                    .map(|p| {
+                        self.overlay(
+                            "container-picker-overlay",
+                            PICKER_HEIGHT,
+                            p.view.clone(),
+                            cx,
+                        )
+                    })
+                    .map(below_title_bar),
             )
-            .children(self.menu_layer(cx))
-            .children(self.panel_menu_layer(cx))
-            .children(self.session_menu_layer(cx))
-            .children(self.retrust.as_ref().map(|r| r.prompt.clone()))
+            .children(
+                self.theme_picker
+                    .as_ref()
+                    .map(|p| {
+                        self.overlay("theme-picker-overlay", PICKER_HEIGHT, p.view.clone(), cx)
+                    })
+                    .map(below_title_bar),
+            )
+            .children(self.menu_layer(cx).map(below_title_bar))
+            .children(self.panel_menu_layer(cx).map(below_title_bar))
+            .children(self.session_menu_layer(cx).map(below_title_bar))
+            .children(
+                self.retrust
+                    .as_ref()
+                    .map(|r| below_title_bar(r.prompt.clone())),
+            )
     }
+}
+
+/// A layer over the window below the title bar: an overlay's or menu's
+/// backdrop, or a window notice, placed in it, leaves the bar free to drag
+/// and double-click. Anchored menus still place in window coordinates.
+fn below_title_bar(layer: impl IntoElement) -> gpui::Div {
+    div()
+        .absolute()
+        .top(px(TITLE_BAR_HEIGHT))
+        .left_0()
+        .right_0()
+        .bottom_0()
+        .child(layer)
 }
 
 /// Starts windows on tmux's active pane: every window on attach

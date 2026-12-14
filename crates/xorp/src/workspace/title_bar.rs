@@ -137,6 +137,14 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(|ws, _, _, _| ws.title_drag = false),
             )
+            // A release, or the next press, elsewhere disarms it: a later
+            // drag that wanders onto the bar (a selection) doesn't move
+            // the window.
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, _| ws.title_drag = false),
+            )
+            .on_mouse_down_out(cx.listener(|ws, _, _, _| ws.title_drag = false))
             .on_mouse_move(cx.listener(|ws, e: &MouseMoveEvent, window, _| {
                 if std::mem::take(&mut ws.title_drag) && e.pressed_button == Some(MouseButton::Left)
                 {

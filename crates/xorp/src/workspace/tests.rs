@@ -1353,11 +1353,60 @@ mod workspace_tests {
         let h = viewport_height(&env, &mut vcx);
         let bottom = vcx.debug_bounds("dock-bottom").expect("bottom drawn");
         assert_eq!(f32::from(bottom.bottom()), h - STATUS_BAR_HEIGHT);
+        let left = vcx.debug_bounds("dock-left").expect("left drawn");
+        assert_eq!(f32::from(left.origin.y), TITLE_BAR_HEIGHT, "frame below");
         let frame = env
             .window
             .update(&mut vcx, |ws, window, _| ws.frame_height(window))
             .unwrap();
         assert_eq!(frame, h - TITLE_BAR_HEIGHT - STATUS_BAR_HEIGHT);
+    }
+
+    /// A modal's backdrop starts below the title bar: with each open, a
+    /// press on the bar's empty area still reaches it (arming the window
+    /// move), and a release or press elsewhere disarms it.
+    #[test]
+    fn title_bar_takes_presses_under_a_modal() {
+        use gpui::Modifiers;
+
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        let width = f32::from(vcx.update(|w, _| w.viewport_size().width));
+        let on_bar = point(px(width - 20.), px(TITLE_BAR_HEIGHT / 2.));
+        let armed = |vcx: &mut VisualTestContext| env.ws.read_with(vcx, |ws, _| ws.title_drag);
+        let press_bar = |vcx: &mut VisualTestContext| {
+            vcx.simulate_mouse_down(on_bar, MouseButton::Left, Modifiers::none());
+            let armed = armed(vcx);
+            vcx.simulate_mouse_up(on_bar, MouseButton::Left, Modifiers::none());
+            armed
+        };
+
+        vcx.simulate_keystrokes("cmd-shift-n");
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.overlay.is_some()));
+        assert!(press_bar(&mut vcx), "the form's backdrop leaves the bar");
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.overlay.is_some()));
+        vcx.simulate_keystrokes("escape");
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.overlay.is_none()));
+
+        let seg = vcx.debug_bounds("title-server").expect("server segment");
+        vcx.simulate_click(seg.center(), Modifiers::none());
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.menu.is_some()));
+        assert!(press_bar(&mut vcx), "the menu's backdrop leaves the bar");
+
+        // Armed, then released elsewhere: a later press elsewhere disarms.
+        vcx.simulate_mouse_down(on_bar, MouseButton::Left, Modifiers::none());
+        assert!(armed(&mut vcx));
+        let below = point(px(width / 2.), px(300.));
+        vcx.simulate_mouse_up(below, MouseButton::Left, Modifiers::none());
+        assert!(!armed(&mut vcx), "released off the bar");
+        // Left armed (a release GPUI never saw): the next press elsewhere
+        // disarms it.
+        env.ws.update(&mut vcx, |ws, _| ws.title_drag = true);
+        vcx.simulate_mouse_down(below, MouseButton::Left, Modifiers::none());
+        assert!(!armed(&mut vcx), "pressed off the bar");
+        vcx.simulate_mouse_up(below, MouseButton::Left, Modifiers::none());
     }
 
     /// The server segment opens that server's row menu, anchored at the
@@ -4108,9 +4157,13 @@ mod workspace_tests {
         vcx.simulate_keystrokes("cmd-shift-escape");
         tmux.settle(&mut vcx);
         assert!(vcx.debug_bounds("centre").is_none());
-        assert!(
-            vcx.debug_bounds("window-notice").is_some(),
-            "still drawn, maximized"
+        let notice = vcx
+            .debug_bounds("window-notice")
+            .expect("still drawn, maximized");
+        assert_eq!(
+            f32::from(notice.origin.y),
+            TITLE_BAR_HEIGHT + 8.,
+            "below the title bar"
         );
         env.ws.update(&mut vcx, |ws, cx| {
             ws.show_window_notice("Stop of web: done".into(), cx)
