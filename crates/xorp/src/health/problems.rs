@@ -158,7 +158,7 @@ fn disk_problems(input: &HealthInput) -> Vec<Problem> {
 }
 
 /// `disk * 100 / maxdisk`, rounded down; `None` without a positive `maxdisk`.
-fn used_pct(disk: Option<u64>, maxdisk: Option<u64>) -> Option<u64> {
+pub(crate) fn used_pct(disk: Option<u64>, maxdisk: Option<u64>) -> Option<u64> {
     let (used, max) = (disk?, maxdisk.filter(|m| *m > 0)?);
     Some((u128::from(used) * 100 / u128::from(max)) as u64)
 }

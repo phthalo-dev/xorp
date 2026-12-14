@@ -1,6 +1,7 @@
-//! The guest, node and server overviews' entities: the M4 guest detail,
-//! the M5 node page and the M7 cluster health page, made when their row is
-//! first selected and cached in [`super::overview::Overviews`].
+//! The guest, node, storage pool and server overviews' entities: the M4
+//! guest detail, the M5 node page (also, in pool mode, a storage pool's
+//! page) and the M7 cluster health page, made when their row is first
+//! selected and cached in [`super::overview::Overviews`].
 
 use super::*;
 
@@ -16,7 +17,8 @@ pub(super) struct DetailEntry {
     pub(super) _events: Subscription,
 }
 
-/// A node's overview: the M5 node page.
+/// A node's overview, the M5 node page, or a storage pool's: that page in
+/// pool mode.
 pub(super) struct NodeDetailEntry {
     pub(super) server: String,
     pub(super) data: Entity<NodeData>,
@@ -80,7 +82,34 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> NodeDetailEntry {
         let servers = self.servers.clone();
-        let data = cx.new(|cx| NodeData::new(servers.clone(), server.clone(), node, cx));
+        let data = cx.new(|cx| NodeData::new(servers, server.clone(), node, cx));
+        self.node_page(server, data, window, cx)
+    }
+
+    /// Storage pool `storage` on node `node`'s page, hidden (the visibility
+    /// sync shows it).
+    pub(super) fn new_storage_overview(
+        &mut self,
+        server: String,
+        node: String,
+        storage: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> NodeDetailEntry {
+        let servers = self.servers.clone();
+        let data = cx.new(|cx| NodeData::new_pool(servers, server.clone(), node, storage, cx));
+        self.node_page(server, data, window, cx)
+    }
+
+    /// The node page drawing `data`, its who-list clicks handled.
+    fn node_page(
+        &mut self,
+        server: String,
+        data: Entity<NodeData>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> NodeDetailEntry {
+        let servers = self.servers.clone();
         let view = cx.new(|cx| NodeDetail::new(servers, data.clone(), cx));
         let events = cx.subscribe_in(&view, window, Self::on_node_detail_event);
         NodeDetailEntry {
@@ -136,8 +165,8 @@ impl Workspace {
         }
     }
 
-    /// A guest clicked in a node's who list: its row is selected (its node
-    /// opened in the tree) and its overview shown.
+    /// A guest clicked in a node's or a pool's who list: its row is
+    /// selected (its node opened in the tree) and its overview shown.
     pub(super) fn on_node_detail_event(
         &mut self,
         view: &Entity<NodeDetail>,

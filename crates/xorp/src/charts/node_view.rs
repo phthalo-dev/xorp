@@ -8,6 +8,10 @@
 //!   storage pool, Network. Each has a header line (its latest values
 //!   against the limit), the chart, and its "who" list.
 //!
+//! In pool mode ([`NodeData::new_pool`]) it is a storage pool's page: a
+//! header (the pool's name, type, node, status and usage), the range
+//! switch, and that pool's chart and who list only.
+//!
 //! Everything shown is built when the data or the server's resources
 //! change, never in `render`: the charts and who lists are their own
 //! cached views, so hovering one chart redraws only that chart.
@@ -27,6 +31,7 @@ use super::chart::{Chart, ChartState, embed};
 use super::data::{CachedRows, HistorySource, NodeData, NodeDataEvent, RrdRows};
 use super::series::{self, ChartData, Series, Unit, format_value};
 use super::usage::{self, WhoLabel, WhoRow};
+use crate::health::problems::used_pct;
 use crate::keymap::{
     CHART_RANGE_CONTEXT, NODE_DETAIL_CONTEXT, RangeDay, RangeHour, RangeMonth, RangeWeek,
     RangeYear, Refresh,
@@ -131,6 +136,35 @@ pub fn overcommit_note(assigned: u64, total: u64) -> String {
 /// What a tab shows for a node that no longer exists.
 pub fn node_gone_text(node: &str, label: &str) -> String {
     format!("Node {node} no longer exists on {label}.")
+}
+
+/// A pool page's muted line: `{plugintype} · {node} · {status}`, each part
+/// that is known.
+pub fn pool_kind_line(plugintype: Option<&str>, node: &str, status: Option<&str>) -> String {
+    [plugintype, Some(node), status]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// A pool page's usage: `{used} of {total} ({pct}%)`. Empty unless both
+/// are known and the total is positive.
+pub fn pool_usage(disk: Option<u64>, maxdisk: Option<u64>) -> String {
+    match (disk, used_pct(disk, maxdisk)) {
+        (Some(used), Some(pct)) => format!(
+            "{} of {} ({pct}%)",
+            bytes(used as f64),
+            bytes(maxdisk.unwrap_or_default() as f64)
+        ),
+        _ => String::new(),
+    }
+}
+
+/// What a pool page shows in place of its chart while the pool isn't
+/// available.
+pub fn pool_unavailable_text(storage: &str, node: &str) -> String {
+    format!("{storage} is unavailable on {node}")
 }
 
 /// Which list a who row is in: how its value reads.
@@ -529,6 +563,8 @@ pub struct NodeDetail {
     servers: Entity<Servers>,
     focus_handle: FocusHandle,
     theme: TerminalTheme,
+    /// Pool mode: the one pool shown ([`NodeData::pool`]).
+    pool: Option<String>,
     cpu: Section,
     memory: Section,
     /// One per active pool, in [`NodeData::storages`] order.
@@ -560,7 +596,10 @@ impl NodeDetail {
                 cx.notify();
             }
         });
-        let server = data.read(cx).server.clone();
+        let (server, pool) = {
+            let data = data.read(cx);
+            (data.server.clone(), data.pool.clone())
+        };
         let servers_events = cx.subscribe(&servers, move |this, _, event, cx| {
             if matches!(event, ServersEvent::Changed(id) if *id == server) {
                 this.refresh_lists(cx);
@@ -571,6 +610,7 @@ impl NodeDetail {
             servers,
             focus_handle: cx.focus_handle(),
             theme: TerminalTheme::default_dark(),
+            pool,
             cpu: Section::new("CPU", WhoKind::Cpu, cx),
             memory: Section::new("Memory", WhoKind::Memory, cx),
             storages: Vec::new(),
@@ -617,7 +657,7 @@ impl NodeDetail {
     /// Gives each chart its source's rows for the selected range, where
     /// they changed, and rebuilds its header line.
     fn refresh_charts(&mut self, cx: &mut Context<Self>) {
-        let (range, node, storages) = {
+        let (range, node, storages, pool) = {
             let data = self.data.read(cx);
             let storages: Vec<(String, Shown)> = data
                 .storages
@@ -631,6 +671,7 @@ impl NodeDetail {
                 data.range,
                 Shown::of(data.rows(&HistorySource::Node)),
                 storages,
+                data.pool.is_some(),
             )
         };
 
@@ -657,7 +698,7 @@ impl NodeDetail {
         let unchanged = |was: Option<&(Timeframe, Shown)>, now: &Shown| {
             was.is_some_and(|(tf, shown)| *tf == range && shown.same(now))
         };
-        if !unchanged(self.node_shown.as_ref(), &node) {
+        if !pool && !unchanged(self.node_shown.as_ref(), &node) {
             self.show_node(&node, range, cx);
             self.node_shown = Some((range, node));
         }
@@ -738,8 +779,9 @@ impl NodeDetail {
                 .state(&data.server)
                 .map_or(&[], |s| s.resources.as_slice());
             let node = data.node.as_str();
+            let pool = self.pool.is_some();
             let network = match &data.net {
-                (Some(prev), Some(now)) => usage::net_who(prev, now, node, resources),
+                (Some(prev), Some(now)) if !pool => usage::net_who(prev, now, node, resources),
                 _ => Vec::new(),
             };
             let storages: Vec<Vec<WhoRow>> = self
@@ -755,15 +797,18 @@ impl NodeDetail {
                 _ => None,
             });
             let note = total
+                .filter(|_| !pool)
                 .and_then(|total| usage::overcommit(node, resources, total))
                 .map(|(assigned, total)| SharedString::from(overcommit_note(assigned, total)));
-            (
-                usage::cpu_who(node, resources),
-                usage::memory_who(node, resources),
-                network,
-                storages,
-                note,
-            )
+            let (cpu, memory) = if pool {
+                (Vec::new(), Vec::new())
+            } else {
+                (
+                    usage::cpu_who(node, resources),
+                    usage::memory_who(node, resources),
+                )
+            };
+            (cpu, memory, network, storages, note)
         };
         self.cpu.who.update(cx, |l, cx| l.set_rows(cpu, cx));
         self.memory.who.update(cx, |l, cx| l.set_rows(memory, cx));
@@ -780,11 +825,58 @@ impl NodeDetail {
         }
     }
 
+    /// The sections drawn: in pool mode, just the pool's.
     fn sections(&self) -> impl Iterator<Item = &Section> {
-        [&self.cpu, &self.memory]
+        let node = self.pool.is_none();
+        node.then_some([&self.cpu, &self.memory])
             .into_iter()
+            .flatten()
             .chain(self.storages.iter().map(|(_, s)| s))
-            .chain(std::iter::once(&self.network))
+            .chain(node.then_some(&self.network))
+    }
+
+    /// The pool's resource in its server's list.
+    fn pool_resource<'a>(&self, pool: &str, cx: &'a App) -> Option<&'a Resource> {
+        let data = self.data.read(cx);
+        let state = self.servers.read(cx).state(&data.server)?;
+        state.resources.iter().find(|r| {
+            matches!(r, Resource::Storage { node, storage, .. }
+                if *node == data.node && storage == pool)
+        })
+    }
+
+    /// A pool page's header: its name, then its type, node and status
+    /// (muted), then its usage.
+    fn pool_header(&self, pool: &str, cx: &App) -> AnyElement {
+        let (kind, usage) = match self.pool_resource(pool, cx) {
+            Some(Resource::Storage {
+                node,
+                plugintype,
+                disk,
+                maxdisk,
+                status,
+                ..
+            }) => (
+                pool_kind_line(plugintype.as_deref(), node, status.as_deref()),
+                pool_usage(*disk, *maxdisk),
+            ),
+            _ => (self.data.read(cx).node.clone(), String::new()),
+        };
+        div()
+            .debug_selector(|| "pool-header".into())
+            .flex()
+            .flex_wrap()
+            .items_baseline()
+            .gap(px(10.))
+            .child(
+                div()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(pool.to_owned()),
+            )
+            .child(div().text_color(self.theme.ansi[8]).child(kind))
+            .child(div().font_features(tabular()).child(usage))
+            .into_any_element()
     }
 
     fn header(&self, name: &str, gone: bool) -> AnyElement {
@@ -875,8 +967,18 @@ impl Render for NodeDetail {
                 .into_any_element()
         } else {
             let switch = range_switch(range, &self.theme, cx, Self::set_range);
-            let sections: Vec<AnyElement> =
+            let mut sections: Vec<AnyElement> =
                 self.sections().map(|s| s.render(cx, &self.theme)).collect();
+            if let Some(pool) = &self.pool
+                && self.storages.is_empty()
+            {
+                sections.push(
+                    div()
+                        .text_color(self.theme.ansi[8])
+                        .child(pool_unavailable_text(pool, &name))
+                        .into_any_element(),
+                );
+            }
             div()
                 .flex_1()
                 .min_h_0()
@@ -916,7 +1018,10 @@ impl Render for NodeDetail {
             .bg(self.theme.background)
             .text_color(self.theme.foreground)
             .text_size(px(13.))
-            .child(self.header(&name, gone))
+            .child(match &self.pool {
+                Some(pool) => self.pool_header(pool, cx),
+                None => self.header(&name, gone),
+            })
             .child(content)
     }
 }
@@ -981,6 +1086,26 @@ mod tests {
         );
         let labels: Vec<_> = Timeframe::ALL.into_iter().map(range_label).collect();
         assert_eq!(labels, ["Hour", "Day", "Week", "Month", "Year"]);
+    }
+
+    #[test]
+    fn pool_header_copy() {
+        assert_eq!(
+            pool_kind_line(Some("zfspool"), "pve1", Some("available")),
+            "zfspool · pve1 · available"
+        );
+        assert_eq!(pool_kind_line(None, "pve1", None), "pve1");
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(
+            pool_usage(Some(40 * gib), Some(100 * gib)),
+            "40.0 GiB of 100 GiB (40%)"
+        );
+        assert_eq!(pool_usage(Some(1), Some(0)), "", "no size");
+        assert_eq!(pool_usage(None, Some(100)), "");
+        assert_eq!(
+            pool_unavailable_text("nfs", "pve2"),
+            "nfs is unavailable on pve2"
+        );
     }
 
     fn row(label: WhoLabel, value: f64, of: Option<f64>, allocated: bool) -> WhoRow {

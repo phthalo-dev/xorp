@@ -1553,6 +1553,91 @@ mod workspace_tests {
         }
     }
 
+    /// Storage pool `storage` on pve1 of server s1's cached page: its data
+    /// and its view.
+    fn pool(
+        env: &Env,
+        storage: &str,
+        cx: &mut TestAppContext,
+    ) -> (Entity<NodeData>, Entity<NodeDetail>) {
+        env.ws.read_with(cx, |ws, _| {
+            ws.overviews
+                .storage("s1", "pve1", storage)
+                .map(|d| (d.data.clone(), d.view.clone()))
+                .expect("the storage overview is cached")
+        })
+    }
+
+    /// A storage pool row shows its pool page: that pool's chart, no node
+    /// charts.
+    #[test]
+    fn storage_row_shows_pool_page() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab_with(&env, vec![storage_at("local", 40)], &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let found = env
+            .window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.select_row(&storage_key("local"), window, cx)
+            })
+            .unwrap();
+        assert!(found, "the tree has the row");
+        vcx.run_until_parked();
+        assert_eq!(shown(&env, &mut vcx), Some(storage_key("local")));
+        assert!(env.ws.read_with(&vcx, |ws, _| matches!(
+            ws.overviews.cache.get(&storage_key("local")),
+            Some(Overview::Storage(_))
+        )));
+        let (data, _) = pool(&env, "local", &mut vcx);
+        assert!(data.read_with(&vcx, |d, _| d.visible));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(vcx.debug_bounds("pool-header").is_some());
+        assert!(vcx.debug_bounds("node-chart:local").is_some());
+        assert!(vcx.debug_bounds("node-chart:CPU").is_none());
+        assert!(vcx.debug_bounds("overview-placeholder").is_none());
+    }
+
+    /// A pool page's range survives selecting another row and coming back,
+    /// in the same entity; hidden, it doesn't poll.
+    #[test]
+    fn pool_page_keeps_range() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab_with(&env, vec![storage_at("local", 40)], &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        focus_overview(&env, storage_key("local"), &mut vcx);
+        vcx.simulate_keystrokes("3");
+        let (data, _) = pool(&env, "local", &mut vcx);
+        assert_eq!(data.read_with(&vcx, |d, _| d.range), Timeframe::Week);
+        vcx.simulate_keystrokes("cmd-shift-r");
+        assert_eq!(data.read_with(&vcx, |d, _| d.refreshes()), 1);
+        show_guest(&env, 101, &mut vcx);
+        assert!(!data.read_with(&vcx, |d, _| d.visible), "hidden: no polls");
+        select(&env, storage_key("local"), &mut vcx);
+        let (again, _) = pool(&env, "local", &mut vcx);
+        assert_eq!(again, data, "the same entity");
+        assert_eq!(again.read_with(&vcx, |d, _| d.range), Timeframe::Week);
+        assert!(again.read_with(&vcx, |d, _| d.visible));
+    }
+
+    /// A guest clicked in a pool page's who list selects its row and shows
+    /// its overview.
+    #[test]
+    fn pool_page_who_click_opens_guest() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab_with(&env, vec![storage_at("local", 40)], &mut cx);
+        select(&env, storage_key("local"), &mut cx);
+        let (_, view) = pool(&env, "local", &mut cx);
+        view.update(&mut cx, |_, cx| {
+            cx.emit(NodeDetailEvent::OpenGuest { vmid: 101 })
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&env, &mut cx), Some(guest_key(101)));
+        assert_eq!(sidebar_selected(&env, &mut cx), Some(guest_key(101)));
+    }
+
     /// A server row (and, at launch, the first server, selected for the
     /// user) shows its health page, not the placeholder.
     #[test]

@@ -11,9 +11,10 @@
 //! hidden or the bottom dock is maximized (the centre isn't drawn).
 //!
 //! A guest row shows the M4 detail view, a node row the M5 node page, a
-//! server row its cluster health, and a storage branch or storage pool row
-//! a placeholder: its name, then "Overview coming soon". With no server configured but a session
-//! open, the centre offers Add server… instead.
+//! server row its cluster health, a storage pool row the node page in pool
+//! mode, and a storage branch row a placeholder: its name, then "Overview
+//! coming soon". With no server configured but a session open, the centre
+//! offers Add server… instead.
 
 use super::details::{DetailEntry, NodeDetailEntry, ServerHealthEntry};
 use super::*;
@@ -33,7 +34,9 @@ pub(super) enum Overview {
     Guest(DetailEntry),
     Node(NodeDetailEntry),
     Server(ServerHealthEntry),
-    /// A storage branch or storage pool row (M7 fills these in).
+    /// A storage pool: the node page in pool mode.
+    Storage(NodeDetailEntry),
+    /// A storage branch row (M7 fills it in).
     Placeholder(RowKey),
 }
 
@@ -42,7 +45,7 @@ impl Overview {
     fn focus_handle(&self, cx: &App) -> Option<FocusHandle> {
         match self {
             Overview::Guest(d) => Some(d.view.focus_handle(cx)),
-            Overview::Node(d) => Some(d.view.focus_handle(cx)),
+            Overview::Node(d) | Overview::Storage(d) => Some(d.view.focus_handle(cx)),
             Overview::Server(d) => Some(d.view.focus_handle(cx)),
             Overview::Placeholder(_) => None,
         }
@@ -52,7 +55,9 @@ impl Overview {
     fn set_visible(&self, visible: bool, cx: &mut App) {
         match self {
             Overview::Guest(d) => d.data.update(cx, |d, cx| d.set_visible(visible, cx)),
-            Overview::Node(d) => d.data.update(cx, |d, cx| d.set_visible(visible, cx)),
+            Overview::Node(d) | Overview::Storage(d) => {
+                d.data.update(cx, |d, cx| d.set_visible(visible, cx))
+            }
             Overview::Server(d) => d.data.update(cx, |d, cx| d.set_visible(visible, cx)),
             Overview::Placeholder(_) => {}
         }
@@ -92,9 +97,10 @@ impl Overviews {
         })
     }
 
+    /// The node pages, storage pool pages included.
     pub(super) fn nodes(&self) -> impl Iterator<Item = &NodeDetailEntry> {
         self.cache.values().filter_map(|o| match o {
-            Overview::Node(d) => Some(d),
+            Overview::Node(d) | Overview::Storage(d) => Some(d),
             _ => None,
         })
     }
@@ -125,6 +131,25 @@ impl Overviews {
             node: node.to_owned(),
         }) {
             Some(Overview::Node(d)) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// Storage pool `storage` on node `node` of server `server`'s overview,
+    /// if made.
+    #[cfg(test)]
+    pub(super) fn storage(
+        &self,
+        server: &str,
+        node: &str,
+        storage: &str,
+    ) -> Option<&NodeDetailEntry> {
+        match self.cache.get(&RowKey::Storage {
+            server: server.to_owned(),
+            node: node.to_owned(),
+            storage: storage.to_owned(),
+        }) {
+            Some(Overview::Storage(d)) => Some(d),
             _ => None,
         }
     }
@@ -178,6 +203,17 @@ impl Workspace {
                 RowKey::Server(server) => {
                     Overview::Server(self.new_server_overview(server.clone(), window, cx))
                 }
+                RowKey::Storage {
+                    server,
+                    node,
+                    storage,
+                } => Overview::Storage(self.new_storage_overview(
+                    server.clone(),
+                    node.clone(),
+                    storage.clone(),
+                    window,
+                    cx,
+                )),
                 _ => Overview::Placeholder(key.clone()),
             };
             self.overviews.cache.insert(key.clone(), overview);
@@ -459,7 +495,7 @@ impl Workspace {
                     .clone()
                     .cached(StyleRefinement::default().size_full())
                     .into_any_element(),
-                Some(Overview::Node(d)) => d
+                Some(Overview::Node(d) | Overview::Storage(d)) => d
                     .view
                     .clone()
                     .cached(StyleRefinement::default().size_full())
