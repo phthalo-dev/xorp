@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashSet};
 use proxmox_api::{GuestKind, Resource};
 
 /// A row's stable identity across refreshes.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RowKey {
     Server(String),
     Node {
@@ -542,6 +542,41 @@ pub fn on_right(rows: &[Row], i: usize) -> TreeAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Externally tagged: `{"Guest": {"server": .., "vmid": ..}}`.
+    #[test]
+    fn row_key_round_trips_externally_tagged() {
+        let keys = [
+            RowKey::Server("s".into()),
+            RowKey::Node {
+                server: "s".into(),
+                node: "n".into(),
+            },
+            RowKey::Guest {
+                server: "s".into(),
+                vmid: 101,
+            },
+            RowKey::StorageGroup {
+                server: "s".into(),
+                node: "n".into(),
+            },
+            RowKey::Storage {
+                server: "s".into(),
+                node: "n".into(),
+                storage: "local".into(),
+            },
+        ];
+        for k in keys {
+            let json = serde_json::to_string(&k).unwrap();
+            assert_eq!(serde_json::from_str::<RowKey>(&json).unwrap(), k);
+        }
+        let g = serde_json::to_value(RowKey::Guest {
+            server: "s".into(),
+            vmid: 7,
+        })
+        .unwrap();
+        assert_eq!(g, serde_json::json!({"Guest": {"server": "s", "vmid": 7}}));
+    }
 
     fn node(name: &str, status: &str) -> Resource {
         Resource::Node {

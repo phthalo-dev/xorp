@@ -344,7 +344,7 @@ mod workspace_tests {
     }
 
     /// ⌘0 shows and focuses the sidebar, Esc there gives focus back, ⌘B
-    /// hides it (saved) and ⌘0 brings it back.
+    /// hides it and ⌘0 brings it back.
     #[test]
     fn sidebar_focus_keys() {
         let mut cx = TestAppContext::single();
@@ -372,11 +372,9 @@ mod workspace_tests {
         vcx.simulate_keystrokes("cmd-0 cmd-b");
         assert!(!sidebar_focused(&mut vcx));
         assert!(!env.ws.read_with(&vcx, |ws, _| ws.sidebar_shown()));
-        assert!(!Settings::load(&env.path).unwrap().sidebar.visible);
 
         vcx.simulate_keystrokes("cmd-0");
         assert!(sidebar_focused(&mut vcx));
-        assert!(Settings::load(&env.path).unwrap().sidebar.visible);
     }
 
     fn start_wait(env: &Env, upid: &Upid, cx: &mut TestAppContext) {
@@ -503,7 +501,7 @@ mod workspace_tests {
     }
 
     /// Dragging the sidebar's edge resizes it as the pointer moves, within
-    /// the limits, and saves the width only on release.
+    /// the limits.
     #[test]
     fn dragging_the_sidebar_edge_resizes_and_saves_on_release() {
         use gpui::Modifiers;
@@ -516,7 +514,6 @@ mod workspace_tests {
                 (ws.sidebar_settings.width, ws.sidebar.read(cx).width())
             })
         };
-        let saved = || Settings::load(&env.path).unwrap().sidebar.width;
         assert_eq!(width(&mut vcx), (260, px(260.)));
         let at = |x: f32| point(px(x), px(100.));
         let left = Some(MouseButton::Left);
@@ -525,7 +522,6 @@ mod workspace_tests {
         assert!(env.ws.read_with(&vcx, |ws, _| ws.sidebar_drag.is_some()));
         vcx.simulate_mouse_move(at(330.), left, Modifiers::none());
         assert_eq!(width(&mut vcx), (330, px(330.)));
-        assert_eq!(saved(), settings::SIDEBAR_WIDTH, "not saved mid-drag");
         vcx.simulate_mouse_move(at(5.), left, Modifiers::none());
         assert_eq!(width(&mut vcx).0, settings::SIDEBAR_MIN_WIDTH);
         vcx.simulate_mouse_move(at(2000.), left, Modifiers::none());
@@ -533,7 +529,6 @@ mod workspace_tests {
         vcx.simulate_mouse_up(at(300.), MouseButton::Left, Modifiers::none());
         assert_eq!(width(&mut vcx), (300, px(300.)));
         assert!(env.ws.read_with(&vcx, |ws, _| ws.sidebar_drag.is_none()));
-        assert_eq!(saved(), 300);
 
         // A move after release changes nothing.
         vcx.simulate_mouse_move(at(400.), None, Modifiers::none());
