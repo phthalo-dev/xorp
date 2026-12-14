@@ -1301,6 +1301,22 @@ mod tests {
         );
     }
 
+    /// ⌘⇧R in a focused node tab reloads every series.
+    #[test]
+    fn cmd_shift_r_refreshes() {
+        let mut cx = TestAppContext::single();
+        let mut env = env(&mut cx);
+        let vcx = &mut env.vcx;
+        let view = env.view.clone();
+        vcx.update(|window, cx| {
+            let handle = view.read(cx).focus_handle.clone();
+            window.focus(&handle, cx)
+        });
+        assert_eq!(env.data.read_with(vcx, |d, _| d.refreshes()), 0);
+        vcx.simulate_keystrokes("cmd-shift-r");
+        assert_eq!(env.data.read_with(vcx, |d, _| d.refreshes()), 1);
+    }
+
     /// Clicking a guest in a who list asks for its tab.
     #[test]
     fn who_row_click_emits_open_guest() {

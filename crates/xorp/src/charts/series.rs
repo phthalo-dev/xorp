@@ -88,7 +88,7 @@ fn node_used(r: &NodeRrdRow) -> Option<f64> {
 
 pub fn node_memory(rows: &[NodeRrdRow]) -> ChartData {
     let used = series("Used", rows, |r| r.time, node_used);
-    let has_cache = rows.iter().any(|r| r.arcsize.is_some());
+    let has_cache = rows.iter().any(|r| r.arcsize.is_some_and(|a| a > 0.0));
     let band = has_cache.then(|| {
         series(
             "ZFS cache",
@@ -527,6 +527,18 @@ mod tests {
 
     fn vals(s: &Series) -> Vec<Option<f64>> {
         s.points.iter().map(|p| p.v).collect()
+    }
+
+    /// No ZFS: an ARC of zero draws no band.
+    #[test]
+    fn zero_arc_has_no_band() {
+        let row = NodeRrdRow {
+            memtotal: Some(64.0 * G),
+            memused: Some(20.0 * G),
+            arcsize: Some(0.0),
+            ..node(1)
+        };
+        assert!(node_memory(&[row]).band.is_none());
     }
 
     #[test]

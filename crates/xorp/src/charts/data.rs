@@ -423,6 +423,9 @@ pub struct NodeData {
     /// The 1 s timer; only while visible.
     timer: Option<Task<()>>,
     _servers_sub: Subscription,
+    /// Tests: how many times `refresh_all` ran.
+    #[cfg(test)]
+    refreshes: usize,
 }
 
 impl EventEmitter<NodeDataEvent> for NodeData {}
@@ -456,6 +459,8 @@ impl NodeData {
             requests: HashMap::new(),
             timer: None,
             _servers_sub: sub,
+            #[cfg(test)]
+            refreshes: 0,
         };
         data.sync(cx);
         data
@@ -491,8 +496,18 @@ impl NodeData {
     /// ⌘⇧R: every series (and pool content) again; the selected range at
     /// once, the others when next selected.
     pub fn refresh_all(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.refreshes += 1;
+        }
         self.clock.want_all(cx.background_executor().now());
         self.tick(cx);
+    }
+
+    /// Tests: how many times `refresh_all` ran.
+    #[cfg(test)]
+    pub(crate) fn refreshes(&self) -> usize {
+        self.refreshes
     }
 
     /// The sources this tab draws: the node, then each active pool.
@@ -572,6 +587,11 @@ impl NodeData {
         self.net_seq = seq;
         let counters = net_counters(&state.resources, &self.node);
         if counters.is_empty() && self.net.1.as_ref().is_none_or(|s| s.counters.is_empty()) {
+            return false;
+        }
+        // Proxmox refreshes these counters about every 10 s, but the list is
+        // polled every 5: equal counters are the same sample, not a new one.
+        if self.net.1.as_ref().is_some_and(|s| s.counters == counters) {
             return false;
         }
         self.net = (self.net.1.take(), Some(NetSample { at, counters }));
@@ -1580,6 +1600,35 @@ mod tests {
         tab.read_with(&cx, |d, _| {
             assert_eq!(d.net.0.as_ref().unwrap().counters[&100], (1_000, 500));
         });
+        assert_eq!(*changed.lock().unwrap(), 0);
+        env.stop(&mut cx);
+    }
+
+    /// Alternate lists carry equal counters (the server refreshes them
+    /// half as often as the poll): no new sample, so the rate stays steady.
+    #[test]
+    fn equal_counters_are_not_a_new_sample() {
+        let mut cx = TestAppContext::single();
+        let env = env(&mut cx);
+        let tab = env.tab(&mut cx);
+        env.resources(resources(true, (1_000, 500)), &mut cx);
+        cx.executor().advance_clock(secs(5));
+        env.resources(resources(true, (6_000, 1_500)), &mut cx);
+        let at = tab.read_with(&cx, |d, _| d.net.1.as_ref().unwrap().at);
+        let rate = |cx: &TestAppContext| {
+            tab.read_with(cx, |d, _| {
+                let (Some(p), Some(n)) = &d.net else { panic!() };
+                (n.counters[&100].0 - p.counters[&100].0, n.at - p.at)
+            })
+        };
+        let steady = rate(&cx);
+        let changed = changes(&tab, &mut cx);
+        for _ in 0..3 {
+            cx.executor().advance_clock(secs(5));
+            env.resources(resources(true, (6_000, 1_500)), &mut cx);
+            assert_eq!(rate(&cx), steady, "same rate on an unchanged list");
+            tab.read_with(&cx, |d, _| assert_eq!(d.net.1.as_ref().unwrap().at, at));
+        }
         assert_eq!(*changed.lock().unwrap(), 0);
         env.stop(&mut cx);
     }

@@ -50,6 +50,9 @@ pub struct Chart {
     state: ChartState,
     /// Index of the raw sample under the pointer.
     hover: Option<usize>,
+    /// Where the pointer last was, to keep the readout under it when the
+    /// data refreshes.
+    pointer_x: Option<Pixels>,
     /// The element's bounds as last laid out, for mapping the pointer.
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     theme: ChartTheme,
@@ -71,6 +74,7 @@ impl Chart {
             timeframe: Timeframe::Hour,
             state: ChartState::Loading,
             hover: None,
+            pointer_x: None,
             bounds: Rc::default(),
             theme: ChartTheme::default_dark(),
             #[cfg(test)]
@@ -79,15 +83,19 @@ impl Chart {
     }
 
     pub fn set_data(&mut self, data: Option<ChartData>, tf: Timeframe, cx: &mut Context<Self>) {
-        // A refresh under the pointer keeps its readout, if the sample is
-        // still there.
-        let len = data
-            .as_ref()
-            .and_then(|d| d.series.first())
-            .map_or(0, |s| s.points.len());
-        self.hover = self.hover.filter(|i| *i < len && tf == self.timeframe);
+        // A refresh under the pointer keeps the readout at the pointer's
+        // position, which may now be a different sample.
+        let same = tf == self.timeframe;
         self.data = data.map(Rc::new);
         self.timeframe = tf;
+        self.hover = match (self.hover, self.pointer_x, self.bounds.get(), same) {
+            (Some(_), Some(x), Some(b), true) => self
+                .data
+                .as_ref()
+                .and_then(|d| d.series.first())
+                .and_then(|s| x_to_index(x, plot_bounds(b), &s.points)),
+            _ => None,
+        };
         cx.notify();
     }
 
@@ -129,6 +137,7 @@ impl Chart {
                 .and_then(|s| x_to_index(e.position.x, plot_bounds(b), &s.points)),
             _ => None,
         };
+        self.pointer_x = hover.map(|_| e.position.x);
         if hover != self.hover {
             self.hover = hover;
             cx.notify();
@@ -136,6 +145,7 @@ impl Chart {
     }
 
     fn on_leave(&mut self, cx: &mut Context<Self>) {
+        self.pointer_x = None;
         if self.hover.take().is_some() {
             cx.notify();
         }
@@ -654,7 +664,7 @@ impl Chart {
             rows.push(row(*color.next()?, s.name, value(s)));
         }
         if let Some(band) = &data.band {
-            rows.push(row(th.band.opacity(2.), band.name, value(band)));
+            rows.push(row(Hsla { a: 1.0, ..th.band }, band.name, value(band)));
         }
         let panel = div()
             .absolute()
@@ -668,7 +678,7 @@ impl Chart {
             .rounded(px(6.))
             .bg(th.readout_bg)
             .border_1()
-            .border_color(th.grid.opacity(2.))
+            .border_color(Hsla { a: 0.14, ..th.grid })
             .shadow_md()
             .children(rows);
         // Beside the crosshair, on whichever side has room.
@@ -737,7 +747,10 @@ impl Render for Chart {
                 let frame = Frame {
                     data: data.clone(),
                     hover: self.hover,
-                    ring: th.readout_bg.opacity(1. / th.readout_bg.a),
+                    ring: Hsla {
+                        a: 1.0,
+                        ..th.readout_bg
+                    },
                     theme: th,
                 };
                 root.child(
@@ -918,6 +931,38 @@ mod tests {
         // Leaving a clears it.
         vcx.simulate_mouse_move(point(px(600.), px(500.)), None, Modifiers::none());
         assert_eq!(a.read_with(&vcx, |c, _| c.hover()), None, "cleared");
+    }
+
+    /// A refresh under a still pointer keeps the crosshair at the pointer's
+    /// position, not at the old index.
+    #[test]
+    fn hover_follows_pointer_on_refresh() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, cx| ready(cx));
+        let chart = window.root(&mut cx).unwrap();
+        let mut vcx = VisualTestContext::from_window(window.into(), &cx);
+        vcx.run_until_parked();
+        vcx.simulate_mouse_move(point(px(200.), px(70.)), None, Modifiers::none());
+        let before = chart.read_with(&vcx, |c, _| c.hover()).unwrap();
+        // The window grows: twice the samples over the same span.
+        chart.update(&mut vcx, |c, cx| {
+            let mut d = one(pts(1_000, |i| Some((i % 30) as f64)));
+            for (i, p) in d.series[0].points.iter_mut().enumerate() {
+                p.t = 1_000_000 + i as i64 * 30;
+            }
+            c.set_data(Some(d), Timeframe::Hour, cx);
+        });
+        let after = chart.read_with(&vcx, |c, _| c.hover()).unwrap();
+        assert!(
+            after.abs_diff(before * 2) <= 2,
+            "same place: {before} -> {after}"
+        );
+        // Leaving clears the pointer; a refresh then shows nothing.
+        vcx.simulate_mouse_move(point(px(900.), px(900.)), None, Modifiers::none());
+        chart.update(&mut vcx, |c, cx| {
+            c.set_data(Some(one(pts(10, |_| Some(1.0)))), Timeframe::Hour, cx)
+        });
+        assert_eq!(chart.read_with(&vcx, |c, _| c.hover()), None);
     }
 
     #[test]
