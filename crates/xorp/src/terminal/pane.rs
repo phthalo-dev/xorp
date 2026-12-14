@@ -45,7 +45,7 @@ use crate::keymap::{
     ClearScrollback, CloseFind, Copy, Find, FindNext, FindPrev, Paste, ScrollPageDown,
     ScrollPageUp, TERMINAL_CONTEXT, TERMINAL_FIND_CONTEXT,
 };
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 /// Size the PTY is opened with; the first layout corrects it.
 pub const INITIAL_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
@@ -119,7 +119,6 @@ pub struct TerminalPane {
     dimmed: bool,
     find: Option<FindState>,
     focus_handle: FocusHandle,
-    theme: TerminalTheme,
     grid: Rc<Cell<Option<GridLayout>>>,
     size: TermSize,
     /// Display offset and cursor of the last rendered frame; hit tests use
@@ -150,7 +149,6 @@ impl TerminalPane {
             dimmed: false,
             find: None,
             focus_handle,
-            theme: TerminalTheme::default_dark(),
             grid: Rc::new(Cell::new(None)),
             size,
             rendered_offset: 0,
@@ -691,6 +689,7 @@ impl EntityInputHandler for TerminalPane {
 
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let mut snapshot = self.model.snapshot();
         self.rendered_offset = snapshot.display_offset;
         self.rendered_cursor = snapshot.cursor;
@@ -767,7 +766,7 @@ impl Render for TerminalPane {
         div()
             .relative()
             .size_full()
-            .bg(self.theme.background)
+            .bg(theme.background)
             .key_context(key_context)
             .track_focus(&self.focus_handle)
             .cursor(cursor)
@@ -793,14 +792,10 @@ impl Render for TerminalPane {
             .on_mouse_up_out(GpuiMouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
-            .child(TerminalElement::new(snapshot, self.theme.clone(), focused))
+            .child(TerminalElement::new(snapshot, theme.clone(), focused))
             .child(layout)
             .children(veil)
-            .children(
-                self.find
-                    .as_ref()
-                    .map(|find| render_find_bar(find, &self.theme)),
-            )
+            .children(self.find.as_ref().map(|find| render_find_bar(find, &theme)))
     }
 }
 

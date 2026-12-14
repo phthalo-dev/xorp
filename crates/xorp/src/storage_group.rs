@@ -16,7 +16,7 @@ use crate::charts::node_view::{bytes, tabular};
 use crate::health::problems::{FULL_PCT, used_pct};
 use crate::meter::{fraction, meter};
 use crate::servers::{Servers, ServersEvent};
-use crate::theme::{ChartTheme, TerminalTheme};
+use crate::theme::{ActiveThemeExt, ChartTheme, TerminalTheme};
 use crate::tree::RowKey;
 
 /// Widths of the type, status, bar, figures and percentage columns.
@@ -99,9 +99,6 @@ pub struct StorageGroup {
     server: String,
     node: String,
     focus_handle: FocusHandle,
-    theme: TerminalTheme,
-    /// The bars use the charts' first series colour.
-    chart: ChartTheme,
     rows: Vec<PoolRow>,
     _sub: Subscription,
 }
@@ -126,8 +123,6 @@ impl StorageGroup {
             server,
             node,
             focus_handle: cx.focus_handle(),
-            theme: TerminalTheme::default_dark(),
-            chart: ChartTheme::default_dark(),
             rows: Vec::new(),
             _sub: sub,
         };
@@ -152,14 +147,15 @@ impl StorageGroup {
     }
 
     /// The muted titles over the columns, lined up with the rows.
-    fn column_titles(&self) -> AnyElement {
+    fn column_titles(&self, cx: &App) -> AnyElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let cell = |width: f32| div().flex_none().w(px(width));
         div()
             .flex()
             .gap(px(12.))
             .px(px(6.))
             .text_size(px(12.))
-            .text_color(self.theme.ansi[8])
+            .text_color(theme.ansi[8])
             .child(div().flex_1().child("Name"))
             .child(cell(TYPE_COLUMN).child("Type"))
             .child(cell(STATUS_COLUMN).child("Status"))
@@ -169,7 +165,8 @@ impl StorageGroup {
     }
 
     fn pool_row(&self, i: usize, row: &PoolRow, cx: &mut Context<Self>) -> AnyElement {
-        let theme = &self.theme;
+        let chart = ChartTheme::from_theme(cx.theme());
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
         let key = RowKey::Storage {
             server: self.server.clone(),
@@ -181,7 +178,7 @@ impl StorageGroup {
         let fill = if warned {
             theme.ansi[3]
         } else {
-            self.chart.series[0]
+            chart.series[0]
         };
         let pct_color = if warned {
             theme.ansi[3]
@@ -250,7 +247,8 @@ impl Focusable for StorageGroup {
 
 impl Render for StorageGroup {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let muted = self.theme.ansi[8];
+        let theme = TerminalTheme::from_theme(cx.theme());
+        let muted = theme.ansi[8];
         let rows: Vec<AnyElement> = self
             .rows
             .clone()
@@ -266,8 +264,8 @@ impl Render for StorageGroup {
             .flex_col()
             .gap(px(14.))
             .p(px(16.))
-            .bg(self.theme.background)
-            .text_color(self.theme.foreground)
+            .bg(theme.background)
+            .text_color(theme.foreground)
             .text_size(px(13.))
             .child(
                 div()
@@ -291,7 +289,7 @@ impl Render for StorageGroup {
                     .flex()
                     .flex_col()
                     .gap(px(4.))
-                    .when(!self.rows.is_empty(), |d| d.child(self.column_titles()))
+                    .when(!self.rows.is_empty(), |d| d.child(self.column_titles(cx)))
                     .children(rows)
                     .when(self.rows.is_empty(), |d| {
                         d.child(div().px(px(6.)).text_color(muted).child("No storage"))

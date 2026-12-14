@@ -4025,6 +4025,77 @@ mod workspace_tests {
         assert!(vcx.debug_bounds("window-notice").is_some(), "a new one too");
     }
 
+    /// A theme notice raised before any window exists (an unknown theme at
+    /// startup) is shown once the first window opens.
+    #[test]
+    fn theme_notice_before_window_is_shown() {
+        use crate::theme::global;
+        use crate::theme::registry::{Catalog, ThemeDirs, scan};
+        use crate::theme::resolve::Appearance;
+
+        let mut cx = TestAppContext::single();
+        let tmp = tempfile::tempdir().unwrap();
+        let (catalog, errors) = scan(&ThemeDirs::for_home(tmp.path()), &Catalog::default());
+        cx.update(|cx| {
+            global::init(
+                catalog,
+                errors,
+                settings::ThemeSetting::Static("Nope".into()),
+                // The test window's own appearance.
+                Appearance::Light,
+                cx,
+            )
+        });
+        let env = open(with_lab(&[]), &mut cx);
+        let notice = env.ws.read_with(&cx, |ws, _| ws.notice.clone());
+        assert_eq!(
+            notice.as_deref(),
+            Some("Theme “Nope” wasn't found; using Xorp Light.")
+        );
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("window-notice").is_some(), "drawn");
+
+        // One raised while the window is open shows too.
+        vcx.update(|_, cx| global::set_setting(settings::ThemeSetting::Static("Gone".into()), cx));
+        vcx.run_until_parked();
+        assert_eq!(
+            env.ws.read_with(&vcx, |ws, _| ws.notice.clone()).as_deref(),
+            Some("Theme “Gone” wasn't found; using Xorp Light.")
+        );
+    }
+
+    /// The window's light/dark appearance drives the active theme: GPUI
+    /// reports it as the window opens (the test window is light), and a
+    /// later change re-resolves.
+    #[test]
+    fn appearance_change_updates_active_theme() {
+        use crate::theme::global::{self, ActiveThemeExt};
+        use crate::theme::registry::{Catalog, ThemeDirs, scan};
+        use crate::theme::resolve::Appearance;
+
+        let mut cx = TestAppContext::single();
+        let tmp = tempfile::tempdir().unwrap();
+        let (catalog, errors) = scan(&ThemeDirs::for_home(tmp.path()), &Catalog::default());
+        cx.update(|cx| {
+            global::init(
+                catalog,
+                errors,
+                settings::ThemeSetting::default(),
+                Appearance::Dark,
+                cx,
+            )
+        });
+        let name = |cx: &mut TestAppContext| cx.update(|cx| cx.theme().name.to_string());
+        assert_eq!(name(&mut cx), "Xorp Dark");
+        let env = open(with_lab(&[]), &mut cx);
+        assert_eq!(name(&mut cx), "Xorp Light", "the window's own appearance");
+        cx.update(|cx| global::set_system_appearance(Appearance::Dark, cx));
+        cx.run_until_parked();
+        assert_eq!(name(&mut cx), "Xorp Dark");
+        assert_eq!(env.ws.read_with(&cx, |ws, _| ws.notice.clone()), None);
+    }
+
     /// First launch with a server and no saved sessions: focus starts in
     /// Resources, not the empty Terminal panel.
     #[test]

@@ -24,7 +24,7 @@ use super::{Workspace, Zone};
 use crate::dock::{DockLayout, DockSide, PanelId};
 use crate::keymap::{DockBottom, DockLeft, DockRight, MenuClose, PANEL_MENU_CONTEXT};
 use crate::settings;
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 /// A dock header's height.
 const HEADER_HEIGHT: f32 = 26.;
@@ -78,7 +78,6 @@ pub enum PanelMenuEvent {
 pub struct PanelMenu {
     current: DockSide,
     focus_handle: FocusHandle,
-    theme: TerminalTheme,
 }
 
 impl EventEmitter<PanelMenuEvent> for PanelMenu {}
@@ -88,7 +87,6 @@ impl PanelMenu {
         PanelMenu {
             current,
             focus_handle: cx.focus_handle(),
-            theme: TerminalTheme::default_dark(),
         }
     }
 
@@ -115,7 +113,7 @@ impl Focusable for PanelMenu {
 
 impl Render for PanelMenu {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = &self.theme;
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
         let rows = self.items().into_iter().map(|(side, enabled)| {
             div()
@@ -648,7 +646,7 @@ impl Workspace {
         let shown = self.shown_panel(side)?;
         let height = f32::from(window.viewport_size().height);
         let size = px(self.layout.size(side, height));
-        let theme = &self.theme;
+        let theme = TerminalTheme::from_theme(cx.theme());
         let border = theme.selection.opacity(0.6);
         let body = match shown {
             PanelId::Resources => self
@@ -700,7 +698,7 @@ impl Workspace {
         shown: PanelId,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let theme = &self.theme;
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
         let bg = theme.ansi[0].opacity(0.6).blend(theme.background);
         let tabs = self.drawn_panels(side).into_iter().map(|panel| {

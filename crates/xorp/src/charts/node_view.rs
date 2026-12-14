@@ -37,7 +37,7 @@ use crate::keymap::{
     RangeYear, Refresh,
 };
 use crate::servers::{Servers, ServersEvent};
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 /// How much a stale tab's content is dimmed (as a guest overview's).
 pub(crate) const STALE_OPACITY: f32 = 0.55;
@@ -288,7 +288,6 @@ pub struct WhoList {
     kind: WhoKind,
     rows: Vec<WhoRow>,
     show_all: bool,
-    theme: TerminalTheme,
     #[cfg(test)]
     renders: usize,
 }
@@ -301,7 +300,6 @@ impl WhoList {
             kind,
             rows: Vec::new(),
             show_all: false,
-            theme: TerminalTheme::default_dark(),
             #[cfg(test)]
             renders: 0,
         }
@@ -348,7 +346,7 @@ impl Render for WhoList {
         {
             self.renders += 1;
         }
-        let theme = &self.theme;
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
         let kind = self.kind;
         let rows = self.shown().iter().enumerate().map(|(i, row)| {
@@ -562,7 +560,6 @@ pub struct NodeDetail {
     data: Entity<NodeData>,
     servers: Entity<Servers>,
     focus_handle: FocusHandle,
-    theme: TerminalTheme,
     /// Pool mode: the one pool shown ([`NodeData::pool`]).
     pool: Option<String>,
     cpu: Section,
@@ -609,7 +606,6 @@ impl NodeDetail {
             data,
             servers,
             focus_handle: cx.focus_handle(),
-            theme: TerminalTheme::default_dark(),
             pool,
             cpu: Section::new("CPU", WhoKind::Cpu, cx),
             memory: Section::new("Memory", WhoKind::Memory, cx),
@@ -848,6 +844,7 @@ impl NodeDetail {
     /// A pool page's header: its name, then its type, node and status
     /// (muted), then its usage.
     fn pool_header(&self, pool: &str, cx: &App) -> AnyElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let (kind, usage) = match self.pool_resource(pool, cx) {
             Some(Resource::Storage {
                 node,
@@ -874,17 +871,18 @@ impl NodeDetail {
                     .font_weight(FontWeight::MEDIUM)
                     .child(pool.to_owned()),
             )
-            .child(div().text_color(self.theme.ansi[8]).child(kind))
+            .child(div().text_color(theme.ansi[8]).child(kind))
             .child(div().font_features(tabular()).child(usage))
             .into_any_element()
     }
 
-    fn header(&self, name: &str, gone: bool) -> AnyElement {
-        let muted = self.theme.ansi[8];
+    fn header(&self, name: &str, gone: bool, cx: &App) -> AnyElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
+        let muted = theme.ansi[8];
         let dot = if gone {
             muted.opacity(0.5)
         } else if self.online {
-            self.theme.ansi[2]
+            theme.ansi[2]
         } else {
             muted
         };
@@ -941,6 +939,7 @@ impl Focusable for NodeDetail {
 
 impl Render for NodeDetail {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let (name, server, gone, stale, range) = {
             let data = self.data.read(cx);
             (
@@ -966,15 +965,15 @@ impl Render for NodeDetail {
                 .child(node_gone_text(&name, &label))
                 .into_any_element()
         } else {
-            let switch = range_switch(range, &self.theme, cx, Self::set_range);
+            let switch = range_switch(range, &theme, cx, Self::set_range);
             let mut sections: Vec<AnyElement> =
-                self.sections().map(|s| s.render(cx, &self.theme)).collect();
+                self.sections().map(|s| s.render(cx, &theme)).collect();
             if let Some(pool) = &self.pool
                 && self.storages.is_empty()
             {
                 sections.push(
                     div()
-                        .text_color(self.theme.ansi[8])
+                        .text_color(theme.ansi[8])
                         .child(pool_unavailable_text(pool, &name))
                         .into_any_element(),
                 );
@@ -1015,12 +1014,12 @@ impl Render for NodeDetail {
             .flex_col()
             .gap(px(14.))
             .p(px(16.))
-            .bg(self.theme.background)
-            .text_color(self.theme.foreground)
+            .bg(theme.background)
+            .text_color(theme.foreground)
             .text_size(px(13.))
             .child(match &self.pool {
                 Some(pool) => self.pool_header(pool, cx),
-                None => self.header(&name, gone),
+                None => self.header(&name, gone, cx),
             })
             .child(content)
     }

@@ -35,6 +35,7 @@ pub mod tree_shell;
 pub mod window_view;
 pub mod workspace;
 
+use theme::registry::{Catalog, ThemeDirs, scan};
 use workspace::{APP_TITLE, Workspace};
 
 /// The menu bar. Copy and Paste dispatch the terminal's own actions, so they
@@ -49,6 +50,22 @@ fn app_menus() -> Vec<Menu> {
     ]
 }
 
+fn open_main_window(cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
+    cx.open_window(
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions {
+                title: Some(APP_TITLE.into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        |window, cx| cx.new(|cx| Workspace::new(window, cx)),
+    )
+    .detach_and_log_err(cx);
+}
+
 fn main() {
     application().run(|cx: &mut App| {
         keymap::bind_keys(cx);
@@ -61,19 +78,32 @@ fn main() {
             }
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(1000.), px(700.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(APP_TITLE.into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| Workspace::new(window, cx)),
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
+
+        let setting = settings::settings_path()
+            .as_deref()
+            .map(settings::Settings::load_or_default)
+            .unwrap_or_default()
+            .theme;
+        // With no home folder (never on macOS), an empty system folder:
+        // the built-ins only.
+        let home = dirs::home_dir().unwrap_or_else(|| "/var/empty".into());
+        let dirs = ThemeDirs::for_home(&home);
+        // The themes are read off the UI thread; the window opens once they
+        // are, already in the user's theme.
+        let scanned = cx.background_executor().spawn({
+            let dirs = dirs.clone();
+            async move { scan(&dirs, &Catalog::default()) }
+        });
+        cx.spawn(async move |cx| {
+            let (catalog, errors) = scanned.await;
+            cx.update(|cx| {
+                let system = cx.window_appearance().into();
+                theme::global::init(catalog, errors, setting, system, cx);
+                open_main_window(cx);
+                theme::global::spawn_watcher(dirs, cx);
+                cx.activate(true);
+            });
+        })
+        .detach();
     });
 }

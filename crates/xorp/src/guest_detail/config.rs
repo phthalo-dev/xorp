@@ -27,7 +27,7 @@ use crate::guest_detail::{DetailData, DetailKind};
 use crate::keymap::{DiscardConfig, GUEST_CONFIG_CONTEXT, SaveConfig};
 use crate::servers::{Servers, ServersEvent, TaskOutcome};
 use crate::text_input::TextInput;
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 /// The copy table's conflict text.
 pub const CONFLICT_TEXT: &str =
@@ -536,13 +536,12 @@ pub struct ConfigSection {
     /// A row was added: empty the new-row inputs on the next draw.
     clear_new_row: bool,
     focus_handle: FocusHandle,
-    theme: TerminalTheme,
     _subs: Vec<Subscription>,
 }
 
 impl ConfigSection {
     pub fn new(servers: Entity<Servers>, data: Entity<DetailData>, cx: &mut Context<Self>) -> Self {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let input = |placeholder: &str, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_owned();
             cx.new(|cx| TextInput::new(placeholder, theme.foreground, theme.cursor, cx))
@@ -590,7 +589,6 @@ impl ConfigSection {
             sync_inputs: true,
             clear_new_row: false,
             focus_handle: cx.focus_handle(),
-            theme,
             _subs: subs,
         };
         section.on_data(cx);
@@ -894,7 +892,7 @@ impl ConfigSection {
             let entry = match old.iter().position(|(k, _, _)| *k == row.key) {
                 Some(i) => old.swap_remove(i),
                 None => {
-                    let theme = &self.theme;
+                    let theme = TerminalTheme::from_theme(cx.theme());
                     let (fg, cursor) = (theme.foreground, theme.cursor);
                     let input = cx.new(|cx| TextInput::new("", fg, cursor, cx));
                     let key = row.key.clone();
@@ -921,7 +919,8 @@ impl ConfigSection {
             .map(|(_, i, _)| i)
     }
 
-    fn boxed(&self, input: &Entity<TextInput>) -> gpui::Div {
+    fn boxed(&self, input: &Entity<TextInput>, cx: &App) -> gpui::Div {
+        let theme = TerminalTheme::from_theme(cx.theme());
         div()
             .flex_1()
             .min_w(px(120.))
@@ -929,23 +928,25 @@ impl ConfigSection {
             .py(px(4.))
             .rounded(px(5.))
             .border_1()
-            .border_color(self.theme.selection)
-            .bg(self.theme.ansi[0].opacity(0.5))
+            .border_color(theme.selection)
+            .bg(theme.ansi[0].opacity(0.5))
             .child(input.clone())
     }
 
-    fn error_line(&self, text: impl Into<String>) -> AnyElement {
+    fn error_line(&self, text: impl Into<String>, cx: &App) -> AnyElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         div()
             .text_size(px(12.))
-            .text_color(self.theme.ansi[1])
+            .text_color(theme.ansi[1])
             .child(text.into())
             .into_any_element()
     }
 
     /// Key `key`'s pending change, as a line under its row.
-    fn pending_line(&self, form: &ConfigForm, key: &str) -> Option<AnyElement> {
+    fn pending_line(&self, form: &ConfigForm, key: &str, cx: &App) -> Option<AnyElement> {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let entry = form.pending().iter().find(|p| p.key == key)?;
-        let muted = self.theme.ansi[8];
+        let muted = theme.ansi[8];
         let current = entry.value.clone().unwrap_or_else(|| "—".to_owned());
         if entry.delete {
             return Some(
@@ -953,7 +954,7 @@ impl ConfigSection {
                     .flex()
                     .gap(px(4.))
                     .text_size(px(12.))
-                    .text_color(self.theme.ansi[3])
+                    .text_color(theme.ansi[3])
                     .child(div().line_through().child(current))
                     .child(div().text_color(muted).child("(applies on reboot)"))
                     .into_any_element(),
@@ -966,14 +967,15 @@ impl ConfigSection {
         Some(
             div()
                 .text_size(px(12.))
-                .text_color(self.theme.ansi[3])
+                .text_color(theme.ansi[3])
                 .child(pending_text(&current, pending))
                 .into_any_element(),
         )
     }
 
     fn field_row(&self, form: &ConfigForm, field: Field, cx: &mut Context<Self>) -> AnyElement {
-        let muted = self.theme.ansi[8];
+        let theme = TerminalTheme::from_theme(cx.theme());
+        let muted = theme.ansi[8];
         let control =
             match field {
                 Field::OnBoot => {
@@ -996,7 +998,7 @@ impl ConfigSection {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(self.boxed(&self.inputs[index]));
+                        .child(self.boxed(&self.inputs[index], cx));
                     if field == Field::Memory {
                         row = row.children(
                             memory_text(form.value(Field::Memory))
@@ -1024,8 +1026,8 @@ impl ConfigSection {
                     .flex_col()
                     .gap(px(2.))
                     .child(control)
-                    .children(self.pending_line(form, key))
-                    .children(self.field_message(field).map(|m| self.error_line(m))),
+                    .children(self.pending_line(form, key, cx))
+                    .children(self.field_message(field).map(|m| self.error_line(m, cx))),
             )
             .into_any_element()
     }
@@ -1037,7 +1039,8 @@ impl ConfigSection {
         row: &RawRow,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let muted = self.theme.ansi[8];
+        let theme = TerminalTheme::from_theme(cx.theme());
+        let muted = theme.ansi[8];
         let value = match self.raw_input(&row.key).filter(|_| row.editable) {
             Some(input) => {
                 let key = row.key.clone();
@@ -1045,13 +1048,13 @@ impl ConfigSection {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(self.boxed(input))
+                    .child(self.boxed(input, cx))
                     .child(
                         div()
                             .id(("config-remove", index))
                             .text_color(muted)
                             .cursor_pointer()
-                            .hover(|s| s.text_color(self.theme.ansi[1]))
+                            .hover(|s| s.text_color(theme.ansi[1]))
                             .child("Remove")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let key = key.clone();
@@ -1083,8 +1086,8 @@ impl ConfigSection {
                     .flex_col()
                     .gap(px(2.))
                     .child(value)
-                    .children(self.pending_line(form, &row.key))
-                    .children(self.raw_message(&row.key).map(|m| self.error_line(m))),
+                    .children(self.pending_line(form, &row.key, cx))
+                    .children(self.raw_message(&row.key).map(|m| self.error_line(m, cx))),
             )
             .into_any_element()
     }
@@ -1094,8 +1097,9 @@ impl ConfigSection {
         id: &'static str,
         text: &'static str,
         enabled: bool,
+        cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
-        let theme = &self.theme;
+        let theme = TerminalTheme::from_theme(cx.theme());
         div()
             .id(id)
             .px(px(12.))
@@ -1131,7 +1135,7 @@ impl Render for ConfigSection {
         if self.sync_inputs {
             self.sync(window, cx);
         }
-        let theme = self.theme.clone();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
         let root = div()
             .id("guest-config")
@@ -1184,7 +1188,7 @@ impl Render for ConfigSection {
                     .flex()
                     .gap(px(12.))
                     .child(div().w(px(110.)).text_color(muted).child(p.key.clone()))
-                    .children(self.pending_line(&form, &p.key))
+                    .children(self.pending_line(&form, &p.key, cx))
                     .into_any_element()
             })
             .collect();
@@ -1204,7 +1208,7 @@ impl Render for ConfigSection {
             };
             div().text_color(color).child(n.text().to_owned())
         }))
-        .children(stray.into_iter().map(|line| self.error_line(line)))
+        .children(stray.into_iter().map(|line| self.error_line(line, cx)))
         .children(fields)
         .child(
             div()
@@ -1221,14 +1225,14 @@ impl Render for ConfigSection {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(div().w(px(110.)).child(self.boxed(&self.new_key)))
-                .child(self.boxed(&self.new_value))
+                .child(div().w(px(110.)).child(self.boxed(&self.new_key, cx)))
+                .child(self.boxed(&self.new_value, cx))
                 .child(
-                    self.button("config-add", "Add", true)
+                    self.button("config-add", "Add", true, cx)
                         .on_click(cx.listener(|this, _, _, cx| this.add_row(cx))),
                 ),
         )
-        .children(self.add_error.map(|e| self.error_line(e)))
+        .children(self.add_error.map(|e| self.error_line(e, cx)))
         .child(
             div()
                 .flex()
@@ -1236,12 +1240,15 @@ impl Render for ConfigSection {
                 .gap(px(10.))
                 .pt(px(6.))
                 .child(
-                    self.button("config-save", "Save", can_save)
+                    self.button("config-save", "Save", can_save, cx)
                         .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
                 )
-                .child(self.button("config-discard", "Discard", changed).on_click(
-                    cx.listener(|this, _, window, cx| this.discard(&DiscardConfig, window, cx)),
-                ))
+                .child(
+                    self.button("config-discard", "Discard", changed, cx)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.discard(&DiscardConfig, window, cx)
+                        })),
+                )
                 .children(hint.map(|h| div().text_size(px(12.)).text_color(muted).child(h))),
         )
     }

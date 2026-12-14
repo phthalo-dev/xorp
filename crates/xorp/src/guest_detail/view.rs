@@ -36,7 +36,7 @@ use crate::keymap::{
 };
 use crate::servers::{Servers, ServersEvent};
 use crate::sidebar::local_hh_mm;
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 /// How much a stale tab's content is dimmed.
 const STALE_OPACITY: f32 = 0.55;
@@ -130,7 +130,6 @@ pub struct GuestDetail {
     /// Each section has been shown since the tab opened.
     shown: [bool; 4],
     focus_handle: FocusHandle,
-    pub(super) theme: TerminalTheme,
     /// Summary lists every address, hidden ones too.
     pub(super) show_all: bool,
     /// The address just copied, said so until the task clears it.
@@ -172,7 +171,6 @@ impl GuestDetail {
             section: Section::Summary,
             shown,
             focus_handle: cx.focus_handle(),
-            theme: TerminalTheme::default_dark(),
             show_all: false,
             copied: None,
             config: None,
@@ -228,6 +226,7 @@ impl GuestDetail {
     }
 
     fn header(&self, cx: &App) -> AnyElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let data = self.data.read(cx);
         let servers = self.servers.read(cx);
         let name = servers
@@ -241,11 +240,11 @@ impl GuestDetail {
         if !data.node.is_empty() {
             facts.push(data.node.clone());
         }
-        let muted = self.theme.ansi[8];
+        let muted = theme.ansi[8];
         let dot = if data.gone {
             muted.opacity(0.5)
         } else if data.running() {
-            self.theme.ansi[2]
+            theme.ansi[2]
         } else {
             muted
         };
@@ -271,7 +270,7 @@ impl GuestDetail {
     }
 
     fn switch(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = &self.theme;
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
         div()
             .flex()
@@ -337,6 +336,7 @@ impl GuestDetail {
 
     /// The shown section's body.
     pub fn section_body(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let text = match self.section {
             Section::Summary => return self.summary_body(cx),
             Section::Config => match &self.config {
@@ -353,12 +353,13 @@ impl GuestDetail {
             },
         };
         div()
-            .text_color(self.theme.ansi[8])
+            .text_color(theme.ansi[8])
             .child(text)
             .into_any_element()
     }
 
     fn gone_body(&self, cx: &App) -> AnyElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let data = self.data.read(cx);
         let label = self
             .servers
@@ -371,7 +372,7 @@ impl GuestDetail {
             .flex()
             .items_center()
             .justify_center()
-            .text_color(self.theme.foreground)
+            .text_color(theme.foreground)
             .child(gone_text(data.vmid, &label))
             .into_any_element()
     }
@@ -387,6 +388,7 @@ impl Focusable for GuestDetail {
 
 impl Render for GuestDetail {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let (gone, stale) = {
             let data = self.data.read(cx);
             (data.gone, data.stale())
@@ -440,8 +442,8 @@ impl Render for GuestDetail {
             .flex_col()
             .gap(px(14.))
             .p(px(16.))
-            .bg(self.theme.background)
-            .text_color(self.theme.foreground)
+            .bg(theme.background)
+            .text_color(theme.foreground)
             .text_size(px(13.))
             .child(header)
             .child(content)

@@ -183,6 +183,7 @@ pub fn size_for_bounds(bounds: Size<Pixels>, m: CellMetrics) -> TermSize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::resolve::xorp_dark;
     use gpui::{point, px, size};
     use xorp_terminal::TermColor;
 
@@ -215,7 +216,7 @@ mod tests {
 
     #[test]
     fn layout_row_merges_same_style() {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(&xorp_dark());
         let red = TermColor::Named(1);
         let row = [
             cell('a', red),
@@ -233,7 +234,7 @@ mod tests {
 
     #[test]
     fn inverse_swaps_fg_bg() {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(&xorp_dark());
         let mut c = cell('x', TermColor::Foreground);
         c.flags = CellFlags::INVERSE;
         let runs = layout_row(&[c], &theme);
@@ -244,7 +245,7 @@ mod tests {
 
     #[test]
     fn wide_spacer_cells_are_skipped() {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(&xorp_dark());
         let mut wide = cell('中', TermColor::Foreground);
         wide.flags = CellFlags::WIDE;
         let mut spacer = cell(' ', TermColor::Foreground);
@@ -260,7 +261,7 @@ mod tests {
 
     #[test]
     fn selected_cells_get_selection_bg() {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(&xorp_dark());
         let mut c = cell('s', TermColor::Foreground);
         c.selected = true;
         let row = [c, cell('t', TermColor::Foreground)];
@@ -272,7 +273,7 @@ mod tests {
 
     #[test]
     fn zerowidth_is_appended_to_base_char() {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(&xorp_dark());
         let mut c = cell('e', TermColor::Foreground);
         c.zerowidth = Some("\u{301}".into());
         let runs = layout_row(&[c, cell('x', TermColor::Foreground)], &theme);
@@ -282,7 +283,7 @@ mod tests {
 
     #[test]
     fn dim_and_hidden_adjust_fg() {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(&xorp_dark());
         let mut dim = cell('d', TermColor::Foreground);
         dim.flags = CellFlags::DIM | CellFlags::BOLD;
         let mut hidden = cell('h', TermColor::Foreground);
@@ -333,7 +334,7 @@ mod tests {
 
     #[test]
     fn indexed_colors_resolve() {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(&xorp_dark());
         assert_eq!(rgb_u8(theme.resolve(TermColor::Indexed(196))), (255, 0, 0));
         assert_eq!(rgb_u8(theme.resolve(TermColor::Indexed(232))), (8, 8, 8));
         assert_eq!(rgb_u8(theme.resolve(TermColor::Indexed(16))), (0, 0, 0));
@@ -345,7 +346,7 @@ mod tests {
 
     #[test]
     fn selected_inverse_cell_stays_readable() {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(&xorp_dark());
         let mut c = cell('v', TermColor::Foreground);
         c.flags = CellFlags::INVERSE;
         c.selected = true;

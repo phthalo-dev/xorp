@@ -47,7 +47,7 @@ use crate::keymap::{
     SidebarDown, SidebarEnter, SidebarEscape, SidebarExpand, SidebarUp,
 };
 use crate::servers::{ServerState, Servers};
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 use crate::tree::{
     Row, RowKey, RowStatus, TreeAction, TreeServer, find_row, flatten, keep_selection, on_enter,
     on_left, on_right, seed_expanded, toggle,
@@ -93,7 +93,6 @@ pub struct Sidebar {
     /// Drawn: rows are rebuilt only while shown.
     shown: bool,
     scroll: UniformListScrollHandle,
-    theme: TerminalTheme,
     /// Guests with an SSH session open, by server: their rows' glyph.
     sessions: HashMap<String, HashSet<u32>>,
     _observe: Subscription,
@@ -179,7 +178,6 @@ impl Sidebar {
             chosen: None,
             shown: true,
             scroll: UniformListScrollHandle::new(),
-            theme: TerminalTheme::default_dark(),
             sessions: HashMap::new(),
             _observe: observe,
         };
@@ -479,8 +477,8 @@ impl Sidebar {
         }
     }
 
-    fn status_color(&self, status: RowStatus) -> Option<Hsla> {
-        let t = &self.theme;
+    fn status_color(&self, status: RowStatus, cx: &App) -> Option<Hsla> {
+        let t = TerminalTheme::from_theme(cx.theme());
         Some(match status {
             RowStatus::Online | RowStatus::Running => t.ansi[2],
             RowStatus::Offline => t.ansi[1],
@@ -512,7 +510,7 @@ impl Sidebar {
     ) -> Vec<AnyElement> {
         let focused = self.focus_handle.contains_focused(window, cx);
         let selected = self.selected_index();
-        let theme = self.theme.clone();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
         range
             .filter_map(|i| {
@@ -542,7 +540,7 @@ impl Sidebar {
                             )
                     });
                 let dot = div().flex_none().size(px(7.)).rounded_full().when_some(
-                    self.status_color(row.status),
+                    self.status_color(row.status, cx),
                     |d, color| {
                         d.bg(if row.dimmed {
                             color.opacity(0.5)
@@ -633,8 +631,8 @@ impl Sidebar {
 pub(crate) struct Tooltip(pub(crate) SharedString);
 
 impl Render for Tooltip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::default_dark();
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         div()
             .max_w(px(360.))
             .px(px(8.))
@@ -657,7 +655,7 @@ impl Focusable for Sidebar {
 
 impl Render for Sidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme.clone();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let bg = theme.ansi[0].opacity(0.6).blend(theme.background);
         let filter = (!self.filter.is_empty()).then(|| {
             div()

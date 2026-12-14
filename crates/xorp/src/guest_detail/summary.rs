@@ -18,6 +18,7 @@ use proxmox_api::{GuestInterface, GuestKind};
 use super::view::{GuestDetail, GuestDetailEvent};
 use crate::guest_addr::{AddrFailure, AddrSource, AddrState, GuestAddr, config_addrs, ranked};
 use crate::sidebar::Tooltip;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 use crate::tree_shell::START_GUEST_FIRST;
 
 pub const NO_AGENT_TEXT: &str =
@@ -193,7 +194,7 @@ pub fn ssh_disabled_reason(running: bool) -> Option<&'static str> {
 impl GuestDetail {
     /// The Summary section.
     pub(super) fn summary_body(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = self.theme.clone();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
         let data = self.data.read(cx);
         let config = data

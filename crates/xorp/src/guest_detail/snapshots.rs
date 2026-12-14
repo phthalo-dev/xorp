@@ -30,7 +30,7 @@ use crate::keymap::{
 };
 use crate::servers::{Servers, SnapshotAction};
 use crate::text_input::TextInput;
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 /// The copy table's current-state marker.
 pub const HERE_TEXT: &str = "You are here";
@@ -199,13 +199,12 @@ pub struct SnapshotsSection {
     focus_handle: FocusHandle,
     cancel_focus: FocusHandle,
     confirm_focus: FocusHandle,
-    theme: TerminalTheme,
     _subs: Vec<Subscription>,
 }
 
 impl SnapshotsSection {
     pub fn new(servers: Entity<Servers>, data: Entity<DetailData>, cx: &mut Context<Self>) -> Self {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let (fg, cursor) = (theme.foreground, theme.cursor);
         let name = cx.new(|cx| TextInput::new("name", fg, cursor, cx));
         let description = cx.new(|cx| TextInput::new("description (optional)", fg, cursor, cx));
@@ -228,7 +227,6 @@ impl SnapshotsSection {
             focus_handle: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
             confirm_focus: cx.focus_handle(),
-            theme,
             _subs: subs,
         }
     }
@@ -439,14 +437,15 @@ impl SnapshotsSection {
         cx.notify();
     }
 
-    fn boxed(&self, input: &Entity<TextInput>) -> gpui::Div {
+    fn boxed(&self, input: &Entity<TextInput>, cx: &App) -> gpui::Div {
+        let theme = TerminalTheme::from_theme(cx.theme());
         div()
             .px(px(8.))
             .py(px(4.))
             .rounded(px(5.))
             .border_1()
-            .border_color(self.theme.selection)
-            .bg(self.theme.ansi[0].opacity(0.5))
+            .border_color(theme.selection)
+            .bg(theme.ansi[0].opacity(0.5))
             .child(input.clone())
     }
 
@@ -455,8 +454,9 @@ impl SnapshotsSection {
         id: impl Into<gpui::ElementId>,
         text: &'static str,
         enabled: bool,
+        cx: &App,
     ) -> gpui::Stateful<gpui::Div> {
-        let theme = &self.theme;
+        let theme = TerminalTheme::from_theme(cx.theme());
         div()
             .id(id)
             .px(px(10.))
@@ -472,7 +472,8 @@ impl SnapshotsSection {
     }
 
     fn form(&self, busy: bool, cx: &mut Context<Self>) -> AnyElement {
-        let muted = self.theme.ansi[8];
+        let theme = TerminalTheme::from_theme(cx.theme());
+        let muted = theme.ansi[8];
         let can_take = self.can_take(cx);
         let ram = self.ram_offered(cx).then(|| {
             let on = self.include_ram;
@@ -501,13 +502,13 @@ impl SnapshotsSection {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(self.boxed(&self.name).w(px(200.)))
-                    .child(self.boxed(&self.description).flex_1().min_w(px(120.))),
+                    .child(self.boxed(&self.name, cx).w(px(200.)))
+                    .child(self.boxed(&self.description, cx).flex_1().min_w(px(120.))),
             )
             .children(self.name_message(cx).map(|why| {
                 div()
                     .text_size(px(12.))
-                    .text_color(self.theme.ansi[1])
+                    .text_color(theme.ansi[1])
                     .child(why)
             }))
             .child(
@@ -516,7 +517,7 @@ impl SnapshotsSection {
                     .items_center()
                     .gap(px(12.))
                     .child(
-                        self.text_button("snapshot-take", "Take", can_take)
+                        self.text_button("snapshot-take", "Take", can_take, cx)
                             .on_click(cx.listener(|this, _, _, cx| this.take(cx))),
                     )
                     .children(ram)
@@ -527,7 +528,7 @@ impl SnapshotsSection {
             .children(
                 self.notice
                     .clone()
-                    .map(|n| div().text_color(self.theme.ansi[1]).child(n)),
+                    .map(|n| div().text_color(theme.ansi[1]).child(n)),
             )
             .into_any_element()
     }
@@ -539,14 +540,14 @@ impl SnapshotsSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = &self.theme;
+        let theme = TerminalTheme::from_theme(cx.theme());
         let cancel = button(
             "snapshot-cancel",
             "Cancel".into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
             theme.selection,
-            theme,
+            &theme,
         )
         .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx)));
         let confirm = button(
@@ -555,7 +556,7 @@ impl SnapshotsSection {
             &self.confirm_focus,
             self.confirm_focus.is_focused(window),
             theme.ansi[1].opacity(0.55),
-            theme,
+            &theme,
         )
         .on_click(cx.listener(|this, _, window, cx| this.confirmed(window, cx)));
         div()
@@ -595,11 +596,11 @@ impl SnapshotsSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = &self.theme;
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
         let enabled = !busy && self.confirm.is_none();
         let action = |id: &'static str, label: &'static str, ask: Ask, cx: &mut Context<Self>| {
-            self.text_button((id, index), label, enabled)
+            self.text_button((id, index), label, enabled, cx)
                 .on_click(cx.listener(move |this, _, window, cx| this.ask(ask.clone(), window, cx)))
         };
         let rollback = action(
@@ -692,13 +693,14 @@ impl Focusable for SnapshotsSection {
 
 impl Render for SnapshotsSection {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         self.drop_orphaned_confirm(window, cx);
         if std::mem::take(&mut self.clear_form) {
             for input in [self.name.clone(), self.description.clone()] {
                 input.update(cx, |i, cx| i.set_text("", window, cx));
             }
         }
-        let muted = self.theme.ansi[8];
+        let muted = theme.ansi[8];
         let busy = self.busy(cx);
         let root = div()
             .id("guest-snapshots")

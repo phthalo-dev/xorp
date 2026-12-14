@@ -16,7 +16,7 @@ use xorp_ssh::{ExecOutput, SshConnection};
 use crate::keymap::{CONTAINER_PICKER_CONTEXT, PickerChoose, PickerClose, PickerDown, PickerUp};
 use crate::session::{self, error_message};
 use crate::text_input::TextInput;
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 const PLACEHOLDER: &str = "Filter by id or name";
 const RUNNING: &str = "running";
@@ -166,7 +166,6 @@ pub struct ContainerPicker {
     /// Index among the selectable (running) rows shown.
     selected: usize,
     last_query: String,
-    theme: TerminalTheme,
     _load: Option<Task<()>>,
 }
 
@@ -232,7 +231,7 @@ impl ContainerPicker {
     }
 
     fn new(host: &str, status: Status, cx: &mut Context<Self>) -> Self {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let input = cx.new(|cx| TextInput::new(PLACEHOLDER, theme.foreground, theme.cursor, cx));
         Self {
             host: host.to_owned(),
@@ -242,7 +241,6 @@ impl ContainerPicker {
             scroll: ScrollHandle::new(),
             selected: 0,
             last_query: String::new(),
-            theme,
             _load: None,
         }
     }
@@ -312,7 +310,7 @@ impl Focusable for ContainerPicker {
 
 impl Render for ContainerPicker {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme.clone();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
 
         // A new filter starts at the top.

@@ -185,7 +185,8 @@ use crate::tab_bar::{
 use crate::tasks::finish_notice;
 use crate::tasks_panel::{TasksPanel, TasksPanelEvent};
 use crate::terminal::{CellMetrics, TerminalPane, cell_metrics, size_for_bounds};
-use crate::theme::TerminalTheme;
+use crate::theme::global::{ThemeNotices, set_system_appearance, take_theme_notices};
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 use crate::tree::RowKey;
 use crate::tree_shell::{
     CHANGE_USER, GuestHost, GuestInfo, NodeOrigin, Primary, QueueStep, Removal, START_GUEST_FIRST,
@@ -309,6 +310,10 @@ pub struct Workspace {
     /// while shown and this holds.
     window_visible: bool,
     _visibility: Option<Subscription>,
+    /// Theme notices raised later than this window's creation.
+    _theme_notices: Option<Subscription>,
+    /// macOS light/dark changes, which re-resolve the theme.
+    _appearance: Option<Subscription>,
     /// The Terminal panel's tabs: every node's windows, plain shell or
     /// status tab.
     order: Vec<TabKey>,
@@ -349,7 +354,6 @@ pub struct Workspace {
     /// clears it. Shown instead of the active node's while up.
     notice: Option<String>,
     _notice_timer: Option<Task<()>>,
-    theme: TerminalTheme,
     /// The configured Proxmox servers, polled while the app runs.
     servers: Entity<Servers>,
     /// Whether any server is configured, as last seen: the only thing about
@@ -455,6 +459,8 @@ impl Workspace {
             layout_saves: Default::default(),
             window_visible: true,
             _visibility: None,
+            _theme_notices: None,
+            _appearance: None,
             order: Vec::new(),
             active: None,
             zone: Zone::Terminal,
@@ -472,7 +478,6 @@ impl Workspace {
             menu: None,
             notice: None,
             _notice_timer: None,
-            theme: TerminalTheme::default_dark(),
             servers,
             has_servers,
             _servers_observe: None,
@@ -502,6 +507,15 @@ impl Workspace {
                 ws.tasks_running = running;
                 cx.notify();
             }
+        }));
+        // Theme notices: any raised before this window opened (an unknown
+        // theme at startup), then each as it comes.
+        ws.show_theme_notices(cx);
+        ws._theme_notices = Some(cx.observe_global::<ThemeNotices>(|ws, cx| {
+            ws.show_theme_notices(cx);
+        }));
+        ws._appearance = Some(cx.observe_window_appearance(window, |_, window, cx| {
+            set_system_appearance(window.appearance().into(), cx);
         }));
         // A hidden window (minimised, fully covered) polls no overview and
         // sizes no tmux client.
@@ -1151,6 +1165,15 @@ impl Workspace {
         }
     }
 
+    /// Drains the waiting theme notices into the window notice, one per
+    /// line.
+    fn show_theme_notices(&mut self, cx: &mut Context<Self>) {
+        let notices = take_theme_notices(cx);
+        if !notices.is_empty() {
+            self.show_window_notice(notices.join("\n"), cx);
+        }
+    }
+
     /// Shows `message` for [`NOTICE_DURATION`], over any node's notice; a
     /// newer one replaces it and restarts the clock.
     fn show_window_notice(&mut self, message: String, cx: &mut Context<Self>) {
@@ -1508,7 +1531,14 @@ impl Workspace {
         )
     }
 
-    fn overlay(&self, id: &'static str, height: f32, child: impl IntoElement) -> impl IntoElement {
+    fn overlay(
+        &self,
+        id: &'static str,
+        height: f32,
+        child: impl IntoElement,
+        cx: &App,
+    ) -> impl IntoElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         div()
             .id(id)
             .absolute()
@@ -1527,7 +1557,7 @@ impl Workspace {
                     .rounded(px(10.))
                     .overflow_hidden()
                     .border_1()
-                    .border_color(self.theme.selection)
+                    .border_color(theme.selection)
                     .shadow_lg()
                     .child(child),
             )
@@ -1536,6 +1566,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let root = div()
             .relative()
             .size_full()
@@ -1569,8 +1600,8 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(Self::focus_sidebar))
             .on_action(cx.listener(Self::focus_terminal))
-            .bg(self.theme.background)
-            .text_color(self.theme.foreground)
+            .bg(theme.background)
+            .text_color(theme.foreground)
             .text_size(px(14.));
 
         if self.full_window() {
@@ -1579,19 +1610,22 @@ impl Render for Workspace {
         // Maximized, the bottom dock is all there is: no centre.
         let centre = (!self.maximized()).then(|| self.centre(cx));
         // The centre draws the window's notice; maximized, the window does.
-        let notice = self.maximized().then(|| self.window_notice()).flatten();
+        let notice = self.maximized().then(|| self.window_notice(cx)).flatten();
         root.child(self.frame(centre, window, cx))
             .children(notice)
             .children(
                 self.overlay
                     .as_ref()
-                    .map(|o| self.overlay("form-overlay", o.height(), o.view())),
+                    .map(|o| self.overlay("form-overlay", o.height(), o.view(), cx)),
             )
-            .children(
-                self.picker.as_ref().map(|p| {
-                    self.overlay("container-picker-overlay", PICKER_HEIGHT, p.view.clone())
-                }),
-            )
+            .children(self.picker.as_ref().map(|p| {
+                self.overlay(
+                    "container-picker-overlay",
+                    PICKER_HEIGHT,
+                    p.view.clone(),
+                    cx,
+                )
+            }))
             .children(self.menu_layer(cx))
             .children(self.panel_menu_layer(cx))
             .children(self.session_menu_layer(cx))

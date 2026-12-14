@@ -405,10 +405,29 @@ pub fn base_for(appearance: Appearance) -> Arc<Theme> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::theme::schema::parse_family;
     use gpui::Rgba;
+
+    // Literal copies of the terminal and chart colours as hard-coded before
+    // M8: `0xRRGGBB`, with an opacity where one was applied.
+    pub(crate) const TERMINAL_BACKGROUND: u32 = 0x282c34;
+    pub(crate) const TERMINAL_FOREGROUND: u32 = 0xabb2bf;
+    pub(crate) const TERMINAL_CURSOR: u32 = 0x528bff;
+    pub(crate) const TERMINAL_SELECTION: u32 = 0x3e4451;
+    pub(crate) const TERMINAL_ANSI: [u32; 16] = [
+        0x3f4451, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xd7dae0, 0x5c6370,
+        0xea858b, 0xaad581, 0xffd885, 0x85c1ff, 0xd398eb, 0x6ed5de, 0xfafafa,
+    ];
+    pub(crate) const CHART_SERIES: [u32; 4] = [0x61afef, 0xc678dd, 0x56b6c2, 0x98c379];
+    pub(crate) const CHART_BAND: (u32, f32) = (0xa8d2f7, 0.32);
+    pub(crate) const CHART_GRID: (u32, f32) = (0xabb2bf, 0.07);
+    pub(crate) const CHART_AXIS: u32 = 0x7f848e;
+    pub(crate) const CHART_LIMIT: u32 = 0x7f848e;
+    pub(crate) const CHART_FOREGROUND: u32 = 0xabb2bf;
+    pub(crate) const CHART_CROSSHAIR: (u32, f32) = (0xabb2bf, 0.28);
+    pub(crate) const CHART_READOUT_BACKGROUND: (u32, f32) = (0x21252b, 0.96);
 
     fn content(appearance: &str, style: &str) -> ThemeContent {
         let json = format!(
@@ -425,7 +444,7 @@ mod tests {
     }
 
     #[track_caller]
-    fn assert_close(actual: Hsla, expected: Hsla) {
+    pub(crate) fn assert_close(actual: Hsla, expected: Hsla) {
         let (a, e) = (rgba(actual), rgba(expected));
         assert!(
             a.iter()
@@ -436,7 +455,7 @@ mod tests {
     }
 
     /// `0xRRGGBB` at alpha `a`, as today's theme code builds its colours.
-    fn lit(rgb: u32, a: f32) -> Hsla {
+    pub(crate) fn lit(rgb: u32, a: f32) -> Hsla {
         let c: Hsla = Rgba {
             r: ((rgb >> 16) & 0xff) as f32 / 255.,
             g: ((rgb >> 8) & 0xff) as f32 / 255.,
@@ -577,30 +596,26 @@ mod tests {
 
     #[test]
     fn xorp_dark_matches_today() {
-        // Literal copies of `TerminalTheme::default_dark()` and
-        // `ChartTheme::default_dark()` as they stood before M8.
         let c = &xorp_dark().colors;
-        assert_close(c.terminal_background, lit(0x282c34, 1.));
-        assert_close(c.terminal_foreground, lit(0xabb2bf, 1.));
-        assert_close(c.terminal_cursor, lit(0x528bff, 1.));
-        assert_close(c.terminal_selection, lit(0x3e4451, 1.));
-        let ansi = [
-            0x3f4451, 0xe06c75, 0x98c379, 0xe5c07b, 0x61afef, 0xc678dd, 0x56b6c2, 0xd7dae0,
-            0x5c6370, 0xea858b, 0xaad581, 0xffd885, 0x85c1ff, 0xd398eb, 0x6ed5de, 0xfafafa,
-        ];
-        for (actual, rgb) in c.terminal_ansi.iter().zip(ansi) {
+        assert_close(c.terminal_background, lit(TERMINAL_BACKGROUND, 1.));
+        assert_close(c.terminal_foreground, lit(TERMINAL_FOREGROUND, 1.));
+        assert_close(c.terminal_cursor, lit(TERMINAL_CURSOR, 1.));
+        assert_close(c.terminal_selection, lit(TERMINAL_SELECTION, 1.));
+        for (actual, rgb) in c.terminal_ansi.iter().zip(TERMINAL_ANSI) {
             assert_close(*actual, lit(rgb, 1.));
         }
-        let series = [0x61afef, 0xc678dd, 0x56b6c2, 0x98c379];
-        for (actual, rgb) in c.chart_series.iter().zip(series) {
+        for (actual, rgb) in c.chart_series.iter().zip(CHART_SERIES) {
             assert_close(*actual, lit(rgb, 1.));
         }
-        assert_close(c.chart_band, lit(0xa8d2f7, 0.32));
-        assert_close(c.chart_grid, lit(0xabb2bf, 0.07));
-        assert_close(c.chart_axis, lit(0x7f848e, 1.));
-        assert_close(c.chart_limit, lit(0x7f848e, 1.));
-        assert_close(c.chart_crosshair, lit(0xabb2bf, 0.28));
-        assert_close(c.chart_readout_background, lit(0x21252b, 0.96));
+        assert_close(c.chart_band, lit(CHART_BAND.0, CHART_BAND.1));
+        assert_close(c.chart_grid, lit(CHART_GRID.0, CHART_GRID.1));
+        assert_close(c.chart_axis, lit(CHART_AXIS, 1.));
+        assert_close(c.chart_limit, lit(CHART_LIMIT, 1.));
+        assert_close(c.chart_crosshair, lit(CHART_CROSSHAIR.0, CHART_CROSSHAIR.1));
+        assert_close(
+            c.chart_readout_background,
+            lit(CHART_READOUT_BACKGROUND.0, CHART_READOUT_BACKGROUND.1),
+        );
     }
 
     /// WCAG 2 relative luminance of an opaque colour.

@@ -18,7 +18,7 @@ use crate::keymap::{CONNECT_CONTEXT, CancelConnect, Submit};
 use crate::session::{self, OpenFailure, SshEnv, error_message};
 use crate::settings::Settings;
 use crate::text_input::TextInput;
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 const PLACEHOLDER: &str = "Host: e.g. pve1 or root@10.0.0.5";
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -70,7 +70,7 @@ impl ConnectView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let input = cx.new(|cx| TextInput::new(PLACEHOLDER, theme.foreground, theme.cursor, cx));
         window.focus(&input.focus_handle(cx), cx);
         let settings = settings_path
@@ -308,7 +308,7 @@ impl Focusable for ConnectView {
 
 impl Render for ConnectView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
 
         let status = match &self.state {

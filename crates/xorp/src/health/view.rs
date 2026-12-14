@@ -25,7 +25,7 @@ use crate::health::problems::{HeaderState, Problem, header_text, quorum_line, up
 use crate::keymap::{Refresh, SERVER_HEALTH_CONTEXT};
 use crate::meter::meter;
 use crate::servers::{Servers, ServersEvent};
-use crate::theme::{ChartTheme, TerminalTheme};
+use crate::theme::{ActiveThemeExt, ChartTheme, TerminalTheme};
 use crate::tree::RowKey;
 
 /// Widths of the nodes table's CPU, Memory and Uptime columns.
@@ -173,9 +173,6 @@ pub struct ServerHealth {
     data: Entity<HealthData>,
     servers: Entity<Servers>,
     focus_handle: FocusHandle,
-    theme: TerminalTheme,
-    /// The bars use the charts' first series colour.
-    chart: ChartTheme,
     page: Page,
     _data_sub: Subscription,
     /// The nodes table's figures and the quorum line change with the
@@ -201,8 +198,6 @@ impl ServerHealth {
             data,
             servers,
             focus_handle: cx.focus_handle(),
-            theme: TerminalTheme::default_dark(),
-            chart: ChartTheme::default_dark(),
             _data_sub: data_sub,
             _servers_sub: servers_sub,
         }
@@ -222,13 +217,14 @@ impl ServerHealth {
         }
     }
 
-    fn header(&self) -> AnyElement {
-        let muted = self.theme.ansi[8];
+    fn header(&self, cx: &App) -> AnyElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
+        let muted = theme.ansi[8];
         let state = &self.page.header;
         let color = match state {
             HeaderState::Checking => muted,
-            HeaderState::Healthy => self.theme.ansi[2],
-            HeaderState::Problems(_) | HeaderState::Unreachable { .. } => self.theme.ansi[3],
+            HeaderState::Healthy => theme.ansi[2],
+            HeaderState::Problems(_) | HeaderState::Unreachable { .. } => theme.ansi[3],
         };
         let message = match state {
             HeaderState::Unreachable { message } if !message.is_empty() => Some(message.clone()),
@@ -261,14 +257,15 @@ impl ServerHealth {
     }
 
     /// A section: a rule, its title line, its rows.
-    fn section(&self, title: AnyElement, rows: Vec<AnyElement>) -> AnyElement {
+    fn section(&self, title: AnyElement, rows: Vec<AnyElement>, cx: &App) -> AnyElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         div()
             .flex()
             .flex_col()
             .gap(px(4.))
             .pt(px(12.))
             .border_t_1()
-            .border_color(self.theme.selection)
+            .border_color(theme.selection)
             .child(title)
             .children(rows)
             .into_any_element()
@@ -285,7 +282,7 @@ impl ServerHealth {
         if self.page.problems.is_empty() && self.page.notes.is_empty() {
             return None;
         }
-        let theme = &self.theme;
+        let theme = TerminalTheme::from_theme(cx.theme());
         let mut rows: Vec<AnyElement> = self
             .page
             .problems
@@ -318,11 +315,12 @@ impl ServerHealth {
                 .child(note.clone())
                 .into_any_element()
         }));
-        Some(self.section(Self::title("Problems"), rows))
+        Some(self.section(Self::title("Problems"), rows, cx))
     }
 
     fn nodes(&self, server: &str, cx: &mut Context<Self>) -> AnyElement {
-        let theme = &self.theme;
+        let chart = ChartTheme::from_theme(cx.theme());
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
         let cell = |width: f32| div().flex_none().w(px(width)).font_features(tabular());
         let title = div()
@@ -349,8 +347,8 @@ impl ServerHealth {
                     let dot = if row.online { theme.ansi[2] } else { muted };
                     let figures: Vec<AnyElement> = if row.online {
                         vec![
-                            usage(row.cpu, self.chart.series[0], theme),
-                            usage(row.mem, self.chart.series[0], theme),
+                            usage(row.cpu, chart.series[0], &theme),
+                            usage(row.mem, chart.series[0], &theme),
                             cell(UPTIME_COLUMN)
                                 .text_color(muted)
                                 .children(row.uptime.clone())
@@ -387,7 +385,7 @@ impl ServerHealth {
                         .into_any_element()
                 })
                 .collect();
-        self.section(title, rows)
+        self.section(title, rows, cx)
     }
 }
 
@@ -399,6 +397,7 @@ impl Focusable for ServerHealth {
 
 impl Render for ServerHealth {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let server = self.data.read(cx).server.clone();
         let unreachable = matches!(self.page.header, HeaderState::Unreachable { .. });
         let quorum = self.page.quorum.clone().map(|line| {
@@ -406,7 +405,7 @@ impl Render for ServerHealth {
                 .debug_selector(|| "health-quorum".into())
                 .px(px(6.))
                 .text_size(px(12.5))
-                .text_color(self.theme.ansi[8])
+                .text_color(theme.ansi[8])
                 .font_features(tabular())
                 .child(line)
         });
@@ -436,10 +435,10 @@ impl Render for ServerHealth {
             .flex_col()
             .gap(px(14.))
             .p(px(16.))
-            .bg(self.theme.background)
-            .text_color(self.theme.foreground)
+            .bg(theme.background)
+            .text_color(theme.foreground)
             .text_size(px(13.))
-            .child(self.header())
+            .child(self.header(cx))
             .child(body)
     }
 }

@@ -16,7 +16,7 @@ use gpui::{
 use crate::keymap::{CancelAddress, SSH_ADDRESS_CONTEXT, SubmitAddress};
 use crate::settings::validate_guest_address;
 use crate::text_input::TextInput;
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 const PLACEHOLDER: &str = "e.g. 10.0.0.2 or root@pve2.lan";
 const GUEST_ADDRESS_PLACEHOLDER: &str = "e.g. 10.0.0.5 or web.lan:2222";
@@ -114,7 +114,7 @@ impl SshAddressForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let placeholder = placeholder.to_owned();
         let input = cx.new(|cx| TextInput::new(placeholder, theme.foreground, theme.cursor, cx));
         if let Some(current) = current {
@@ -166,7 +166,7 @@ impl Focusable for SshAddressForm {
 
 impl Render for SshAddressForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let hint = match self.kind {
             FormKind::NodeAddress { .. } => {
                 "Enter saves, Esc cancels. Empty uses the cluster's address."

@@ -19,7 +19,7 @@ use xorp_ssh::{HostSpec, SshConnection, SshError};
 
 use crate::keymap::{CancelPrompt, FocusNext, FocusPrev, HOST_KEY_PROMPT_CONTEXT};
 use crate::session::{self, NewHostKey, OpenFailure, SshEnv};
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 /// An open prompt for one presented host key. The owner renders `prompt()`
 /// outside its own key context (so no Enter binding of the screen behind can
@@ -344,7 +344,7 @@ pub(crate) fn button(
 
 impl Render for HostKeyPrompt {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let mono = "Menlo";
         let trust = button(
             "trust-host-key",

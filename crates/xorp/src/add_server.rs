@@ -31,7 +31,7 @@ use crate::keymap::{ADD_SERVER_CONTEXT, CancelServer, FocusNext, FocusPrev, Subm
 use crate::servers::{self, Servers};
 use crate::settings::{ServerConfig, new_server_id};
 use crate::text_input::TextInput;
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 use crate::tree_shell::host_key;
 
 /// How to make an API token, and the least it needs.
@@ -285,7 +285,7 @@ impl AddServer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let secret_hint = if editing.is_some() {
             "Leave blank to keep the current secret"
         } else {
@@ -678,7 +678,7 @@ impl Focusable for AddServer {
 
 impl Render for AddServer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = TerminalTheme::default_dark();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
 
         let status = match &self.state {

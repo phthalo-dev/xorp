@@ -33,7 +33,7 @@ use crate::tasks::{
     LIMIT, Line, ServerTasks, TaskRow, TaskState, display_lines, drawn_text, elapsed, merge_tasks,
     split_rows, unix_now,
 };
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 pub const ROW_HEIGHT: f32 = 22.;
 /// How often the clock checks whether the drawn times changed.
@@ -61,7 +61,6 @@ pub struct TasksPanel {
     /// The selected row's UPID.
     selected: Option<String>,
     scroll: UniformListScrollHandle,
-    theme: TerminalTheme,
     _observe: Subscription,
     _clock: Task<()>,
 }
@@ -96,7 +95,6 @@ impl TasksPanel {
             open: HashSet::new(),
             selected: None,
             scroll: UniformListScrollHandle::new(),
-            theme: TerminalTheme::default_dark(),
             _observe: observe,
             _clock: clock,
         };
@@ -230,8 +228,8 @@ impl TasksPanel {
         self.toggle_log(row, cx);
     }
 
-    fn state_color(&self, state: &TaskState) -> Hsla {
-        let t = &self.theme;
+    fn state_color(&self, state: &TaskState, cx: &App) -> Hsla {
+        let t = TerminalTheme::from_theme(cx.theme());
         match state {
             TaskState::Running => t.ansi[4],
             TaskState::Ok => t.ansi[2],
@@ -249,7 +247,7 @@ impl TasksPanel {
     ) -> Vec<AnyElement> {
         let focused = self.focus_handle.contains_focused(window, cx);
         let selected = self.selected_row();
-        let theme = self.theme.clone();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let muted = theme.ansi[8];
         let now = unix_now();
         range
@@ -346,7 +344,7 @@ impl TasksPanel {
                         cell(240.)
                             .flex()
                             .gap(px(4.))
-                            .text_color(self.state_color(&row.state))
+                            .text_color(self.state_color(&row.state, cx))
                             .child(div().flex_none().w(px(10.)).child(disclosure))
                             .child(
                                 div()
@@ -371,7 +369,7 @@ impl Focusable for TasksPanel {
 
 impl Render for TasksPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = self.theme.clone();
+        let theme = TerminalTheme::from_theme(cx.theme());
         let bg = theme.ansi[0].opacity(0.6).blend(theme.background);
         self.drawn = self.drawn_text(unix_now());
         let list = if self.rows.is_empty() {

@@ -21,7 +21,7 @@ use super::series::{
     ChartData, Point, Series, Unit, civil_from_days, downsample, format_value, local_offset,
     monotone_curve, nice_ticks, segments, time_ticks,
 };
-use crate::theme::ChartTheme;
+use crate::theme::{ActiveThemeExt, ChartTheme};
 
 pub const CHART_HEIGHT: Pixels = px(140.);
 pub const NO_DATA: &str = "No data for this range.";
@@ -55,7 +55,6 @@ pub struct Chart {
     pointer_x: Option<Pixels>,
     /// The element's bounds as last laid out, for mapping the pointer.
     bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    theme: ChartTheme,
     #[cfg(test)]
     renders: usize,
 }
@@ -76,7 +75,6 @@ impl Chart {
             hover: None,
             pointer_x: None,
             bounds: Rc::default(),
-            theme: ChartTheme::default_dark(),
             #[cfg(test)]
             renders: 0,
         }
@@ -582,8 +580,7 @@ fn readout_time(t: i64, tf: Timeframe) -> String {
 }
 
 impl Chart {
-    fn axis_labels(&self, data: &ChartData) -> Vec<AnyElement> {
-        let th = &self.theme;
+    fn axis_labels(&self, data: &ChartData, th: &ChartTheme) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let height = f32::from(CHART_HEIGHT);
         let plot = plot_bounds(Bounds::new(
@@ -634,8 +631,7 @@ impl Chart {
         out
     }
 
-    fn readout(&self, data: &ChartData, i: usize) -> Option<AnyElement> {
-        let th = &self.theme;
+    fn readout(&self, data: &ChartData, i: usize, th: &ChartTheme) -> Option<AnyElement> {
         let first = data.series.first()?;
         let t = first.points.get(i)?.t;
         let b = self.bounds.get()?;
@@ -708,7 +704,7 @@ impl Render for Chart {
                     this.on_leave(cx);
                 }
             }));
-        let th = self.theme.clone();
+        let th = ChartTheme::from_theme(cx.theme());
         match self.show() {
             Show::Skeleton => root.child(
                 div()
@@ -751,7 +747,7 @@ impl Render for Chart {
                         a: 1.0,
                         ..th.readout_bg
                     },
-                    theme: th,
+                    theme: th.clone(),
                 };
                 root.child(
                     div()
@@ -765,10 +761,11 @@ impl Render for Chart {
                             .size_full(),
                         ),
                 )
-                .children(self.axis_labels(&data))
-                .when_some(self.hover.and_then(|i| self.readout(&data, i)), |d, r| {
-                    d.child(r)
-                })
+                .children(self.axis_labels(&data, &th))
+                .when_some(
+                    self.hover.and_then(|i| self.readout(&data, i, &th)),
+                    |d, r| d.child(r),
+                )
             }
         }
     }

@@ -32,7 +32,7 @@ use crate::keymap::{AddServer, Reconnect};
 use crate::session::{self, OpenFailure, SshEnv, error_message};
 use crate::terminal::pump::{Batch, run_pump, yield_to_ui};
 use crate::terminal::{INITIAL_SIZE, PaneIo, TerminalPane};
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalStatus {
@@ -55,7 +55,6 @@ pub struct PlainShell {
     spec: HostSpec,
     pane: Entity<TerminalPane>,
     status: TerminalStatus,
-    theme: TerminalTheme,
     /// The host key prompt, open after a reconnect met an unknown key.
     host_key: Option<PendingTrust>,
     /// A one-line notice above the terminal (why this is a plain shell).
@@ -82,7 +81,6 @@ impl PlainShell {
             spec,
             pane,
             status: TerminalStatus::Connected,
-            theme: TerminalTheme::default_dark(),
             host_key: None,
             notice: None,
             _pump: pump,
@@ -266,6 +264,7 @@ impl Focusable for PlainShell {
 
 impl Render for PlainShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let status = match &self.status {
             TerminalStatus::Connected => None,
             TerminalStatus::Connecting => Some("Connecting…".to_string()),
@@ -282,8 +281,8 @@ impl Render for PlainShell {
                     .px(px(10.))
                     .py(px(3.))
                     .rounded(px(4.))
-                    .bg(self.theme.ansi[4].opacity(0.45))
-                    .text_color(self.theme.ansi[15])
+                    .bg(theme.ansi[4].opacity(0.45))
+                    .text_color(theme.ansi[15])
                     .cursor_pointer()
                     .child(label)
                     // Keep the press from starting a selection underneath.
@@ -308,8 +307,8 @@ impl Render for PlainShell {
                 .flex()
                 .items_center()
                 .gap(px(12.))
-                .bg(self.theme.selection)
-                .text_color(self.theme.foreground)
+                .bg(theme.selection)
+                .text_color(theme.foreground)
                 .text_size(px(13.))
                 .cursor(CursorStyle::Arrow)
                 .child(
@@ -332,8 +331,8 @@ impl Render for PlainShell {
                         .flex_none()
                         .px(px(10.))
                         .py(px(4.))
-                        .bg(self.theme.selection)
-                        .text_color(self.theme.foreground)
+                        .bg(theme.selection)
+                        .text_color(theme.foreground)
                         .text_size(px(13.))
                         .overflow_hidden()
                         .whitespace_nowrap()

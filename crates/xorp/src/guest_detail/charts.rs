@@ -27,7 +27,7 @@ use crate::charts::node_view::{
 use crate::charts::series::{self, ChartData, Unit, format_value};
 use crate::guest_detail::DetailData;
 use crate::servers::Servers;
-use crate::theme::TerminalTheme;
+use crate::theme::{ActiveThemeExt, TerminalTheme};
 
 /// The charts' titles, in drawing order.
 pub const TITLES: [&str; 4] = ["CPU", "Memory", "Network", "Disk I/O"];
@@ -110,7 +110,6 @@ impl Panel {
 pub struct ChartsSection {
     history: Entity<GuestHistory>,
     servers: Entity<Servers>,
-    theme: TerminalTheme,
     /// CPU, Memory, Network, Disk I/O.
     panels: [Panel; 4],
     /// The answer (and range) as last drawn.
@@ -147,7 +146,6 @@ impl ChartsSection {
         let mut section = ChartsSection {
             history,
             servers,
-            theme: TerminalTheme::default_dark(),
             panels,
             shown: None,
             _history_events: events,
@@ -258,9 +256,10 @@ impl ChartsSection {
 
 impl Render for ChartsSection {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = TerminalTheme::from_theme(cx.theme());
         let range = self.history.read(cx).range;
-        let switch = range_switch(range, &self.theme, cx, Self::set_range);
-        let panels: Vec<AnyElement> = self.panels.iter().map(|p| p.render(&self.theme)).collect();
+        let switch = range_switch(range, &theme, cx, Self::set_range);
+        let panels: Vec<AnyElement> = self.panels.iter().map(|p| p.render(&theme)).collect();
         div()
             .size_full()
             .flex()
