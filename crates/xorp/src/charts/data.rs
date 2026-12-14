@@ -310,12 +310,12 @@ fn store_rows<K: Eq + Hash>(
 }
 
 /// The server isn't up to date: what is shown may be old.
-fn state_stale(state: Option<&ServerState>) -> bool {
+pub(crate) fn state_stale(state: Option<&ServerState>) -> bool {
     state.is_none_or(|s| s.halted() || s.stale || s.error().is_some())
 }
 
 /// The server's endpoint generation now (`None`: removed).
-fn endpoint_gen(servers: &Entity<Servers>, server: &str, cx: &gpui::App) -> Option<u64> {
+pub(crate) fn endpoint_gen(servers: &Entity<Servers>, server: &str, cx: &gpui::App) -> Option<u64> {
     servers.read(cx).state(server).map(|s| s.endpoint_gen())
 }
 
@@ -329,7 +329,10 @@ fn resources_seq(servers: &Entity<Servers>, server: &str, cx: &gpui::App) -> u64
 
 /// The 1 s timer of a visible overview, calling `tick` until the entity is
 /// dropped (or the timer is).
-fn tick_timer<T: 'static>(cx: &mut Context<T>, tick: fn(&mut T, &mut Context<T>)) -> Task<()> {
+pub(crate) fn tick_timer<T: 'static>(
+    cx: &mut Context<T>,
+    tick: fn(&mut T, &mut Context<T>),
+) -> Task<()> {
     cx.spawn(async move |this, cx| {
         loop {
             cx.background_executor().timer(TICK).await;

@@ -13,6 +13,7 @@ pub const FULL_PCT: u64 = 90;
 pub const FAILED_WINDOW: i64 = 86_400;
 
 /// What the page fetched for one node.
+#[derive(Debug)]
 pub struct NodeHealth {
     /// `None`: not readable (or not fetched).
     pub zfs: Option<Vec<ZfsPool>>,
