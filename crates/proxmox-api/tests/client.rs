@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use proxmox_api::client::{ApiClient, Endpoint, PowerAction, Secret};
 use proxmox_api::error::ApiError;
-use proxmox_api::model::{ConfigApplied, ConfigEdit, GuestKind, Resource};
+use proxmox_api::model::{ConfigApplied, ConfigEdit, GuestKind, Resource, Timeframe};
 use proxmox_api::tls::{CertProblem, CertTrust, Fingerprint};
 use proxmox_api::upid::Upid;
 use support::*;
@@ -743,4 +743,76 @@ async fn create_snapshot_lxc_omits_vmstate() {
     assert_eq!(bodies[0], "snapname=s1&description=a+note");
     assert_eq!(bodies[1], "snapname=s2&vmstate=1");
     assert!(server.requests().iter().all(|r| r.method == "POST"));
+}
+
+#[tokio::test]
+async fn rrd_query_has_timeframe_and_cf() {
+    let (ca, server) = trusted_server(|req| match req.target.as_str() {
+        "/api2/json/nodes/pve1/rrddata?timeframe=day&cf=AVERAGE" => {
+            ok(&fx("node_rrd_pve9_handwritten.json"))
+        }
+        _ => not_found(),
+    })
+    .await;
+    let rows = client(&ca, &server)
+        .node_rrd("pve1", Timeframe::Day)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 5);
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn storage_rrd_path() {
+    let (ca, server) = trusted_server(|req| match req.target.as_str() {
+        "/api2/json/nodes/pve1/storage/local-lvm/rrddata?timeframe=week&cf=AVERAGE" => {
+            ok(&fx("storage_rrd_handwritten.json"))
+        }
+        _ => not_found(),
+    })
+    .await;
+    let rows = client(&ca, &server)
+        .storage_rrd("pve1", "local-lvm", Timeframe::Week)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+}
+
+#[tokio::test]
+async fn guest_rrd_path_lxc() {
+    let (ca, server) = trusted_server(|req| match req.target.as_str() {
+        "/api2/json/nodes/pve1/lxc/200/rrddata?timeframe=hour&cf=AVERAGE" => {
+            ok(&fx("guest_rrd_handwritten.json"))
+        }
+        "/api2/json/nodes/pve1/qemu/101/rrddata?timeframe=year&cf=AVERAGE" => {
+            ok(&fx("guest_rrd_handwritten.json"))
+        }
+        _ => not_found(),
+    })
+    .await;
+    let api = client(&ca, &server);
+    let rows = api
+        .guest_rrd("pve1", GuestKind::Lxc, 200, Timeframe::Hour)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    api.guest_rrd("pve1", GuestKind::Qemu, 101, Timeframe::Year)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn storage_content_path_encoded() {
+    let (ca, server) = trusted_server(|req| match req.target.as_str() {
+        "/api2/json/nodes/pve1/storage/nfs%20backup/content" => {
+            ok(&fx("storage_content_handwritten.json"))
+        }
+        _ => not_found(),
+    })
+    .await;
+    let v = client(&ca, &server)
+        .storage_content("pve1", "nfs backup")
+        .await
+        .unwrap();
+    assert_eq!(v.len(), 5);
 }

@@ -828,6 +828,15 @@ mod view_tests {
             name: Some(name.into()),
             status: status.into(),
             template: false,
+            cpu: None,
+            maxcpu: None,
+            mem: None,
+            maxmem: None,
+            memhost: None,
+            disk: None,
+            maxdisk: None,
+            netin: None,
+            netout: None,
         };
         let resources = vec![
             guest(GuestKind::Lxc, 100, "web", "running"),

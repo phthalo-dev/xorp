@@ -3546,6 +3546,15 @@ mod tests {
             name: Some("db".into()),
             status: "stopped".into(),
             template: false,
+            cpu: None,
+            maxcpu: None,
+            mem: None,
+            maxmem: None,
+            memhost: None,
+            disk: None,
+            maxdisk: None,
+            netin: None,
+            netout: None,
         };
         servers.update(&mut cx, |s, cx| {
             assert_eq!(

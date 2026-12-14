@@ -562,6 +562,15 @@ mod tests {
             name: Some(name.into()),
             status: status.into(),
             template: false,
+            cpu: None,
+            maxcpu: None,
+            mem: None,
+            maxmem: None,
+            memhost: None,
+            disk: None,
+            maxdisk: None,
+            netin: None,
+            netout: None,
         }
     }
 
@@ -573,6 +582,15 @@ mod tests {
             name: Some(name.into()),
             status: "stopped".into(),
             template: true,
+            cpu: None,
+            maxcpu: None,
+            mem: None,
+            maxmem: None,
+            memhost: None,
+            disk: None,
+            maxdisk: None,
+            netin: None,
+            netout: None,
         }
     }
 
@@ -717,6 +735,15 @@ mod tests {
                 name: None,
                 status: "stopped".into(),
                 template: false,
+                cpu: None,
+                maxcpu: None,
+                mem: None,
+                maxmem: None,
+                memhost: None,
+                disk: None,
+                maxdisk: None,
+                netin: None,
+                netout: None,
             },
         ];
         let pending = HashSet::from([100]);

@@ -818,6 +818,15 @@ mod view_tests {
             name: Some(name.into()),
             status: "running".into(),
             template: false,
+            cpu: None,
+            maxcpu: None,
+            mem: None,
+            maxmem: None,
+            memhost: None,
+            disk: None,
+            maxdisk: None,
+            netin: None,
+            netout: None,
         };
         vec![guest(100, "web"), guest(102, "db"), guest(104, "mail")]
     }

@@ -4318,6 +4318,15 @@ mod workspace_tests {
                     name: Some("db".into()),
                     status: "stopped".into(),
                     template: false,
+                    cpu: None,
+                    maxcpu: None,
+                    mem: None,
+                    maxmem: None,
+                    memhost: None,
+                    disk: None,
+                    maxdisk: None,
+                    netin: None,
+                    netout: None,
                 }],
                 cx,
             );
@@ -4481,6 +4490,15 @@ mod workspace_tests {
             name: Some(name.into()),
             status: status.into(),
             template: vmid >= 9000,
+            cpu: None,
+            maxcpu: None,
+            mem: None,
+            maxmem: None,
+            memhost: None,
+            disk: None,
+            maxdisk: None,
+            netin: None,
+            netout: None,
         }
     }
 

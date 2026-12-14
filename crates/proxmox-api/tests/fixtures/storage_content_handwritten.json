@@ -1,0 +1,7 @@
+{"_note":"hand-written; field names to be confirmed against a real PVE 9 host","data":[
+{"volid":"local-lvm:vm-101-disk-0","vmid":101,"content":"images","format":"raw","size":53687091200,"used":8589934592},
+{"volid":"local-lvm:vm-200-disk-0","vmid":200,"content":"rootdir","format":"raw","size":8589934592},
+{"volid":"local:backup/vzdump-qemu-101-2026_12_01-03_00_00.vma.zst","vmid":101,"content":"backup","format":"vma.zst","size":3221225472,"ctime":1764558000},
+{"volid":"local:iso/debian-12.iso","content":"iso","format":"iso","size":658505728},
+{"volid":"local:vztmpl/debian-12.tar.zst","content":"vztmpl","format":"tzst","size":130023424}
+]}

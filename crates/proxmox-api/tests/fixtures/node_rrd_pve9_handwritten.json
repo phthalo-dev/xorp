@@ -1,0 +1,8 @@
+{"_note":"hand-written; field names to be confirmed against a real PVE 9 host","data":[
+{"time":1765600200,"cpu":0.18,"maxcpu":16,"memused":55834574848,"memtotal":68719476736,"memavailable":27917287424,"arcsize":15032385536,"netin":1250000.5,"netout":420000.25,"loadavg":0.4,"iowait":0.01,"swapused":0,"swaptotal":8589934592,"roottotal":102005473280,"rootused":21474836480},
+{"time":1765600140,"cpu":0.21,"maxcpu":16,"memused":55834574848,"memtotal":68719476736,"memavailable":26843545600,"arcsize":15032385536,"netin":1300000,"netout":410000,"extra_future_key":{"a":1}},
+{"time":1765600260,"cpu":null,"maxcpu":16,"memused":null,"memtotal":68719476736,"memavailable":null,"arcsize":null,"netin":null,"netout":null},
+{"time":1765600320,"maxcpu":16,"memtotal":68719476736},
+{"cpu":0.5,"memused":1},
+{"time":1765600380,"cpu":0.19,"maxcpu":16,"memused":56000000000,"memtotal":68719476736,"memavailable":27000000000,"arcsize":15032385536,"netin":1100000,"netout":400000}
+]}

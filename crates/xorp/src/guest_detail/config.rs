@@ -1795,6 +1795,15 @@ mod tests {
                 name: Some("web01".into()),
                 status: "running".into(),
                 template: false,
+                cpu: None,
+                maxcpu: None,
+                mem: None,
+                maxmem: None,
+                memhost: None,
+                disk: None,
+                maxdisk: None,
+                netin: None,
+                netout: None,
             };
             servers.update(cx, |s, cx| {
                 s.set_client_for_test("s1", cx);

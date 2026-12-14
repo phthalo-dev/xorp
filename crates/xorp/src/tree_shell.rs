@@ -226,6 +226,7 @@ impl<'a> GuestInfo<'a> {
                 name,
                 status,
                 template,
+                ..
             } => Some(GuestInfo {
                 kind: *kind,
                 vmid: *vmid,
@@ -905,6 +906,15 @@ mod tests {
             name: Some(format!("ct{vmid}")),
             status: status.into(),
             template,
+            cpu: None,
+            maxcpu: None,
+            mem: None,
+            maxmem: None,
+            memhost: None,
+            disk: None,
+            maxdisk: None,
+            netin: None,
+            netout: None,
         }
     }
 
@@ -922,6 +932,15 @@ mod tests {
                 name: None,
                 status: "running".into(),
                 template: false,
+                cpu: None,
+                maxcpu: None,
+                mem: None,
+                maxmem: None,
+                memhost: None,
+                disk: None,
+                maxdisk: None,
+                netin: None,
+                netout: None,
             },
             Resource::Other,
         ];

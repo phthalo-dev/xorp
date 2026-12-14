@@ -1,0 +1,4 @@
+{"_note":"hand-written; field names to be confirmed against a real PVE 9 host","data":[
+{"time":1765600140,"cpu":0.05,"maxcpu":8,"memused":12884901888,"memtotal":34359738368,"netin":50000,"netout":20000,"loadavg":0.1},
+{"time":1765600200,"cpu":0.07,"maxcpu":8,"memused":13000000000,"memtotal":34359738368,"netin":60000,"netout":25000}
+]}
