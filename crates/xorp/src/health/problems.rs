@@ -100,7 +100,8 @@ fn zfs_problems(input: &HealthInput) -> Vec<Problem> {
     let mut found: Vec<(&str, &str, &str)> = Vec::new();
     for (node, health) in input.per_node {
         for pool in health.zfs.iter().flatten() {
-            if !pool.health.eq_ignore_ascii_case("ONLINE") {
+            let h = pool.health.trim();
+            if !h.is_empty() && !h.eq_ignore_ascii_case("ONLINE") {
                 found.push((node, &pool.name, &pool.health));
             }
         }
@@ -116,10 +117,14 @@ fn zfs_problems(input: &HealthInput) -> Vec<Problem> {
         .collect()
 }
 
-/// SMART health that is a problem: present, and not passed, unknown or empty.
+/// SMART health that is a problem: present, and not passed, OK, unknown or empty.
 fn disk_unhealthy(disk: &Disk) -> Option<&str> {
     disk.health.as_deref().filter(|h| {
-        !h.is_empty() && !h.eq_ignore_ascii_case("UNKNOWN") && !h.eq_ignore_ascii_case("PASSED")
+        let h = h.trim();
+        !h.is_empty()
+            && ["UNKNOWN", "PASSED", "OK"]
+                .iter()
+                .all(|healthy| !h.eq_ignore_ascii_case(healthy))
     })
 }
 
@@ -164,6 +169,14 @@ fn storage_problems(input: &HealthInput) -> Vec<Problem> {
         storage: &'a str,
         pct: Option<u64>,
     }
+    let offline: HashSet<&str> = input
+        .resources
+        .iter()
+        .filter_map(|r| match r {
+            Resource::Node { node, status, .. } if status != "online" => Some(node.as_str()),
+            _ => None,
+        })
+        .collect();
     let mut found = Vec::new();
     for r in input.resources {
         let Resource::Storage {
@@ -177,6 +190,9 @@ fn storage_problems(input: &HealthInput) -> Vec<Problem> {
         else {
             continue;
         };
+        if offline.contains(node.as_str()) {
+            continue;
+        }
         let unavailable = status.as_deref().is_some_and(|s| s != "available");
         if unavailable {
             found.push(Found {
@@ -260,7 +276,9 @@ fn task_problems(input: &HealthInput, now: i64, local_hm: &dyn Fn(i64) -> String
     // The latest successful end per group.
     let mut last_ok: HashMap<TaskKey, i64> = HashMap::new();
     for t in &tasks {
-        if let (Some(end), Some("OK")) = (t.endtime, t.status.as_deref()) {
+        if let (Some(end), Some(s)) = (t.endtime, t.status.as_deref())
+            && (s == "OK" || s.starts_with("WARNINGS"))
+        {
             let latest = last_ok.entry(TaskKey::of(t)).or_insert(end);
             *latest = (*latest).max(end);
         }
@@ -910,6 +928,60 @@ mod tests {
         assert_eq!(d("srvreload", Some("x")), "srvreload on pve1");
         assert!(names_guest("vzdump") && names_guest("qmigrate"));
         assert!(!names_guest("aptupdate"));
+    }
+
+    #[test]
+    fn offline_node_hides_its_storage_problems() {
+        let res = [
+            node("pve2", "offline"),
+            storage("pve2", "nfs", 0, 100, "unknown"),
+            storage("pve2", "full", 95, 100, "available"),
+        ];
+        let p = run(&res, None, &[], &BTreeMap::new());
+        assert_eq!(texts(&p), ["pve2 is offline"]);
+    }
+
+    #[test]
+    fn unavailable_full_pool_is_only_unavailable() {
+        let res = [storage("pve1", "nfs", 95, 100, "unknown")];
+        let p = run(&res, None, &[], &BTreeMap::new());
+        assert_eq!(texts(&p), ["nfs is unavailable on pve1"]);
+    }
+
+    #[test]
+    fn ok_disk_and_blank_zfs_health_are_not_problems() {
+        let disk = |h: &str| Disk {
+            devpath: "/dev/sda".into(),
+            model: None,
+            health: Some(h.into()),
+        };
+        let pool = |h: &str| ZfsPool {
+            name: "tank".into(),
+            health: h.into(),
+        };
+        let h = health(
+            Some(vec![pool(""), pool("  ")]),
+            Some(vec![disk("OK"), disk("ok")]),
+            vec![],
+        );
+        assert!(run(&[], None, &[], &per("pve1", h)).is_empty());
+    }
+
+    #[test]
+    fn later_warnings_run_clears() {
+        let t = NOW - 1000;
+        let tasks = [
+            failed("pve1", "vzdump", "101", t),
+            task(
+                "pve1",
+                t + 50,
+                "vzdump",
+                "101",
+                Some(t + 60),
+                Some("WARNINGS: 1"),
+            ),
+        ];
+        assert!(run(&[], None, &tasks, &BTreeMap::new()).is_empty());
     }
 
     #[test]
