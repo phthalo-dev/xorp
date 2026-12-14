@@ -99,7 +99,13 @@ actions!(tasks_panel, [TasksUp, TasksDown, TasksEnter, TasksEscape]);
 
 actions!(
     guest_detail,
-    [DetailSummary, DetailConfig, DetailSnapshots, DetailRefresh]
+    [
+        DetailSummary,
+        DetailConfig,
+        DetailSnapshots,
+        DetailCharts,
+        DetailRefresh
+    ]
 );
 
 actions!(
@@ -249,6 +255,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-1", DetailSummary, detail),
         KeyBinding::new("alt-2", DetailConfig, detail),
         KeyBinding::new("alt-3", DetailSnapshots, detail),
+        KeyBinding::new("alt-4", DetailCharts, detail),
         KeyBinding::new("cmd-shift-r", DetailRefresh, detail),
         // A node detail tab's refresh, and any chart range switch's keys.
         KeyBinding::new("cmd-shift-r", NodeDetailRefresh, node_detail),

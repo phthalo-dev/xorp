@@ -390,14 +390,14 @@ pub enum NodeDetailEvent {
 
 /// A source's answer as last given to its charts.
 #[derive(Clone)]
-enum Shown {
+pub(crate) enum Shown {
     Loading,
     Rows(Arc<RrdRows>),
     Error(String),
 }
 
 impl Shown {
-    fn of(rows: Option<&CachedRows>) -> Shown {
+    pub(crate) fn of(rows: Option<&CachedRows>) -> Shown {
         match rows {
             None => Shown::Loading,
             Some(Ok(rows)) => Shown::Rows(rows.clone()),
@@ -406,7 +406,7 @@ impl Shown {
     }
 
     /// The same answer: unchanged rows keep their `Arc`.
-    fn same(&self, other: &Shown) -> bool {
+    pub(crate) fn same(&self, other: &Shown) -> bool {
         match (self, other) {
             (Shown::Loading, Shown::Loading) => true,
             (Shown::Rows(a), Shown::Rows(b)) => Arc::ptr_eq(a, b),
@@ -415,7 +415,7 @@ impl Shown {
         }
     }
 
-    fn rows(&self) -> Option<&RrdRows> {
+    pub(crate) fn rows(&self) -> Option<&RrdRows> {
         match self {
             Shown::Rows(rows) => Some(rows),
             _ => None,
@@ -518,7 +518,7 @@ impl Section {
 }
 
 /// The latest non-null value of a series.
-fn latest(series: Option<&Series>) -> Option<f64> {
+pub(crate) fn latest(series: Option<&Series>) -> Option<f64> {
     series?.points.iter().rev().find_map(|p| p.v)
 }
 
