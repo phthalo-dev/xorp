@@ -1,6 +1,6 @@
 //! The tasks panel's rows, pure: the servers' `/cluster/tasks` lists merged
-//! with the tasks Xorp started and follows ([`TrackedTask`]), the strip's
-//! one line and the completion notice's text.
+//! with the tasks Xorp started and follows ([`TrackedTask`]), and the
+//! completion notice's text.
 //!
 //! A task is one row however many sources mention it (de-duplicated by
 //! UPID). A tracked task's status wins over the cluster list's, except that
@@ -453,7 +453,7 @@ mod tests {
     }
 
     /// The snapshot tasks read as titles: the guest's name, else its VMID;
-    /// in the list's rows, a tracked row and the strip alike.
+    /// in the list's rows and a tracked row alike.
     #[test]
     fn snapshot_task_titles() {
         let title = |kind: &str, id: &str| {

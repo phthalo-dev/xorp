@@ -1,5 +1,5 @@
 //! History for the charts: RRD series per range, fetched only while the
-//! tab that shows them is visible.
+//! overview that shows them is visible.
 //!
 //! [`HistoryClock`] is the pure schedule: which (source, range) pairs are
 //! due. [`NodeData`] is a node overview's data: the node's and its active
@@ -8,7 +8,7 @@
 //! Charts section of a guest overview.
 //!
 //! Like the guest overview (`guest_detail::data`), each entity runs a 1 s
-//! timer only while visible; hiding drops the timer, so a hidden tab sends
+//! timer only while visible; hiding drops the timer, so a hidden overview sends
 //! nothing. Answers are kept only if the server still points where it did
 //! when they were sent, and only for the node they were asked of. An answer
 //! is cached under the range it was asked for: one for a range no longer
@@ -29,10 +29,10 @@ use crate::charts::usage::NetSample;
 use crate::poll::backoff;
 use crate::servers::{ServerState, Servers, ServersEvent, on_tokio, task_stopped};
 
-/// How often a visible tab asks its clock what is due.
+/// How often a visible overview asks its clock what is due.
 const TICK: Duration = Duration::from_secs(1);
 
-/// How often a visible tab reloads `tf`'s history: hour 60 s, day 5 min,
+/// How often a visible overview reloads `tf`'s history: hour 60 s, day 5 min,
 /// week, month and year 30 min.
 /// How long equal counters count as the same net sample.
 const NET_SAME_SAMPLE_WINDOW: Duration = Duration::from_secs(15);
@@ -327,7 +327,7 @@ fn resources_seq(servers: &Entity<Servers>, server: &str, cx: &gpui::App) -> u64
         .map_or(0, |s| s.resources_seq())
 }
 
-/// The 1 s timer of a visible tab, calling `tick` until the entity is
+/// The 1 s timer of a visible overview, calling `tick` until the entity is
 /// dropped (or the timer is).
 fn tick_timer<T: 'static>(cx: &mut Context<T>, tick: fn(&mut T, &mut Context<T>)) -> Task<()> {
     cx.spawn(async move |this, cx| {
@@ -378,15 +378,15 @@ fn net_counters(resources: &[Resource], node: &str) -> BTreeMap<u32, (u64, u64)>
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeDataEvent {
-    /// Something the tab shows changed: the selected range, its rows, a
+    /// Something the overview shows changed: the selected range, its rows, a
     /// pool's content, the pools, the net samples, staleness or goneness.
     /// Never sent for an answer equal to what was cached, nor for a range
     /// not selected.
     Changed,
 }
 
-/// One node overview's data. Created hidden; the tab calls
-/// [`set_visible`](Self::set_visible) as it is shown and hidden.
+/// One node overview's data. Created hidden; the workspace calls
+/// [`set_visible`](Self::set_visible) as its overview is shown and hidden.
 ///
 /// The fields are for reading; change them only through the methods.
 pub struct NodeData {
@@ -408,17 +408,17 @@ pub struct NodeData {
     /// A rate needs both.
     pub net: (Option<NetSample>, Option<NetSample>),
     pub visible: bool,
-    /// A resources list fetched after the tab opened doesn't have the node.
+    /// A resources list fetched after the overview opened doesn't have the node.
     pub gone: bool,
     /// The server isn't up to date (connecting, disconnected, failing or
     /// removed): what is shown may be old. Never makes the node `gone`.
     pub stale: bool,
     servers: Entity<Servers>,
-    /// The server's `resources_seq` when the tab opened (or the server was
+    /// The server's `resources_seq` when the overview opened (or the server was
     /// reset): only a later list can make the node gone.
     opened_seq: u64,
     /// The `resources_seq` of the latest net sample (or of the list there
-    /// when the tab opened, whose arrival time isn't known).
+    /// when the overview opened, whose arrival time isn't known).
     net_seq: u64,
     clock: HistoryClock,
     /// The request in flight per key. Dropping one aborts it.
@@ -469,7 +469,7 @@ impl NodeData {
         data
     }
 
-    /// Shows or hides the tab. Shown, it fetches what is due at once and
+    /// Shows or hides the overview's data. Shown, it fetches what is due at once and
     /// then checks every second; hidden, it sends nothing (answers already
     /// on the way are still kept).
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
@@ -513,7 +513,7 @@ impl NodeData {
         self.refreshes
     }
 
-    /// The sources this tab draws: the node, then each active pool.
+    /// The sources this overview draws: the node, then each active pool.
     pub fn sources(&self) -> Vec<HistorySource> {
         std::iter::once(HistorySource::Node)
             .chain(self.storages.iter().cloned().map(HistorySource::Storage))
@@ -640,7 +640,7 @@ impl NodeData {
             if listed {
                 self.gone = false;
             } else if state.resources_seq() > self.opened_seq {
-                // Only a list fetched since the tab opened says so.
+                // Only a list fetched since the overview opened says so.
                 self.gone = true;
             }
             storages = Some(active_storages(&state.resources, &self.node));
@@ -746,7 +746,7 @@ pub enum GuestHistoryEvent {
 /// One guest's history, for the Charts section of a guest overview: a single
 /// [`HistorySource::Guest`] on the same [`HistoryClock`] schedule as a
 /// node overview. Created hidden; the guest overview makes it visible only while the
-/// tab is visible **and** its Charts section is selected.
+/// overview is visible **and** its Charts section is selected.
 ///
 /// The fields are for reading; change them only through the methods.
 pub struct GuestHistory {
@@ -929,7 +929,7 @@ impl GuestHistory {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.resync(cx);
-        // A restored tab doesn't know its guest's node until the server's
+        // An overview made early doesn't know its guest's node until the server's
         // resources arrive.
         if !self.visible || self.gone || self.node.is_empty() {
             return;
@@ -1391,7 +1391,7 @@ mod tests {
         }
     }
 
-    /// Counts the tab's `Changed` events.
+    /// Counts the overview's `Changed` events.
     fn changes(tab: &Entity<NodeData>, cx: &mut TestAppContext) -> Arc<Mutex<usize>> {
         let count = Arc::new(Mutex::new(0));
         let sink = count.clone();
@@ -1667,7 +1667,7 @@ mod tests {
         env.stop(&mut cx);
     }
 
-    /// Missing from a list fetched after the tab opened: gone, and it
+    /// Missing from a list fetched after the overview opened: gone, and it
     /// stops asking. A list from before it opened doesn't count.
     #[test]
     fn gone_node_marks_gone() {

@@ -180,7 +180,7 @@ impl Ask {
     }
 }
 
-/// A overview's Snapshots section.
+/// An overview's Snapshots section.
 pub struct SnapshotsSection {
     data: Entity<DetailData>,
     servers: Entity<Servers>,

@@ -5,8 +5,10 @@
 //! is selected and cached by [`RowKey`] while the app runs, so a guest's
 //! section and unsaved Config edits, and a node's chart range, survive
 //! selecting another row; a cached overview is dropped only when its server
-//! is removed or reset (another endpoint). Only the shown overview's data
-//! is visible (polls), and none while the window is hidden.
+//! is removed. A reset (another endpoint) keeps them (Ruling G): their data
+//! refetches, and unsaved Config edits are rebased, not lost. Only the
+//! shown overview's data is visible (polls), and none while the window is
+//! hidden or the bottom dock is maximized (the centre isn't drawn).
 //!
 //! A guest row shows the M4 detail view, a node row the M5 node page, and
 //! a server, storage branch or storage pool row a placeholder: its name,

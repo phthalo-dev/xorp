@@ -41,7 +41,7 @@ use crate::theme::TerminalTheme;
 /// How much a stale tab's content is dimmed.
 const STALE_OPACITY: f32 = 0.55;
 
-/// A overview's section.
+/// An overview's section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Section {
     #[default]
@@ -92,7 +92,7 @@ impl Section {
     }
 }
 
-/// A overview's label: the guest's name, else its VMID.
+/// An overview's label: the guest's name, else its VMID.
 pub fn detail_label(servers: &Servers, server: &str, vmid: u32) -> String {
     servers
         .guest_name(server, vmid)

@@ -41,18 +41,18 @@ pub const TASKS_CONTEXT: &str = "TasksPanel";
 pub const PANEL_MENU_CONTEXT: &str = "PanelMenu";
 /// Key context of the "Set SSH address…" form.
 pub const SSH_ADDRESS_CONTEXT: &str = "SshAddress";
-/// Key context of a focused guest detail tab.
+/// Key context of a focused guest overview.
 pub const GUEST_DETAIL_CONTEXT: &str = "GuestDetail";
-/// Key context of a detail tab's Config section (focus inside it).
+/// Key context of a guest overview's Config section (focus inside it).
 pub const GUEST_CONFIG_CONTEXT: &str = "GuestConfig";
 /// Key context of a snapshot rollback or delete confirm (focus on its
 /// buttons).
 pub const SNAPSHOT_CONFIRM_CONTEXT: &str = "SnapshotConfirm";
 
-/// Key context of a focused node detail tab.
+/// Key context of a focused node overview.
 pub const NODE_DETAIL_CONTEXT: &str = "NodeDetail";
-/// Key context of anything with a chart range switch (the node detail tab,
-/// a guest tab's Charts section): `1`…`5` pick the range.
+/// Key context of anything with a chart range switch (the node overview,
+/// a guest overview's Charts section): `1`…`5` pick the range.
 pub const CHART_RANGE_CONTEXT: &str = "ChartRange";
 /// Binding predicate for the range keys: never while a text field has
 /// focus, where the digits are typing.
@@ -279,13 +279,13 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("backspace", SidebarBackspace, sidebar),
         KeyBinding::new("cmd-enter", OpenActionMenu, sidebar),
         KeyBinding::new("cmd-i", SidebarDetails, sidebar),
-        // A detail tab's sections and refresh.
+        // A guest overview's sections and refresh.
         KeyBinding::new("alt-1", DetailSummary, detail),
         KeyBinding::new("alt-2", DetailConfig, detail),
         KeyBinding::new("alt-3", DetailSnapshots, detail),
         KeyBinding::new("alt-4", DetailCharts, detail),
         KeyBinding::new("cmd-shift-r", DetailRefresh, detail),
-        // A node detail tab's refresh, and any chart range switch's keys.
+        // A node overview's refresh, and any chart range switch's keys.
         KeyBinding::new("cmd-shift-r", NodeDetailRefresh, node_detail),
         KeyBinding::new("1", RangeHour, range),
         KeyBinding::new("2", RangeDay, range),

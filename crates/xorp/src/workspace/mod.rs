@@ -12,15 +12,18 @@
 //! drawn while a server is configured, Terminal also while a node is open.
 //! ⌘B shows or hides the dock holding Resources, ⌘J the bottom dock, ⌘⌥B
 //! the right one; ⌘0 shows Resources and focuses it; Esc in Resources
-//! focuses the centre, Esc in Tasks gives focus back. Dragging a dock's inner edge resizes it. The
-//! layout is saved on every change (a resize on release). The sidebar
-//! observes the servers itself; the workspace's own observer acts (and
-//! notifies) only when the first server is added or the last removed. A
-//! poll that changes the sidebar's rows still re-renders the workspace
-//! (GPUI marks a notified view's ancestors dirty), but Resources and Tasks
-//! are embedded cached, so the workspace's other re-renders don't re-render
-//! them. A task Xorp started that finishes shows a window notice saying how
-//! it ended.
+//! focuses the centre, Esc in Tasks gives focus back. Dragging a dock's
+//! inner edge resizes it. ⌘⇧Esc maximizes the bottom dock (the centre and
+//! side docks are then not drawn) or restores it. The layout is saved on
+//! every change (a resize on release). The sidebar observes the servers
+//! itself; the workspace's own observer acts (and notifies) only when the
+//! first server is added or the last removed. A poll that changes the
+//! sidebar's rows still re-renders the workspace (GPUI marks a notified
+//! view's ancestors dirty), but Resources and Tasks are embedded cached, so
+//! the workspace's other re-renders don't re-render them. A task Xorp
+//! started that finishes shows a window notice saying how it ended. A
+//! window notice is drawn in the centre's top-right corner, or the
+//! window's while the bottom dock is maximized.
 //!
 //! The Terminal panel (bottom dock by default) is the workspace's own
 //! rendering: a tab strip across the nodes (tmux windows as
@@ -32,8 +35,8 @@
 //! while it has focus; Esc there always goes to the shell. ⌘1–⌘9 and
 //! ⌘⇧[ ] select a Terminal tab from anywhere, showing and focusing the
 //! panel. ⌃` focuses the Terminal panel (showing it), or, from inside it,
-//! the centre. Hiding the panel, or moving it, never closes or disconnects
-//! a session.
+//! the centre (restoring a maximized bottom dock first). Hiding the panel,
+//! or moving it, never closes or disconnects a session.
 //!
 //! The centre ([`overview`]) is the overview of the row selected in
 //! Resources: a click or an arrow shows it at once, focus staying in
@@ -42,12 +45,14 @@
 //! placeholder ("Overview coming soon"). Overviews are made on first
 //! selection and cached while the app runs, so a guest's section and
 //! unsaved Config edits, and a node's chart range, survive selecting
-//! another row (nothing is sent); a removed or reset server's overviews
-//! are dropped. Only the shown one polls, none while the window is hidden.
-//! With nothing selected the first server's row is; the selection is saved
-//! in the layout and restored once its row exists. ⌘I (or a row menu's Open
-//! details) selects the row and focuses its overview; a guest clicked in a
-//! node's who list selects its row (opening its node). With no server but
+//! another row (nothing is sent). A removed server's overviews are
+//! dropped; a reset server's (another endpoint) are kept, their data
+//! refetched (Ruling G). Only the shown one polls, none while the window
+//! is hidden or the bottom dock is maximized. With nothing selected the
+//! first server's row is; the selection is saved in the layout and restored
+//! once its row exists. ⌘I (or a row menu's Open details) selects the row
+//! and focuses its overview; a guest clicked in a node's who list selects
+//! its row (opening its node). With no server but
 //! a session open, the centre offers Add server…. The centre has no tabs,
 //! and ⌘W never closes or hides an overview.
 //!
@@ -69,24 +74,23 @@
 //! session.
 //!
 //! SSH to a guest (Enter, its menu item, its Summary's button or an
-//! address's SSH) opens or focuses the guest's own session ([`NodeOrigin::Guest`],
-//! labelled with its name, its tree row marked while open). Its address is
-//! resolved as it connects: the override, else the address clicked (this
-//! connect only, never saved), else its overview's ranked addresses, or
-//! one status, addresses and config fetch when there is no overview; with
-//! none
-//! it waits. A network failure moves on to the next address; an auth
-//! failure offers "Change user…". It logs in as the guest's user (root by
-//! default), and is saved and restored like a tree node.
+//! address's SSH) opens or focuses the guest's own session
+//! ([`NodeOrigin::Guest`], labelled with its name, its tree row marked
+//! while open). Its address is resolved as it connects: the override, else
+//! the address clicked (this connect only, never saved), else its
+//! overview's ranked addresses, or one status, addresses and config fetch
+//! when there is no overview; with none it waits. A network failure moves
+//! on to the next address; an auth failure offers "Change user…". It logs
+//! in as the guest's user (root by default), and is saved and restored like
+//! a tree node.
 //!
 //! The open nodes' host inputs are saved (`Settings::open_nodes`, in the
 //! order opened; an M5 file's detail entries are skipped and dropped)
-//! whenever a node is added or closed, never on quit, and
-//! reopened on launch: each restored node shows its status tab
-//! ("Connecting to …") and connects in the background, all at once. One
-//! that fails says why there, with Reconnect and Remove; one stopped by its
-//! host key reconnects through the connect overlay, whose prompt confirms
-//! it.
+//! whenever a node is added or closed, never on quit, and reopened on
+//! launch: each restored node shows its status tab ("Connecting to …") and
+//! connects in the background, all at once. One that fails says why
+//! there, with Reconnect and Remove; one stopped by its host key reconnects
+//! through the connect overlay, whose prompt confirms it.
 //!
 //! The Terminal panel's body below its tab strip is measured at layout, in
 //! cells, and every node's tmux client is sized to it (`set_client_size`),
@@ -102,9 +106,9 @@
 //! focused pane, tmux's active pane on attach and for a new window, then
 //! the user's choice; the plain shell; or the status body), or the centre
 //! (the shown overview's own focus, else the centre itself). It moves only
-//! when that
-//! target changes (tab switch, pane created or closed, overlay closed), so
-//! it never fights a find bar or a prompt inside a tab.
+//! when that target changes (tab switch, pane created or closed, overlay
+//! closed), so it never fights a find bar or a prompt inside a tab. A
+//! launch with no session to reopen starts in Resources, else the centre.
 //!
 //! A tmux window's panes are drawn at their tmux layout rects with the
 //! dividers in the gaps between (`window_view`). ⌘D / ⌘⇧D ask tmux to split

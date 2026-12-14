@@ -1019,7 +1019,7 @@ impl Servers {
     }
 
     /// Server `id`'s client and endpoint generation, for requests made
-    /// outside its poller (a guest detail tab). `None` while it isn't
+    /// outside its poller (a guest overview's). `None` while it isn't
     /// polling ([`ServerState::halted`]) or once it is removed. An answer
     /// is for the server as it is only while the generation is unchanged.
     pub fn client_for(&self, id: &str) -> Option<(ApiClient, u64)> {

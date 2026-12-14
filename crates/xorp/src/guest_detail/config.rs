@@ -504,7 +504,7 @@ impl Notice {
 /// The fields with a text input, in [`Field`] order.
 const TEXT_FIELDS: [Field; 4] = [Field::Name, Field::Cores, Field::Memory, Field::Description];
 
-/// A overview's Config section.
+/// An overview's Config section.
 pub struct ConfigSection {
     data: Entity<DetailData>,
     servers: Entity<Servers>,
