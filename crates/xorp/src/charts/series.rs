@@ -91,7 +91,7 @@ pub fn node_memory(rows: &[NodeRrdRow]) -> ChartData {
     let has_cache = rows.iter().any(|r| r.arcsize.is_some());
     let band = has_cache.then(|| {
         series(
-            "Cache",
+            "ZFS cache",
             rows,
             |r| r.time,
             |r| {
@@ -384,7 +384,7 @@ pub fn local_offset(_t: i64) -> i64 {
 }
 
 /// Days since 1970-01-01 to (year, month 1-12, day).
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
+pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);

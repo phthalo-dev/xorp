@@ -18,10 +18,10 @@ use gpui::{
 use proxmox_api::Timeframe;
 
 use super::series::{
-    ChartData, Point, Series, downsample, format_value, local_offset, monotone_curve, nice_ticks,
-    segments, time_ticks,
+    ChartData, Point, Series, Unit, civil_from_days, downsample, format_value, local_offset,
+    monotone_curve, nice_ticks, segments, time_ticks,
 };
-use crate::theme::{ChartTheme, TerminalTheme};
+use crate::theme::ChartTheme;
 
 pub const CHART_HEIGHT: Pixels = px(140.);
 pub const NO_DATA: &str = "No data for this range.";
@@ -227,8 +227,11 @@ impl Scale {
 }
 
 /// Gridline values: round numbers from 0 up past the data, its band and its
-/// limit.
+/// limit. Percent (CPU, a share of the cores) is always 0-100.
 fn y_ticks(data: &ChartData) -> Vec<f64> {
+    if data.unit == Unit::Percent {
+        return nice_ticks(100.0, Unit::Percent, TICKS);
+    }
     let vals = |s: &Series| s.points.iter().filter_map(|p| p.v).collect::<Vec<_>>();
     let mut max = data
         .series
@@ -553,14 +556,7 @@ fn readout_time(t: i64, tf: Timeframe) -> String {
     let days = l.div_euclid(DAY);
     let secs = l.rem_euclid(DAY);
     let hhmm = format!("{:02}:{:02}", secs / 3600, secs % 3600 / 60);
-    // Days since 1970-01-01 to month and day (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let (_, m, d) = civil_from_days(days);
     let date = format!("{} {d}", MONTHS[m as usize - 1]);
     match tf {
         Timeframe::Hour | Timeframe::Day => hhmm,
@@ -624,7 +620,6 @@ impl Chart {
 
     fn readout(&self, data: &ChartData, i: usize) -> Option<AnyElement> {
         let th = &self.theme;
-        let fg = TerminalTheme::default_dark().foreground;
         let first = data.series.first()?;
         let t = first.points.get(i)?.t;
         let b = self.bounds.get()?;
@@ -645,7 +640,7 @@ impl Chart {
                 .child(div().size(px(6.)).rounded_full().bg(swatch))
                 .child(label(name.to_string(), th.axis_text))
                 .child(div().flex_1().min_w(px(8.)))
-                .child(label(value, fg))
+                .child(label(value, th.foreground))
         };
         let mut rows = vec![label(readout_time(t, self.timeframe), th.axis_text).mb(px(2.))];
         let mut color = th.series.iter().cycle();
@@ -766,7 +761,7 @@ mod tests {
         AppContext, Entity, Modifiers, Styled, TestAppContext, VisualTestContext, point, size,
     };
 
-    use super::super::series::{Series, Unit};
+    use super::super::series::Series;
     use super::*;
 
     fn bounds(w: f32, h: f32) -> Bounds<Pixels> {
@@ -831,6 +826,20 @@ mod tests {
                 assert!((0.0..=100.0).contains(&y));
             }
         }
+    }
+
+    /// CPU is a share of the cores: a near-idle node draws low on a 0-100
+    /// axis rather than filling the chart.
+    #[test]
+    fn percent_axis_pinned_to_100() {
+        let data = one(pts(10, |_| Some(2.0)));
+        assert_eq!(*y_ticks(&data).last().unwrap(), 100.0);
+        let p = plot_points(&data, bounds(100., 100.), 50);
+        for &(_, y) in &p[0][0] {
+            assert!((y - 98.0).abs() < 1e-3, "2% sits near the baseline: {y}");
+        }
+        let half = one(pts(10, |_| Some(50.0)));
+        assert!((plot_points(&half, bounds(100., 100.), 50)[0][0][0].1 - 50.0).abs() < 1e-3);
     }
 
     #[test]

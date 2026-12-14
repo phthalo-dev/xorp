@@ -98,6 +98,8 @@ pub struct ChartTheme {
     pub limit: Hsla,
     pub grid: Hsla,
     pub axis_text: Hsla,
+    /// Values in the hover readout.
+    pub foreground: Hsla,
     pub crosshair: Hsla,
     pub readout_bg: Hsla,
 }
@@ -113,6 +115,7 @@ impl ChartTheme {
             limit: hex(0x7f848e),
             grid: hex(0xabb2bf).opacity(0.07),
             axis_text: hex(0x7f848e),
+            foreground: hex(0xabb2bf),
             crosshair: hex(0xabb2bf).opacity(0.28),
             readout_bg: hex(0x21252b).opacity(0.96),
         }
