@@ -111,6 +111,8 @@ pub struct ThemeColors {
     pub status_offline: Hsla,
     /// A guest in a state other than running, stopped or paused.
     pub status_other: Hsla,
+    /// A solid, neutral button's fill.
+    pub button_background: Hsla,
     pub terminal_cursor: Hsla,
     pub terminal_selection: Hsla,
 }
@@ -272,6 +274,11 @@ pub fn resolve(content: &ThemeContent, base: &Theme) -> Theme {
             ),
             status_offline: xorp("status.offline", &[own("text.muted")], b.status_offline),
             status_other: xorp("status.other", &[ansi("magenta")], b.status_other),
+            button_background: xorp(
+                "button.background",
+                &[own("element.background")],
+                b.button_background,
+            ),
             terminal_cursor: xorp(
                 "terminal.cursor",
                 &[player.cursor, own("text.accent")],
@@ -368,6 +375,7 @@ fn placeholder(c: Hsla) -> Theme {
             status_online: c,
             status_offline: c,
             status_other: c,
+            button_background: c,
             terminal_cursor: c,
             terminal_selection: c,
         },
@@ -500,6 +508,7 @@ pub(crate) mod tests {
         assert_eq!(c.status_online, b.status_online);
         assert_eq!(c.status_offline, b.status_offline);
         assert_eq!(c.status_other, b.status_other);
+        assert_eq!(c.button_background, b.button_background);
         assert_eq!(c.terminal_cursor, b.terminal_cursor);
         assert_eq!(c.terminal_selection, b.terminal_selection);
         assert_eq!(t.appearance, Appearance::Dark);
@@ -580,6 +589,28 @@ pub(crate) mod tests {
         assert_eq!(t.colors.status_other, base.colors.status_other);
         // Today's sidebar dot for a guest in another state: ANSI magenta.
         assert_close(base.colors.status_other, lit(TERMINAL_ANSI[5], 1.));
+    }
+
+    #[test]
+    fn button_background_chains_to_element_background() {
+        let t = resolve(
+            &content(
+                "dark",
+                r##"{"element.background": "#00ff00", "xorp.button.background": "#0000ff"}"##,
+            ),
+            &xorp_dark(),
+        );
+        assert_close(t.colors.button_background, lit(0x0000ff, 1.));
+        let t = resolve(
+            &content("dark", r##"{"element.background": "#00ff00"}"##),
+            &xorp_dark(),
+        );
+        assert_close(t.colors.button_background, lit(0x00ff00, 1.));
+        let base = xorp_dark();
+        let t = resolve(&content("dark", "{}"), &base);
+        assert_eq!(t.colors.button_background, base.colors.button_background);
+        // Today's solid dialog-button fill: the terminal selection colour.
+        assert_close(base.colors.button_background, lit(TERMINAL_SELECTION, 1.));
     }
 
     #[test]
@@ -670,6 +701,9 @@ pub(crate) mod tests {
         assert!(contrast(c.terminal_foreground, c.background) >= 4.5);
         assert!(contrast(c.terminal_foreground, c.terminal_background) >= 4.5);
         assert!(contrast(c.terminal_selection, c.terminal_background) >= 3.0);
+        // A button stands out from what it sits on.
+        assert!(contrast(c.button_background, c.background) >= 1.2);
+        assert!(contrast(c.button_background, c.surface_background) >= 1.2);
         for (i, a) in c.chart_series.iter().enumerate() {
             for b in &c.chart_series[i + 1..] {
                 let gap = (a.h - b.h).abs() * 360.;

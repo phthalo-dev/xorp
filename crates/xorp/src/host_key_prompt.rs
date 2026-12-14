@@ -361,7 +361,7 @@ impl Render for HostKeyPrompt {
             CANCEL_LABEL.into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
-            c.element_background,
+            c.button_background,
             c,
         )
         .on_click(cx.listener(|_, _, _, cx| cx.emit(PromptEvent::Cancel)));

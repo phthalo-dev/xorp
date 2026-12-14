@@ -298,7 +298,7 @@ impl GuestDetail {
             .child(SSH_BUTTON)
             .when(disabled.is_none(), |d| {
                 d.cursor_pointer()
-                    .bg(c.element_background)
+                    .bg(c.button_background)
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(GuestDetailEvent::Ssh(None))))
             })
             .when_some(disabled, |d, reason| {

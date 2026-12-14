@@ -727,7 +727,7 @@ impl Render for AddServer {
             "Cancel".into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
-            c.element_background,
+            c.button_background,
             c,
         )
         .on_click(cx.listener(|view, _, window, cx| view.cancel(window, cx)));

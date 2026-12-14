@@ -547,7 +547,7 @@ impl SnapshotsSection {
             "Cancel".into(),
             &self.cancel_focus,
             self.cancel_focus.is_focused(window),
-            c.element_background,
+            c.button_background,
             c,
         )
         .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx)));
