@@ -178,9 +178,12 @@ pub fn scan(dirs: &ThemeDirs, previous: &Catalog) -> (Catalog, Vec<LoadError>) {
     (Catalog { entries }, errors)
 }
 
+/// What [`fingerprint`] returns.
+pub type Fingerprint = Vec<(PathBuf, SystemTime, u64)>;
+
 /// The candidate `.json` files with mtime and length, sorted. Cheap enough to
 /// poll; a change means a rescan is due.
-pub fn fingerprint(dirs: &ThemeDirs) -> Vec<(PathBuf, SystemTime, u64)> {
+pub fn fingerprint(dirs: &ThemeDirs) -> Fingerprint {
     let mut out: Vec<_> = candidates(dirs)
         .into_iter()
         .filter_map(|(_, p)| {

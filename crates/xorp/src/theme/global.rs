@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use gpui::{App, Global, SharedString, WindowAppearance};
 
-use super::registry::{Catalog, LoadError, ThemeDirs, fingerprint, scan};
+use super::registry::{Catalog, Fingerprint, LoadError, ThemeDirs, fingerprint, scan};
 use super::resolve::{Appearance, Theme, base_for, resolve, xorp_dark};
 use crate::settings::ThemeSetting;
 
@@ -109,13 +109,12 @@ pub fn init(
 
 /// Polls the theme folders every [`POLL_INTERVAL`] off the UI thread; a
 /// change rescans them (also off it) and applies the new catalog.
-pub fn spawn_watcher(dirs: ThemeDirs, cx: &mut App) {
+/// `baseline` is the fingerprint taken before the catalog in use was
+/// scanned, so a change made since is picked up on the first poll.
+pub fn spawn_watcher(dirs: ThemeDirs, baseline: Fingerprint, cx: &mut App) {
     let bg = cx.background_executor().clone();
     cx.spawn(async move |cx| {
-        let mut last = {
-            let dirs = dirs.clone();
-            bg.spawn(async move { fingerprint(&dirs) }).await
-        };
+        let mut last = baseline;
         loop {
             // Wait, off the UI thread, until the folders change.
             last = {
@@ -156,6 +155,14 @@ pub fn set_catalog(catalog: Catalog, errors: Vec<LoadError>, cx: &mut App) {
     }
 }
 
+/// The `theme` setting couldn't be read, so the default stands in.
+pub fn tell_setting_malformed(cx: &mut App) {
+    push_notice(
+        "The theme setting couldn't be read; using Xorp Light/Dark.".into(),
+        cx,
+    );
+}
+
 /// The system's light/dark appearance changed.
 pub fn set_system_appearance(a: Appearance, cx: &mut App) {
     if let Some(state) = state_mut(cx) {
@@ -190,8 +197,14 @@ fn state_mut(cx: &mut App) -> Option<&mut ThemeState> {
     }
 }
 
-/// A notice for each load error not told before.
+/// A notice for each load error not told before. `errors` is the whole
+/// scan's: a file missing from it loaded clean (or is gone), so its errors
+/// are forgotten and a later break is told again.
 fn tell_errors(errors: Vec<LoadError>, cx: &mut App) {
+    let failing: HashSet<PathBuf> = errors.iter().map(|e| e.path.clone()).collect();
+    cx.global_mut::<ThemeState>()
+        .errors_told
+        .retain(|(path, _)| failing.contains(path));
     for e in errors {
         let state = cx.global_mut::<ThemeState>();
         if !state
@@ -209,8 +222,17 @@ fn tell_errors(errors: Vec<LoadError>, cx: &mut App) {
 }
 
 /// Resolves the theme in force and, if it differs, makes it active and
-/// redraws every window.
+/// redraws every window. A preview whose theme is gone is dropped, quietly:
+/// the setting's theme shows instead.
 fn apply(cx: &mut App) {
+    let state = cx.global_mut::<ThemeState>();
+    if state
+        .preview
+        .as_ref()
+        .is_some_and(|name| state.catalog.find(name).is_none())
+    {
+        state.preview = None;
+    }
     let state = cx.global::<ThemeState>();
     let name = match &state.preview {
         Some(name) => name.to_string(),
@@ -450,6 +472,153 @@ mod tests {
         assert_eq!(errors.len(), 1);
         cx.update(|cx| set_catalog(catalog, errors, cx));
         assert!(notices(cx).is_empty());
+    }
+
+    #[gpui::test]
+    fn load_error_told_again_after_a_clean_load(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = ThemeDirs::for_home(tmp.path());
+        let file = dirs.xorp.join("custom.json");
+        write(&file, "{ not json");
+        let (catalog, errors) = scan(&dirs, &Catalog::default());
+        cx.update(|cx| {
+            init(
+                catalog.clone(),
+                errors,
+                ThemeSetting::default(),
+                Appearance::Dark,
+                cx,
+            )
+        });
+        assert_eq!(notices(cx).len(), 1);
+
+        // Fixed: loads clean.
+        write(&file, &family("Custom", "#112233"));
+        let (catalog, errors) = scan(&dirs, &catalog);
+        assert!(errors.is_empty());
+        cx.update(|cx| set_catalog(catalog.clone(), errors, cx));
+        assert!(notices(cx).is_empty());
+
+        // Broken again, the same way: told again.
+        write(&file, "{ not json");
+        let (catalog, errors) = scan(&dirs, &catalog);
+        cx.update(|cx| set_catalog(catalog, errors, cx));
+        let told = notices(cx);
+        assert_eq!(told.len(), 1, "{told:?}");
+    }
+
+    #[gpui::test]
+    fn vanished_preview_falls_back_to_setting_quietly(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = ThemeDirs::for_home(tmp.path());
+        let file = dirs.xorp.join("custom.json");
+        write(&file, &family("Custom", "#112233"));
+        let (catalog, errors) = scan(&dirs, &Catalog::default());
+        cx.update(|cx| {
+            init(
+                catalog,
+                errors,
+                ThemeSetting::Static("Xorp Light".into()),
+                Appearance::Dark,
+                cx,
+            )
+        });
+        cx.update(|cx| preview(Some("Custom".into()), cx));
+        assert_eq!(active(cx), "Custom");
+
+        std::fs::remove_file(&file).unwrap();
+        let (catalog, errors) = scan(&dirs, &Catalog::default());
+        cx.update(|cx| set_catalog(catalog, errors, cx));
+        // The setting's theme, not the fallback for a missing one.
+        assert_eq!(active(cx), "Xorp Light");
+        assert!(notices(cx).is_empty());
+        cx.update(|cx| {
+            let state = cx.global::<ThemeState>();
+            assert!(state.preview.is_none());
+            assert!(state.missing_told.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn malformed_setting_is_told(cx: &mut TestAppContext) {
+        cx.update(tell_setting_malformed);
+        assert_eq!(
+            notices(cx),
+            ["The theme setting couldn't be read; using Xorp Light/Dark."]
+        );
+    }
+
+    /// Starts the watcher on `dirs` from `baseline` and lets it settle.
+    fn watch(dirs: &ThemeDirs, baseline: Fingerprint, cx: &mut TestAppContext) {
+        let dirs = dirs.clone();
+        cx.update(|cx| spawn_watcher(dirs, baseline, cx));
+        cx.run_until_parked();
+    }
+
+    fn tick(cx: &mut TestAppContext) {
+        cx.executor()
+            .advance_clock(POLL_INTERVAL + Duration::from_millis(50));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn watcher_applies_an_edit(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = ThemeDirs::for_home(tmp.path());
+        let file = dirs.xorp.join("custom.json");
+        write(&file, &family("Custom", "#112233"));
+        let baseline = fingerprint(&dirs);
+        let (catalog, errors) = scan(&dirs, &Catalog::default());
+        cx.update(|cx| {
+            init(
+                catalog,
+                errors,
+                ThemeSetting::Static("Custom".into()),
+                Appearance::Dark,
+                cx,
+            )
+        });
+        watch(&dirs, baseline, cx);
+        let before = cx.update(|cx| cx.theme().clone());
+
+        // A different length, so the fingerprint changes whatever the
+        // file system's mtime granularity.
+        write(&file, &family("Custom", "#445566ff"));
+        write(&dirs.xorp.join("more.json"), &family("More", "#000000"));
+        tick(cx);
+        let after = cx.update(|cx| cx.theme().clone());
+        assert_eq!(after.name.as_ref(), "Custom");
+        assert_ne!(after.colors.background, before.colors.background);
+        cx.update(|cx| {
+            assert!(cx.global::<ThemeState>().catalog.find("More").is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn watcher_sees_an_edit_made_during_startup(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dirs = ThemeDirs::for_home(tmp.path());
+        let file = dirs.xorp.join("custom.json");
+        write(&file, &family("Custom", "#112233"));
+        // Taken before the startup scan...
+        let baseline = fingerprint(&dirs);
+        let (catalog, errors) = scan(&dirs, &Catalog::default());
+        // ...and the file is edited before the watcher starts.
+        write(&file, &family("Custom", "#445566ff"));
+        cx.update(|cx| {
+            init(
+                catalog,
+                errors,
+                ThemeSetting::Static("Custom".into()),
+                Appearance::Dark,
+                cx,
+            )
+        });
+        let before = cx.update(|cx| cx.theme().clone());
+        watch(&dirs, baseline, cx);
+        tick(cx);
+        let after = cx.update(|cx| cx.theme().clone());
+        assert_ne!(after.colors.background, before.colors.background);
     }
 
     #[gpui::test]

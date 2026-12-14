@@ -243,9 +243,11 @@ impl LayoutSettings {
 }
 
 /// Which appearance a [`ThemeSetting::Dynamic`] follows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeMode {
+    /// Also what Zed reads when `mode` is left out.
+    #[default]
     System,
     Light,
     Dark,
@@ -258,6 +260,7 @@ pub enum ThemeMode {
 pub enum ThemeSetting {
     Static(String),
     Dynamic {
+        #[serde(default)]
         mode: ThemeMode,
         light: String,
         dark: String,
@@ -345,6 +348,9 @@ pub struct Settings {
     /// when the file had none and nothing was chosen.
     #[serde(rename = "theme", skip_serializing_if = "Option::is_none")]
     theme_raw: Option<serde_json::Value>,
+    /// The file's `theme` didn't parse: `theme` is the default in its place.
+    #[serde(skip)]
+    theme_malformed: bool,
     /// Set by [`Settings::load_or_default`] when the file existed but could
     /// not be read or parsed: these are then stand-in defaults, and
     /// [`Settings::save`] refuses so they never overwrite the user's file.
@@ -382,6 +388,7 @@ impl From<SettingsWire> for Settings {
                 }
             })
             .unwrap_or_else(|| LayoutSettings::from_sidebar(&w.sidebar));
+        let mut theme_malformed = false;
         let theme = w
             .theme
             .as_ref()
@@ -389,6 +396,7 @@ impl From<SettingsWire> for Settings {
                 Ok(theme) => Some(theme),
                 Err(e) => {
                     eprintln!("xorp: using the default theme, not the one in settings ({v}): {e}");
+                    theme_malformed = true;
                     None
                 }
             })
@@ -400,6 +408,7 @@ impl From<SettingsWire> for Settings {
             layout,
             theme,
             theme_raw: w.theme,
+            theme_malformed,
             load_failed: false,
         }
     }
@@ -512,14 +521,21 @@ impl Settings {
         std::fs::rename(&tmp, path)
     }
 
-    /// Move `host` to the front, dropping any duplicate; keep `MAX_RECENT`.
     /// Choose theme `name` for the appearance in force. Replaces whatever
     /// the file held, a malformed value included.
     pub fn set_theme_choice(&mut self, name: &str, system: Appearance) {
         self.theme = self.theme.with_choice(name, system);
         self.theme_raw = serde_json::to_value(&self.theme).ok();
+        self.theme_malformed = false;
     }
 
+    /// Whether the file's `theme` couldn't be read, so the default stands in
+    /// for it (until a theme is chosen).
+    pub fn theme_malformed(&self) -> bool {
+        self.theme_malformed
+    }
+
+    /// Move `host` to the front, dropping any duplicate; keep `MAX_RECENT`.
     pub fn push_recent(&mut self, host: &str) {
         let host = host.trim();
         if host.is_empty() {
@@ -744,6 +760,27 @@ mod tests {
         let (_d, path, s) = load_json(serde_json::json!({ "theme": v }));
         assert_eq!(s.theme, dynamic(ThemeMode::Dark, "L", "D"));
         assert_eq!(saved(&s, &path)["theme"], v);
+    }
+
+    #[test]
+    fn theme_object_without_mode_follows_system() {
+        let v = serde_json::json!({"light": "L", "dark": "D"});
+        let (_d, path, s) = load_json(serde_json::json!({ "theme": v }));
+        assert_eq!(s.theme, dynamic(ThemeMode::System, "L", "D"));
+        assert!(!s.theme_malformed());
+        assert_eq!(saved(&s, &path)["theme"], v);
+    }
+
+    #[test]
+    fn theme_malformed_only_for_a_value_that_does_not_parse() {
+        let (_d, _p, s) = load_json(serde_json::json!({"recent_hosts": ["a"]}));
+        assert!(!s.theme_malformed());
+        let (_d, _p, s) = load_json(serde_json::json!({"theme": "One Dark"}));
+        assert!(!s.theme_malformed());
+        let (_d, _p, mut s) = load_json(serde_json::json!({"theme": {"mode": 7}}));
+        assert!(s.theme_malformed());
+        s.set_theme_choice("Picked", Appearance::Dark);
+        assert!(!s.theme_malformed());
     }
 
     #[test]

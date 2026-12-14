@@ -35,7 +35,7 @@ pub mod tree_shell;
 pub mod window_view;
 pub mod workspace;
 
-use theme::registry::{Catalog, ThemeDirs, scan};
+use theme::registry::{Catalog, ThemeDirs, fingerprint, scan};
 use workspace::{APP_TITLE, Workspace};
 
 /// The menu bar. Copy and Paste dispatch the terminal's own actions, so they
@@ -79,28 +79,36 @@ fn main() {
         })
         .detach();
 
-        let setting = settings::settings_path()
+        let settings = settings::settings_path()
             .as_deref()
             .map(settings::Settings::load_or_default)
-            .unwrap_or_default()
-            .theme;
+            .unwrap_or_default();
+        let setting_malformed = settings.theme_malformed();
+        let setting = settings.theme;
         // With no home folder (never on macOS), an empty system folder:
         // the built-ins only.
         let home = dirs::home_dir().unwrap_or_else(|| "/var/empty".into());
         let dirs = ThemeDirs::for_home(&home);
         // The themes are read off the UI thread; the window opens once they
-        // are, already in the user's theme.
+        // are, already in the user's theme. The watcher's baseline is taken
+        // first, so an edit made during the scan is picked up.
         let scanned = cx.background_executor().spawn({
             let dirs = dirs.clone();
-            async move { scan(&dirs, &Catalog::default()) }
+            async move {
+                let baseline = fingerprint(&dirs);
+                (baseline, scan(&dirs, &Catalog::default()))
+            }
         });
         cx.spawn(async move |cx| {
-            let (catalog, errors) = scanned.await;
+            let (baseline, (catalog, errors)) = scanned.await;
             cx.update(|cx| {
                 let system = cx.window_appearance().into();
                 theme::global::init(catalog, errors, setting, system, cx);
+                if setting_malformed {
+                    theme::global::tell_setting_malformed(cx);
+                }
                 open_main_window(cx);
-                theme::global::spawn_watcher(dirs, cx);
+                theme::global::spawn_watcher(dirs, baseline, cx);
                 cx.activate(true);
             });
         })
