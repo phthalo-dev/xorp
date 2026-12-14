@@ -22,7 +22,8 @@ pub const WORKSPACE_CONTEXT: &str = "Workspace";
 /// tab. Terminal commands (⌘T, ⌘W, ⌘D…) bind here, so they act only while
 /// the panel has focus. Esc is never bound here: it goes to the shell.
 pub const TERMINAL_PANEL_CONTEXT: &str = "TerminalPanel";
-/// Key context of the centre (the detail tabs, until the overview).
+/// Key context of the centre: the selected row's overview. Nothing binds
+/// here; ⌘W in particular never closes or hides an overview.
 pub const CENTRE_CONTEXT: &str = "Centre";
 /// Key context of the open session menu (the Terminal panel's `⌄`).
 pub const SESSION_MENU_CONTEXT: &str = "SessionMenu";
@@ -204,7 +205,6 @@ pub fn bind_keys(cx: &mut App) {
     let prompt = Some(HOST_KEY_PROMPT_CONTEXT);
     let workspace = Some(WORKSPACE_CONTEXT);
     let terminal_panel = Some(TERMINAL_PANEL_CONTEXT);
-    let centre = Some(CENTRE_CONTEXT);
     let session_menu = Some(SESSION_MENU_CONTEXT);
     let picker = Some(CONTAINER_PICKER_CONTEXT);
     let add_server = Some(ADD_SERVER_CONTEXT);
@@ -242,9 +242,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-up", FocusUp, terminal_panel),
         KeyBinding::new("cmd-alt-down", FocusDown, terminal_panel),
         KeyBinding::new("cmd-shift-e", ContainerShell, terminal_panel),
-        // A centre detail tab closes with ⌘W until the overview replaces
-        // the tabs.
-        KeyBinding::new("cmd-w", ClosePane, centre),
         // ⌘1…⌘9 and the step keys select a Terminal tab from anywhere and
         // focus it.
         // ⌘⇧[ arrives as `[` with shift, or as the `{` it types: bind both.
@@ -401,8 +398,8 @@ mod tests {
         assert_eq!(bound("escape", &pane), Vec::<&str>::new());
     }
 
-    /// Terminal commands bind in the Terminal panel, not the workspace;
-    /// ⌘W also in the centre, for its detail tabs.
+    /// Terminal commands bind in the Terminal panel, not the workspace or
+    /// the centre.
     #[test]
     fn terminal_commands_bind_in_the_panel() {
         let ws = [WORKSPACE_CONTEXT];
@@ -419,9 +416,10 @@ mod tests {
             assert_eq!(bound(key, &ws), Vec::<&str>::new(), "{key}");
             assert_eq!(bound(key, &panel).len(), 1, "{key}");
         }
+        // ⌘W never closes or hides an overview.
         assert_eq!(
             bound("cmd-w", &[WORKSPACE_CONTEXT, CENTRE_CONTEXT]),
-            vec!["workspace::ClosePane"]
+            Vec::<&str>::new()
         );
         assert_eq!(bound("ctrl-`", &ws), vec!["workspace::FocusTerminal"]);
         assert_eq!(bound("cmd-1", &ws), vec!["workspace::SelectTab1"]);

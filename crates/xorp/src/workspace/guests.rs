@@ -47,11 +47,11 @@ impl Workspace {
             .position(|e| e.node.read(cx).origin.is_guest(server, vmid))
     }
 
-    /// Whether guest `vmid` of server `server` runs: by its detail tab if
-    /// one is open (the newer of its status and the resources list), else
-    /// by the resources list.
+    /// Whether guest `vmid` of server `server` runs: by its overview if one
+    /// was made (the newer of its status and the resources list), else by
+    /// the resources list.
     pub(super) fn guest_running(&self, server: &str, vmid: u32, cx: &App) -> bool {
-        match self.details.iter().find(|d| d.is(server, vmid)) {
+        match self.overviews.guest(server, vmid) {
             Some(d) => d.data.read(cx).running(),
             None => self.servers.read(cx).state(server).is_some_and(|s| {
                 GuestInfo::find(&s.resources, vmid).is_some_and(|g| g.status == "running")
@@ -115,7 +115,7 @@ impl Workspace {
     }
 
     /// The hosts to try for guest `vmid` now, from its override or its
-    /// detail tab's addresses, as its user; empty when neither gives one.
+    /// overview's addresses, as its user; empty when neither gives one.
     pub(super) fn guest_hosts_now(
         &self,
         server: &str,
@@ -133,9 +133,8 @@ impl Workspace {
             .get(&vmid)
             .and_then(|g| g.address.as_deref());
         let tab = || {
-            self.details
-                .iter()
-                .find(|d| d.is(server, vmid))
+            self.overviews
+                .guest(server, vmid)
                 .map(|d| match d.data.read(cx).addrs() {
                     AddrState::Addrs(addrs) => addrs,
                     _ => Vec::new(),
@@ -354,13 +353,7 @@ impl Workspace {
         {
             return None;
         }
-        let state = self
-            .details
-            .iter()
-            .find(|d| d.is(server, vmid))?
-            .data
-            .read(cx)
-            .addrs();
+        let state = self.overviews.guest(server, vmid)?.data.read(cx).addrs();
         match state {
             AddrState::NoAgent
             | AddrState::NoneFound

@@ -257,7 +257,6 @@ impl Workspace {
             }
             cx.notify();
         });
-        self.slots.push(Slot::Node);
         self.nodes.push(NodeEntry {
             node,
             queued: Vec::new(),
@@ -312,9 +311,6 @@ impl Workspace {
             return;
         }
         self.nodes.remove(index);
-        if let Some(at) = slot_position(&self.slots, Slot::Node, index) {
-            self.slots.remove(at);
-        }
         self.sync_guest_sessions(cx);
         self.save_open_nodes(cx);
         self.drag = None;
@@ -324,11 +320,11 @@ impl Workspace {
         self.after_last_tab(window, cx);
     }
 
-    /// With no tab left: the app's title, and the full-window add-server
-    /// form if there is no server either.
+    /// With no tab left: the overview's title (else the app's), and the
+    /// full-window add-server form if there is no server either.
     pub(super) fn after_last_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.has_tabs() {
-            window.set_window_title(APP_TITLE);
+            self.update_title(window, cx);
             if self.overlay.is_none() {
                 if self.full_window() {
                     self.overlay = Some(self.add_server_view(window, cx));
@@ -609,18 +605,6 @@ impl Workspace {
         Some(handle.unwrap_or_else(|| self.status_focus.clone()))
     }
 
-    /// The centre's active detail tab, else the centre itself.
-    pub(super) fn centre_target(&self, cx: &App) -> FocusHandle {
-        let key = self.centre_key();
-        key.as_ref()
-            .and_then(|key| match key {
-                TabKey::Detail { .. } => self.detail(key).map(|d| d.view.focus_handle(cx)),
-                TabKey::NodeDetail { .. } => self.node_detail(key).map(|d| d.view.focus_handle(cx)),
-                _ => None,
-            })
-            .unwrap_or_else(|| self.centre_focus.clone())
-    }
-
     /// Moves focus to the active tab's target if it changed since last time
     /// (or always, with `force`).
     pub(super) fn focus_active(
@@ -689,8 +673,7 @@ impl Workspace {
     }
 
     /// ⌃`: from outside the Terminal panel, shows it and focuses its active
-    /// tab; from inside, focuses the centre's active tab, or the sidebar
-    /// when the centre has none.
+    /// tab; from inside, focuses the centre (the shown overview).
     pub(super) fn focus_terminal(
         &mut self,
         _: &FocusTerminal,
@@ -708,14 +691,10 @@ impl Workspace {
         }
         self.zone = Zone::Centre;
         let target = self.centre_target(cx);
-        if self.centre_key().is_none() && self.sidebar_shown() {
-            let handle = self.sidebar.focus_handle(cx);
-            window.focus(&handle, cx);
-        } else {
-            window.focus(&target, cx);
-        }
+        window.focus(&target, cx);
         // Applied: later moves leave focus be until the target changes.
         self.last_target = Some(target);
+        self.update_title(window, cx);
         cx.notify();
     }
 
@@ -884,8 +863,6 @@ impl Workspace {
                 }
             }
             TabKey::Plain { node } | TabKey::Status { node } => self.remove_node(node, window, cx),
-            // In the centre, not here.
-            TabKey::Detail { .. } | TabKey::NodeDetail { .. } => {}
         }
     }
 
@@ -1095,7 +1072,7 @@ impl Workspace {
 
     /// ⌘1…⌘9: the Terminal panel's tab `n`, shown and focused, from
     /// anywhere. No such tab leaves the selection as it is.
-    pub(super) fn select(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn select_tab_n(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs_live() {
             let i = select_tab(&self.order, n);
             self.activate_index(i, window, cx);
@@ -1540,7 +1517,7 @@ impl Workspace {
                 None => self.status_body(node, cx),
             },
             Some(TabKey::Status { node }) => self.status_body(node, cx),
-            Some(TabKey::Detail { .. } | TabKey::NodeDetail { .. }) | None => div()
+            None => div()
                 .id("terminal-empty")
                 .track_focus(&self.status_focus)
                 .size_full()

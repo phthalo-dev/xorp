@@ -353,7 +353,7 @@ mod workspace_tests {
         );
     }
 
-    /// ⌘0 shows and focuses the sidebar, Esc there gives focus back, ⌘B
+    /// ⌘0 shows and focuses the sidebar, Esc there focuses the centre, ⌘B
     /// hides it (saved) and ⌘0 brings it back (saved).
     #[test]
     fn sidebar_focus_keys() {
@@ -373,11 +373,11 @@ mod workspace_tests {
         assert!(sidebar_focused(&mut vcx));
         vcx.simulate_keystrokes("escape");
         assert!(!sidebar_focused(&mut vcx));
-        let status_focused = env
+        let centre_focused = env
             .window
-            .update(&mut vcx, |ws, window, _| ws.status_focus.is_focused(window))
+            .update(&mut vcx, |ws, window, _| ws.centre_focus.is_focused(window))
             .unwrap();
-        assert!(status_focused, "the empty content area has focus");
+        assert!(centre_focused, "Esc in Resources: the centre");
 
         vcx.simulate_keystrokes("cmd-0 cmd-b");
         assert!(!sidebar_focused(&mut vcx));
@@ -988,7 +988,7 @@ mod workspace_tests {
         assert_eq!(reason(&mut cx), waiting_text("Lab 2"));
     }
 
-    // ---- detail tabs ----
+    // ---- the overview ----
 
     fn guest_row(
         kind: proxmox_api::GuestKind,
@@ -1031,360 +1031,70 @@ mod workspace_tests {
         cx.run_until_parked();
     }
 
-    fn detail_key(server: &str, vmid: u32) -> TabKey {
-        TabKey::Detail {
-            server: server.into(),
+    fn guest_key(vmid: u32) -> RowKey {
+        RowKey::Guest {
+            server: "s1".into(),
             vmid,
         }
     }
 
-    /// The centre's tabs (the detail tabs) and its active one.
-    fn order(env: &Env, cx: &mut TestAppContext) -> (Vec<TabKey>, Option<usize>) {
-        env.ws
-            .read_with(cx, |ws, _| (ws.centre_order.clone(), ws.centre_active))
+    fn server_key(id: &str) -> RowKey {
+        RowKey::Server(id.into())
     }
 
-    /// Makes `key` the centre's active tab, as a click on it does.
-    fn activate_centre(env: &Env, key: TabKey, vcx: &mut VisualTestContext) {
-        env.window
-            .update(vcx, |ws, window, cx| ws.activate(key, window, cx))
-            .unwrap();
-        vcx.run_until_parked();
+    /// The row whose overview the centre shows.
+    fn shown(env: &Env, cx: &mut TestAppContext) -> Option<RowKey> {
+        env.ws.read_with(cx, |ws, _| ws.overviews.shown().cloned())
     }
 
-    fn open_detail(env: &Env, vmid: u32, cx: &mut TestAppContext) {
+    /// The sidebar's selected row.
+    fn sidebar_selected(env: &Env, cx: &mut TestAppContext) -> Option<RowKey> {
+        let sidebar = env.ws.read_with(cx, |ws, _| ws.sidebar.clone());
+        sidebar.read_with(cx, |s, _| s.selected().cloned())
+    }
+
+    /// Selects `key` as the sidebar's `Selected` does (focus stays put).
+    fn select(env: &Env, key: RowKey, cx: &mut TestAppContext) {
         env.window
-            .update(cx, |ws, window, cx| ws.open_detail("s1", vmid, window, cx))
+            .update(cx, |ws, window, cx| ws.select(Some(key), window, cx))
             .unwrap();
         cx.run_until_parked();
     }
 
-    /// Detail tab `vmid` of server s1's data.
+    /// Shows guest `vmid` of server s1's overview.
+    fn show_guest(env: &Env, vmid: u32, cx: &mut TestAppContext) {
+        select(env, guest_key(vmid), cx);
+    }
+
+    /// Shows `key`'s overview and focuses it, as ⌘I does.
+    fn focus_overview(env: &Env, key: RowKey, cx: &mut TestAppContext) {
+        env.window
+            .update(cx, |ws, window, cx| ws.show_overview(&key, window, cx))
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    /// Guest `vmid` of server s1's cached overview's data.
     fn data(env: &Env, vmid: u32, cx: &mut TestAppContext) -> Entity<DetailData> {
         env.ws.read_with(cx, |ws, _| {
-            ws.details
-                .iter()
-                .find(|d| d.is("s1", vmid))
+            ws.overviews
+                .guest("s1", vmid)
                 .map(|d| d.data.clone())
-                .expect("the tab is open")
+                .expect("the overview is cached")
         })
     }
 
     fn view(env: &Env, vmid: u32, cx: &mut TestAppContext) -> Entity<GuestDetail> {
         env.ws.read_with(cx, |ws, _| {
-            ws.details
-                .iter()
-                .find(|d| d.is("s1", vmid))
+            ws.overviews
+                .guest("s1", vmid)
                 .map(|d| d.view.clone())
-                .expect("the tab is open")
+                .expect("the overview is cached")
         })
     }
 
     fn saved_details(env: &Env) -> Vec<OpenNode> {
         Settings::load(&env.path).unwrap().open_nodes
-    }
-
-    /// Enter on a guest row opens its detail tab, labelled with its name
-    /// and focused; Enter again on an open one focuses it, adding nothing.
-    #[test]
-    fn enter_opens_then_focuses_detail() {
-        let mut cx = TestAppContext::single();
-        let env = open(with_lab(&[]), &mut cx);
-        set_guests(&env, "s1", &mut cx);
-        let enter = |vmid: u32, cx: &mut TestAppContext| {
-            let sidebar = env.ws.read_with(cx, |ws, _| ws.sidebar.clone());
-            sidebar.update(cx, |_, cx| {
-                cx.emit(SidebarEvent::Primary(RowKey::Guest {
-                    server: "s1".into(),
-                    vmid,
-                }))
-            });
-            cx.run_until_parked();
-        };
-        let focused = |vmid: u32, cx: &mut TestAppContext| {
-            let view = view(&env, vmid, cx);
-            env.window
-                .update(cx, |_, window, cx| view.focus_handle(cx).is_focused(window))
-                .unwrap()
-        };
-
-        enter(101, &mut cx);
-        assert_eq!(order(&env, &mut cx), (vec![detail_key("s1", 101)], Some(0)));
-        assert!(focused(101, &mut cx));
-        let label = env
-            .ws
-            .read_with(&cx, |ws, cx| ws.label(&detail_key("s1", 101), cx));
-        assert_eq!(label, "web");
-
-        enter(102, &mut cx);
-        enter(101, &mut cx);
-        assert_eq!(
-            order(&env, &mut cx),
-            (vec![detail_key("s1", 101), detail_key("s1", 102)], Some(0)),
-            "the second Enter focuses, adding no tab"
-        );
-        assert!(focused(101, &mut cx));
-        // A template opens one too.
-        enter(9000, &mut cx);
-        assert_eq!(order(&env, &mut cx).0.len(), 3);
-        assert_eq!(
-            saved_details(&env),
-            vec![
-                OpenNode::Detail {
-                    server: "s1".into(),
-                    detail: 101
-                },
-                OpenNode::Detail {
-                    server: "s1".into(),
-                    detail: 102
-                },
-                OpenNode::Detail {
-                    server: "s1".into(),
-                    detail: 9000
-                },
-            ],
-            "saved in tab order"
-        );
-    }
-
-    /// A saved detail entry reopens on launch, waiting for its server:
-    /// labelled by VMID until the guest's name is known, then by name.
-    #[test]
-    fn detail_tab_restores() {
-        let entry: OpenNode = serde_json::from_str(r#"{"server":"a","detail":101}"#).unwrap();
-        let mut config = lab();
-        config.id = "a".into();
-        let mut settings = Settings::default();
-        settings.upsert_server(config);
-        settings.set_open_nodes(&[entry]);
-        let mut cx = TestAppContext::single();
-        let env = open(settings, &mut cx);
-        assert_eq!(order(&env, &mut cx), (vec![detail_key("a", 101)], Some(0)));
-        let label = |cx: &mut TestAppContext| {
-            env.ws
-                .read_with(cx, |ws, cx| ws.label(&detail_key("a", 101), cx))
-        };
-        assert_eq!(label(&mut cx), "101");
-        let node = |cx: &mut TestAppContext| {
-            env.ws
-                .read_with(cx, |ws, cx| ws.details[0].data.read(cx).node.clone())
-        };
-        assert_eq!(node(&mut cx), "", "not known yet");
-
-        set_guests(&env, "a", &mut cx);
-        assert_eq!(label(&mut cx), "web");
-        assert_eq!(node(&mut cx), "pve1");
-        assert!(
-            env.ws
-                .read_with(&cx, |ws, cx| !ws.details[0].data.read(cx).gone)
-        );
-    }
-
-    /// A detail entry of a server no longer configured is dropped (and the
-    /// file rewritten without it); a guest session entry survives the
-    /// save for Task 8.
-    #[test]
-    fn detail_for_removed_server_dropped() {
-        let guest = OpenNode::Guest {
-            server: "s1".into(),
-            guest: 103,
-        };
-        let kept = OpenNode::Detail {
-            server: "s1".into(),
-            detail: 102,
-        };
-        let settings = with_lab(&[
-            OpenNode::Detail {
-                server: "gone".into(),
-                detail: 101,
-            },
-            kept.clone(),
-            OpenNode::Guest {
-                server: "gone".into(),
-                guest: 104,
-            },
-            guest.clone(),
-        ]);
-        let mut cx = TestAppContext::single();
-        let env = open(settings, &mut cx);
-        // The guest session comes back too, as its own (status) tab in
-        // the Terminal panel.
-        assert_eq!(order(&env, &mut cx), (vec![detail_key("s1", 102)], Some(0)));
-        assert_eq!(
-            env.ws.read_with(&cx, |ws, _| (ws.order.clone(), ws.active)),
-            (vec![TabKey::Status { node: 0 }], Some(0))
-        );
-        assert_eq!(saved_details(&env), vec![kept.clone(), guest.clone()]);
-        // A later save keeps the guest entry, in tab order.
-        set_guests(&env, "s1", &mut cx);
-        open_detail(&env, 101, &mut cx);
-        assert_eq!(
-            saved_details(&env),
-            vec![
-                kept,
-                guest,
-                OpenNode::Detail {
-                    server: "s1".into(),
-                    detail: 101
-                },
-            ]
-        );
-    }
-
-    /// ⌘W closes the active detail tab (saved), focusing a neighbour; the
-    /// last one closed leaves the empty content area.
-    #[test]
-    fn cmd_w_closes_detail() {
-        let mut cx = TestAppContext::single();
-        let env = open(with_lab(&[]), &mut cx);
-        set_guests(&env, "s1", &mut cx);
-        open_detail(&env, 101, &mut cx);
-        open_detail(&env, 102, &mut cx);
-        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
-        vcx.simulate_keystrokes("cmd-w");
-        assert_eq!(
-            env.ws
-                .read_with(&vcx, |ws, _| (ws.centre_order.clone(), ws.centre_active)),
-            (vec![detail_key("s1", 101)], Some(0))
-        );
-        assert_eq!(
-            saved_details(&env),
-            vec![OpenNode::Detail {
-                server: "s1".into(),
-                detail: 101
-            }]
-        );
-        let focused = env
-            .window
-            .update(&mut vcx, |ws, window, cx| {
-                ws.details[0].view.focus_handle(cx).is_focused(window)
-            })
-            .unwrap();
-        assert!(focused, "the remaining tab has focus");
-        vcx.simulate_keystrokes("cmd-w");
-        env.window
-            .update(&mut vcx, |ws, window, _| {
-                assert!(!ws.has_tabs());
-                assert!(ws.centre_focus.is_focused(window), "the empty centre");
-            })
-            .unwrap();
-        assert_eq!(saved_details(&env), vec![]);
-    }
-
-    /// ⌘1…⌘9 and ⌘⇧[ ] select Terminal tabs only, so they leave the
-    /// centre's detail tabs be; a detail tab ignores ⌘D, ⌘⇧D, ⌘⌥arrows,
-    /// ⌘T and ⌘R (Terminal commands, bound in the Terminal panel only).
-    #[test]
-    fn cmd_digit_leaves_detail_tabs() {
-        let mut cx = TestAppContext::single();
-        let env = open(with_lab(&[]), &mut cx);
-        set_guests(&env, "s1", &mut cx);
-        open_detail(&env, 101, &mut cx);
-        open_detail(&env, 102, &mut cx);
-        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
-        let active = |vcx: &mut VisualTestContext| env.ws.read_with(vcx, |ws, _| ws.centre_active);
-        assert_eq!(active(&mut vcx), Some(1));
-        vcx.simulate_keystrokes("cmd-1 cmd-} cmd-{");
-        assert_eq!(active(&mut vcx), Some(1));
-        let focused = env
-            .window
-            .update(&mut vcx, |ws, window, cx| {
-                ws.details[1].view.focus_handle(cx).is_focused(window)
-            })
-            .unwrap();
-        assert!(focused, "no Terminal tab: focus stays");
-        vcx.simulate_keystrokes("cmd-d cmd-shift-d cmd-alt-left cmd-t cmd-r");
-        assert_eq!(
-            env.ws.read_with(&vcx, |ws, _| (
-                ws.centre_order.len(),
-                ws.centre_active,
-                ws.nodes.len()
-            )),
-            (2, Some(1), 0)
-        );
-    }
-
-    /// ⌥1 ⌥2 ⌥3 switch sections; Config and Snapshots are wanted when
-    /// first shown; ⌘⇧R wants everything.
-    #[test]
-    fn alt_digits_switch_sections() {
-        use crate::guest_detail::{DetailKind, Section};
-
-        let mut cx = TestAppContext::single();
-        let env = open(with_lab(&[]), &mut cx);
-        set_guests(&env, "s1", &mut cx);
-        open_detail(&env, 101, &mut cx);
-        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
-        let section =
-            |vcx: &mut VisualTestContext| view(&env, 101, vcx).read_with(vcx, |v, _| v.section());
-        let wanted = |kind, vcx: &mut VisualTestContext| {
-            data(&env, 101, vcx).read_with(vcx, |d, _| d.wanted(kind))
-        };
-        assert_eq!(section(&mut vcx), Section::Summary);
-        // Summary lists the config's static addresses: it wants the config.
-        assert!(wanted(DetailKind::Config, &mut vcx));
-        assert!(!wanted(DetailKind::Snapshots, &mut vcx));
-
-        vcx.simulate_keystrokes("alt-2");
-        assert_eq!(section(&mut vcx), Section::Config);
-        assert!(wanted(DetailKind::Config, &mut vcx));
-        assert!(!wanted(DetailKind::Snapshots, &mut vcx));
-        vcx.simulate_keystrokes("alt-3");
-        assert_eq!(section(&mut vcx), Section::Snapshots);
-        assert!(wanted(DetailKind::Snapshots, &mut vcx));
-        vcx.simulate_keystrokes("alt-1");
-        assert_eq!(section(&mut vcx), Section::Summary);
-
-        // ⌘⇧R on a fresh tab, still on Summary: everything is wanted.
-        open_detail(&env, 102, &mut vcx);
-        let fresh = data(&env, 102, &mut vcx);
-        assert!(!fresh.read_with(&vcx, |d, _| d.wanted(DetailKind::Snapshots)));
-        vcx.simulate_keystrokes("cmd-shift-r");
-        fresh.read_with(&vcx, |d, _| {
-            for kind in DetailKind::ALL {
-                assert!(d.wanted(kind), "{kind:?}");
-            }
-        });
-    }
-
-    /// Only the active detail tab is visible (polls), and none while the
-    /// window is hidden.
-    #[test]
-    fn visible_follows_active_tab() {
-        use gpui::WindowVisibility;
-
-        let mut cx = TestAppContext::single();
-        let env = open(with_lab(&[]), &mut cx);
-        set_guests(&env, "s1", &mut cx);
-        open_detail(&env, 101, &mut cx);
-        open_detail(&env, 102, &mut cx);
-        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
-        let visible = |vcx: &mut VisualTestContext| {
-            [101, 102].map(|vmid| data(&env, vmid, vcx).read_with(vcx, |d, _| d.visible))
-        };
-        assert_eq!(visible(&mut vcx), [false, true]);
-        activate_centre(&env, detail_key("s1", 101), &mut vcx);
-        assert_eq!(visible(&mut vcx), [true, false]);
-
-        vcx.simulate_visibility_change(WindowVisibility::Hidden);
-        assert_eq!(visible(&mut vcx), [false, false]);
-        vcx.simulate_visibility_change(WindowVisibility::Visible);
-        assert_eq!(visible(&mut vcx), [true, false]);
-
-        // Closing the active one shows its neighbour.
-        let closed = data(&env, 101, &mut vcx);
-        vcx.simulate_keystrokes("cmd-w");
-        assert!(!closed.read_with(&vcx, |d, _| d.visible));
-        assert!(data(&env, 102, &mut vcx).read_with(&vcx, |d, _| d.visible));
-    }
-
-    // ---- node detail tabs ----
-
-    fn node_key(server: &str, name: &str) -> TabKey {
-        TabKey::NodeDetail {
-            server: server.into(),
-            name: name.into(),
-        }
     }
 
     /// Server s1's resources: node pve1 with the guests of
@@ -1410,32 +1120,21 @@ mod workspace_tests {
         cx.run_until_parked();
     }
 
-    fn open_node_detail(env: &Env, node: &str, cx: &mut TestAppContext) {
-        env.window
-            .update(cx, |ws, window, cx| {
-                ws.open_node_detail("s1", node, window, cx)
-            })
-            .unwrap();
-        cx.run_until_parked();
-    }
-
     fn node_view(env: &Env, node: &str, cx: &mut TestAppContext) -> Entity<NodeDetail> {
         env.ws.read_with(cx, |ws, _| {
-            ws.node_details
-                .iter()
-                .find(|d| d.is("s1", node))
+            ws.overviews
+                .node("s1", node)
                 .map(|d| d.view.clone())
-                .expect("the node tab is open")
+                .expect("the node overview is cached")
         })
     }
 
     fn node_data(env: &Env, node: &str, cx: &mut TestAppContext) -> Entity<NodeData> {
         env.ws.read_with(cx, |ws, _| {
-            ws.node_details
-                .iter()
-                .find(|d| d.is("s1", node))
+            ws.overviews
+                .node("s1", node)
                 .map(|d| d.data.clone())
-                .expect("the node tab is open")
+                .expect("the node overview is cached")
         })
     }
 
@@ -1454,6 +1153,20 @@ mod workspace_tests {
         panic!("no row {key:?}");
     }
 
+    /// Clicks the sidebar's row `key`.
+    fn click_row(env: &Env, key: &RowKey, vcx: &mut VisualTestContext) {
+        vcx.run_until_parked();
+        let sidebar = env.ws.read_with(vcx, |ws, _| ws.sidebar.clone());
+        let i = sidebar
+            .read_with(vcx, |s, _| s.rows().iter().position(|r| r.key == *key))
+            .expect("the row is drawn");
+        let bounds = vcx
+            .debug_bounds(Box::leak(format!("sidebar-row-{i}").into_boxed_str()))
+            .expect("the row is drawn");
+        vcx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+    }
+
     fn node_row() -> RowKey {
         RowKey::Node {
             server: "s1".into(),
@@ -1461,93 +1174,228 @@ mod workspace_tests {
         }
     }
 
-    /// ⌘I on a node row opens its node tab, focused and saved; ⌘I again
-    /// focuses it, adding nothing.
+    fn overview_focused(
+        env: &Env,
+        handle: impl Fn(&App) -> FocusHandle,
+        vcx: &mut VisualTestContext,
+    ) -> bool {
+        env.window
+            .update(vcx, |_, window, cx| handle(cx).contains_focused(window, cx))
+            .unwrap()
+    }
+
+    /// A click on a guest row shows its overview at once, polling while
+    /// the others don't; focus stays in Resources.
     #[test]
-    fn cmd_i_opens_node_tab_then_focuses() {
+    fn click_guest_row_shows_its_overview() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        click_row(&env, &node_row(), &mut vcx);
+        assert_eq!(shown(&env, &mut vcx), Some(node_row()));
+        click_row(&env, &guest_key(101), &mut vcx);
+        assert_eq!(shown(&env, &mut vcx), Some(guest_key(101)));
+        assert!(data(&env, 101, &mut vcx).read_with(&vcx, |d, _| d.visible));
+        assert!(
+            !node_data(&env, "pve1", &mut vcx).read_with(&vcx, |d, _| d.visible),
+            "the node's isn't shown"
+        );
+        assert!(
+            sidebar_has_focus(&env, &mut vcx),
+            "focus stays in Resources"
+        );
+        assert_eq!(saved_details(&env), vec![], "overviews aren't sessions");
+        assert_eq!(
+            saved_layout(&env).selection,
+            Some(guest_key(101)),
+            "the selection is saved"
+        );
+    }
+
+    /// Arrowing to a node row shows the node's page (its charts).
+    #[test]
+    fn click_node_row_shows_node_overview() {
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
         set_lab(&env, &mut cx);
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
         select_row(&env, &node_row(), &mut vcx);
-        vcx.simulate_keystrokes("cmd-i");
-        assert_eq!(
-            env.ws
-                .read_with(&vcx, |ws, _| (ws.centre_order.clone(), ws.centre_active)),
-            (vec![node_key("s1", "pve1")], Some(0))
-        );
-        let focused = |vcx: &mut VisualTestContext| {
-            let view = node_view(&env, "pve1", vcx);
-            env.window
-                .update(vcx, |_, window, cx| {
-                    view.focus_handle(cx).is_focused(window)
-                })
-                .unwrap()
-        };
-        assert!(focused(&mut vcx));
-        let label = env
+        assert_eq!(shown(&env, &mut vcx), Some(node_row()));
+        assert!(node_data(&env, "pve1", &mut vcx).read_with(&vcx, |d, _| d.visible));
+        assert!(sidebar_has_focus(&env, &mut vcx));
+        // Drawn.
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    /// A server row (and, at launch, the first server, selected for the
+    /// user) shows the placeholder: its name, then "Overview coming soon".
+    #[test]
+    fn server_row_shows_placeholder() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        assert_eq!(shown(&env, &mut cx), Some(server_key("s1")));
+        assert_eq!(sidebar_selected(&env, &mut cx), Some(server_key("s1")));
+        let text = env
             .ws
-            .read_with(&vcx, |ws, cx| ws.label(&node_key("s1", "pve1"), cx));
-        assert_eq!(label, "pve1");
-        assert_eq!(
-            saved_details(&env),
-            vec![OpenNode::NodeDetail {
-                server: "s1".into(),
-                node_detail: "pve1".into()
-            }]
-        );
-
-        select_row(&env, &node_row(), &mut vcx);
-        vcx.simulate_keystrokes("cmd-i");
-        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.centre_order.len()), 1);
-        assert!(focused(&mut vcx));
-        assert!(nodes(&env, &mut vcx).is_empty(), "no shell opened");
-    }
-
-    /// ⌘I on a guest row opens the guest's (M4) detail tab.
-    #[test]
-    fn cmd_i_on_guest_opens_guest_tab() {
-        let mut cx = TestAppContext::single();
-        let env = open(with_lab(&[]), &mut cx);
-        set_lab(&env, &mut cx);
-        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
-        let guest = RowKey::Guest {
+            .read_with(&cx, |ws, cx| ws.placeholder_text(&server_key("s1"), cx));
+        assert_eq!(text.0, "Lab");
+        assert!(text.1.contains("Overview coming soon"), "{text:?}");
+        let pool = RowKey::StorageGroup {
             server: "s1".into(),
-            vmid: 102,
+            node: "pve1".into(),
         };
-        select_row(&env, &guest, &mut vcx);
-        vcx.simulate_keystrokes("cmd-i");
-        assert_eq!(
+        select(&env, pool.clone(), &mut cx);
+        assert_eq!(shown(&env, &mut cx), Some(pool));
+        cx.update_window(env.window.into(), |_, window, cx| {
+            window.draw(cx).clear(cx);
+        })
+        .unwrap();
+        assert!(
             env.ws
-                .read_with(&vcx, |ws, _| (ws.centre_order.clone(), ws.centre_active)),
-            (vec![detail_key("s1", 102)], Some(0))
+                .read_with(&cx, |ws, _| ws.overviews.guest("s1", 101).is_none())
         );
-        // On a server row it does nothing.
-        select_row(&env, &RowKey::Server("s1".into()), &mut vcx);
-        vcx.simulate_keystrokes("cmd-i");
-        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.centre_order.len()), 1);
     }
 
-    /// Enter on a node row still opens its shell, not its node tab.
+    /// The overview's state lives while the app runs: a node's range
+    /// survives selecting another row and coming back, in the same entity.
     #[test]
-    fn enter_on_node_still_opens_shell() {
+    fn overview_state_kept_across_selection() {
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
-        servers(&env, &mut cx).update(&mut cx, |s, cx| {
-            s.set_nodes_for_test("s1", vec![cluster_node("pve1", NO_SUCH_ADDRESS)], cx)
-        });
         set_lab(&env, &mut cx);
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
         select_row(&env, &node_row(), &mut vcx);
-        vcx.simulate_keystrokes("enter");
-        let origins: Vec<NodeOrigin> = nodes(&env, &mut vcx).into_iter().map(|n| n.0).collect();
-        assert_eq!(origins, vec![tree_origin("pve1")]);
-        assert!(env.ws.read_with(&vcx, |ws, _| ws.node_details.is_empty()));
+        vcx.simulate_keystrokes("cmd-i 3");
+        let data = node_data(&env, "pve1", &mut vcx);
+        assert_eq!(data.read_with(&vcx, |d, _| d.range), Timeframe::Week);
+        show_guest(&env, 101, &mut vcx);
+        assert!(!data.read_with(&vcx, |d, _| d.visible), "hidden: no polls");
+        select(&env, node_row(), &mut vcx);
+        let again = node_data(&env, "pve1", &mut vcx);
+        assert_eq!(again, data, "the same entity");
+        assert_eq!(again.read_with(&vcx, |d, _| d.range), Timeframe::Week);
+        assert!(again.read_with(&vcx, |d, _| d.visible));
     }
 
-    /// ⌘↩ on a node: Open details opens its node tab.
+    /// Review Focus #2: an unsaved Config edit survives selecting another
+    /// row and coming back, and nothing is sent to the server.
     #[test]
-    fn menu_open_details_on_node() {
+    fn unsaved_config_survives_selection_change() {
+        use crate::guest_detail::Section;
+        use crate::guest_detail::config::Field;
+        use proxmox_api::test_support::{ok, reply, self_signed, serve_http};
+
+        let leaf = self_signed(&["pve.test"]);
+        let server = crate::runtime::tokio().block_on(serve_http(&leaf, |r| {
+            let path = r.target.split('?').next().unwrap_or_default().to_owned();
+            if path.ends_with("/config") {
+                ok(
+                    r#"{"data":{"digest":"d1","name":"web","cores":2,"memory":"4096","ostype":"l26"}}"#,
+                )
+            } else if path.ends_with("/pending") {
+                ok(r#"{"data":[]}"#)
+            } else if path.ends_with("/status/current") {
+                ok(r#"{"data":{"status":"running","uptime":60,"cpus":2,"agent":0}}"#)
+            } else if path.ends_with("/version") {
+                ok(r#"{"data":{"version":"9.0.3","release":"9.0","repoid":"x"}}"#)
+            } else if path.ends_with("/cluster/resources") {
+                ok(
+                    r#"{"data":[{"id":"qemu/101","type":"qemu","node":"pve1","vmid":101,"name":"web","status":"running","template":0},{"id":"qemu/102","type":"qemu","node":"pve1","vmid":102,"name":"win","status":"stopped","template":0}]}"#,
+                )
+            } else if path.ends_with("/cluster/status") || path.ends_with("/cluster/tasks") {
+                ok(r#"{"data":[]}"#)
+            } else {
+                reply("404 Not Found", r#"{"data":null}"#)
+            }
+        }));
+        let mut config = lab();
+        config.host = "127.0.0.1".into();
+        config.port = server.addr.port();
+        config.record_trust(proxmox_api::tls::Fingerprint::of_der(&leaf.cert), false);
+        let mut settings = Settings::default();
+        settings.upsert_server(config);
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_client_for_test("s1", cx);
+            s.set_resources_for_test(
+                "s1",
+                vec![
+                    guest_row(proxmox_api::GuestKind::Qemu, 101, "web", "running"),
+                    guest_row(proxmox_api::GuestKind::Qemu, 102, "win", "stopped"),
+                ],
+                cx,
+            );
+        });
+        show_guest(&env, 101, &mut cx);
+        let detail = view(&env, 101, &mut cx);
+        detail.update(&mut cx, |v, cx| v.show_section(Section::Config, cx));
+        let section = detail
+            .read_with(&cx, |v, _| v.config().cloned())
+            .expect("the Config section");
+        wait_until(&mut cx, "the config", |cx| {
+            section.read_with(cx, |s, _| s.form().is_some())
+        });
+        section.update(&mut cx, |s, cx| {
+            s.edit_form(|f| f.set_value(Field::Cores, "4"), cx)
+        });
+
+        show_guest(&env, 102, &mut cx);
+        show_guest(&env, 101, &mut cx);
+        let back = view(&env, 101, &mut cx);
+        assert_eq!(back, detail, "the same overview");
+        assert_eq!(back.read_with(&cx, |v, _| v.section()), Section::Config);
+        let cores = section.read_with(&cx, |s, _| s.form().unwrap().value(Field::Cores).to_owned());
+        assert_eq!(cores, "4", "the edit is still there");
+        let writes: Vec<String> = server
+            .requests()
+            .iter()
+            .filter(|r| r.method != "GET")
+            .map(|r| format!("{} {}", r.method, r.target))
+            .collect();
+        assert_eq!(writes, Vec::<String>::new(), "nothing sent");
+        servers(&env, &mut cx).update(&mut cx, |s, cx| s.remove("s1", cx));
+        cx.run_until_parked();
+        crate::runtime::tokio().block_on(server.stop());
+    }
+
+    /// ⌘I selects the row and focuses its overview; on a node or a server
+    /// too, and no shell opens.
+    #[test]
+    fn cmd_i_selects_and_focuses_overview() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        select_row(&env, &guest_key(102), &mut vcx);
+        vcx.simulate_keystrokes("cmd-i");
+        assert_eq!(shown(&env, &mut vcx), Some(guest_key(102)));
+        let guest = view(&env, 102, &mut vcx);
+        assert!(overview_focused(
+            &env,
+            |cx| guest.focus_handle(cx),
+            &mut vcx
+        ));
+
+        select_row(&env, &node_row(), &mut vcx);
+        vcx.simulate_keystrokes("cmd-i");
+        let node = node_view(&env, "pve1", &mut vcx);
+        assert!(overview_focused(&env, |cx| node.focus_handle(cx), &mut vcx));
+        assert!(nodes(&env, &mut vcx).is_empty(), "no shell opened");
+
+        select_row(&env, &server_key("s1"), &mut vcx);
+        vcx.simulate_keystrokes("cmd-i");
+        assert_eq!(shown(&env, &mut vcx), Some(server_key("s1")));
+        let centre = env.ws.read_with(&vcx, |ws, _| ws.centre_focus.clone());
+        assert!(overview_focused(&env, |_| centre.clone(), &mut vcx));
+    }
+
+    /// The guest and node menus' Open details select the row and focus
+    /// its overview.
+    #[test]
+    fn menu_open_details_selects_and_focuses() {
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
         set_lab(&env, &mut cx);
@@ -1557,100 +1405,357 @@ mod workspace_tests {
             })
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(
-            order(&env, &mut cx),
-            (vec![node_key("s1", "pve1")], Some(0))
-        );
+        assert_eq!(shown(&env, &mut cx), Some(node_row()));
+        assert_eq!(sidebar_selected(&env, &mut cx), Some(node_row()));
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let node = node_view(&env, "pve1", &mut vcx);
+        assert!(overview_focused(&env, |cx| node.focus_handle(cx), &mut vcx));
+
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.run_menu_item(&guest_key(101), MenuItem::OpenDetails, window, cx)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        assert_eq!(shown(&env, &mut vcx), Some(guest_key(101)));
+        assert_eq!(sidebar_selected(&env, &mut vcx), Some(guest_key(101)));
+        let guest = view(&env, 101, &mut vcx);
+        assert!(overview_focused(
+            &env,
+            |cx| guest.focus_handle(cx),
+            &mut vcx
+        ));
     }
 
-    /// A saved node tab entry reopens on launch, labelled by the node.
+    /// Enter on a guest row is its SSH: the session opens in the Terminal
+    /// panel, shown (it was hidden) and focused.
     #[test]
-    fn node_tab_restores() {
-        let entry: OpenNode =
-            serde_json::from_str(r#"{"server":"a","node_detail":"pve1"}"#).unwrap();
-        let mut config = lab();
-        config.id = "a".into();
-        let mut settings = Settings::default();
-        settings.upsert_server(config);
-        settings.set_open_nodes(std::slice::from_ref(&entry));
+    fn enter_on_guest_opens_ssh_in_terminal() {
         let mut cx = TestAppContext::single();
-        let env = open(settings, &mut cx);
-        assert_eq!(order(&env, &mut cx), (vec![node_key("a", "pve1")], Some(0)));
-        let label = env
-            .ws
-            .read_with(&cx, |ws, cx| ws.label(&node_key("a", "pve1"), cx));
-        assert_eq!(label, "pve1");
-        assert_eq!(saved_details(&env), vec![entry]);
-        let visible = env
-            .ws
-            .read_with(&cx, |ws, cx| ws.node_details[0].data.read(cx).visible);
-        assert!(visible, "the active tab polls");
-    }
-
-    /// A node tab entry of a server no longer configured is dropped, and
-    /// the file rewritten without it.
-    #[test]
-    fn node_tab_for_removed_server_dropped() {
-        let kept = OpenNode::NodeDetail {
-            server: "s1".into(),
-            node_detail: "pve1".into(),
-        };
-        let settings = with_lab(&[
-            OpenNode::NodeDetail {
-                server: "gone".into(),
-                node_detail: "pve1".into(),
-            },
-            kept.clone(),
-        ]);
-        let mut cx = TestAppContext::single();
-        let env = open(settings, &mut cx);
+        let (env, calls) = open_recording(with_lab(&[]), |_| None, &mut cx);
+        docker_resources(&env, &mut cx);
+        docker_overview(&env, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.simulate_keystrokes("cmd-j");
+        assert!(!env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()));
+        select_row(&env, &guest_key(101), &mut vcx);
+        vcx.simulate_keystrokes("enter");
+        let origins: Vec<NodeOrigin> = nodes(&env, &mut vcx).into_iter().map(|n| n.0).collect();
+        assert_eq!(origins, vec![guest(101)]);
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()));
+        let terminal = env.ws.read_with(&vcx, |ws, _| ws.terminal_focus.clone());
+        assert!(overview_focused(&env, |_| terminal.clone(), &mut vcx));
         assert_eq!(
-            order(&env, &mut cx),
-            (vec![node_key("s1", "pve1")], Some(0))
+            env.ws.read_with(&vcx, |ws, _| ws.active_key()),
+            Some(TabKey::Status { node: 0 })
         );
-        assert_eq!(saved_details(&env), vec![kept]);
+        wait_until(&mut vcx, "the connect", |_| !calls_now(&calls).is_empty());
+        assert_eq!(calls_now(&calls)[0], "root@100.101.2.3:22");
+        // The overview stays the guest's.
+        assert_eq!(shown(&env, &mut vcx), Some(guest_key(101)));
     }
 
-    /// Removing a server closes its node tabs.
+    /// Enter on a node row still opens its shell, in the Terminal panel,
+    /// focused.
     #[test]
-    fn remove_server_closes_node_tabs() {
+    fn enter_on_node_still_opens_shell() {
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.set_nodes_for_test("s1", vec![cluster_node("pve1", NO_SUCH_ADDRESS)], cx)
+        });
         set_lab(&env, &mut cx);
-        open_node_detail(&env, "pve1", &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.simulate_keystrokes("cmd-j");
+        select_row(&env, &node_row(), &mut vcx);
+        vcx.simulate_keystrokes("enter");
+        let origins: Vec<NodeOrigin> = nodes(&env, &mut vcx).into_iter().map(|n| n.0).collect();
+        assert_eq!(origins, vec![tree_origin("pve1")]);
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()));
+        let terminal = env.ws.read_with(&vcx, |ws, _| ws.terminal_focus.clone());
+        assert!(overview_focused(&env, |_| terminal.clone(), &mut vcx));
+        assert_eq!(shown(&env, &mut vcx), Some(node_row()));
+    }
+
+    /// Review Focus #4: removing the selected server drops its overviews
+    /// (no polling left behind) and selects the next server.
+    #[test]
+    fn removed_server_drops_its_overviews() {
+        let mut settings = with_lab(&[]);
+        let mut other = lab();
+        other.id = "s2".into();
+        other.label = "Other".into();
+        settings.upsert_server(other);
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        set_lab(&env, &mut cx);
+        select(&env, node_row(), &mut cx);
+        let node = node_data(&env, "pve1", &mut cx);
+        show_guest(&env, 101, &mut cx);
+        let guest = data(&env, 101, &mut cx);
+        assert!(guest.read_with(&cx, |d, _| d.visible));
+        select(&env, server_key("s2"), &mut cx);
+        show_guest(&env, 101, &mut cx);
+
         env.window
             .update(&mut cx, |ws, window, cx| ws.remove_server("s1", window, cx))
             .unwrap();
         cx.run_until_parked();
-        assert_eq!(order(&env, &mut cx), (vec![], None));
-        assert_eq!(saved_details(&env), vec![]);
+        let left: Vec<RowKey> = env
+            .ws
+            .read_with(&cx, |ws, _| ws.overviews.cache.keys().cloned().collect());
+        assert_eq!(left, vec![server_key("s2")], "only s2's");
+        assert!(!guest.read_with(&cx, |d, _| d.visible), "no polling left");
+        assert!(!node.read_with(&cx, |d, _| d.visible));
+        assert_eq!(shown(&env, &mut cx), Some(server_key("s2")));
+        assert_eq!(sidebar_selected(&env, &mut cx), Some(server_key("s2")));
+
+        // The last one gone: nothing selected, nothing cached.
+        env.window
+            .update(&mut cx, |ws, window, cx| ws.remove_server("s2", window, cx))
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(shown(&env, &mut cx), None);
+        assert!(env.ws.read_with(&cx, |ws, _| ws.overviews.cache.is_empty()));
     }
 
-    /// A guest clicked in a who list opens (or focuses) its tab.
+    /// Review Focus #3: an M5 settings file loads; its detail and
+    /// node-detail entries don't open (and the next save drops them),
+    /// while the shells around them come back.
     #[test]
-    fn who_row_opens_guest_tab() {
+    fn m5_settings_restore_shells_not_detail_tabs() {
+        let detail: OpenNode = serde_json::from_str(r#"{"server":"s1","detail":101}"#).unwrap();
+        let node_detail: OpenNode =
+            serde_json::from_str(r#"{"server":"s1","node_detail":"pve1"}"#).unwrap();
+        let guest_entry = OpenNode::Guest {
+            server: "s1".into(),
+            guest: 103,
+        };
+        let settings = with_lab(&[
+            detail,
+            tree("pve1"),
+            node_detail,
+            guest_entry.clone(),
+            OpenNode::Guest {
+                server: "gone".into(),
+                guest: 104,
+            },
+        ]);
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        let origins: Vec<NodeOrigin> = nodes(&env, &mut cx).into_iter().map(|n| n.0).collect();
+        assert_eq!(origins, vec![tree_origin("pve1"), guest(103)]);
+        assert_eq!(saved_details(&env), vec![tree("pve1"), guest_entry]);
+        let cached: Vec<RowKey> = env
+            .ws
+            .read_with(&cx, |ws, _| ws.overviews.cache.keys().cloned().collect());
+        assert_eq!(cached, vec![server_key("s1")], "no detail overview opened");
+        assert_eq!(shown(&env, &mut cx), Some(server_key("s1")));
+    }
+
+    /// The saved selection comes back once its row exists; until then the
+    /// first server stands in.
+    #[test]
+    fn selection_restores_on_launch() {
+        let mut settings = with_lab(&[]);
+        settings.layout.selection = Some(guest_key(101));
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        assert_eq!(shown(&env, &mut cx), Some(server_key("s1")));
+        assert_eq!(
+            saved_layout(&env).selection,
+            Some(guest_key(101)),
+            "not forgotten while it waits"
+        );
+        set_lab(&env, &mut cx);
+        assert_eq!(shown(&env, &mut cx), Some(guest_key(101)));
+        assert_eq!(sidebar_selected(&env, &mut cx), Some(guest_key(101)));
+        // Applied once: a later poll leaves the user's choice be.
+        select(&env, node_row(), &mut cx);
+        set_lab(&env, &mut cx);
+        assert_eq!(shown(&env, &mut cx), Some(node_row()));
+        assert_eq!(saved_layout(&env).selection, Some(node_row()));
+    }
+
+    /// No server, an SSH session open: the docks show, and the centre
+    /// offers Add server…, which opens the add-server overlay.
+    #[test]
+    fn no_server_with_ssh_session_shows_add_server_page() {
+        let mut settings = Settings::default();
+        settings.set_open_nodes(&[OpenNode::Ssh("pve1".into())]);
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        assert!(env.ws.read_with(&cx, |ws, _| ws.overlay.is_none()));
+        assert_eq!(shown(&env, &mut cx), None);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        let button = vcx
+            .debug_bounds("no-server-add")
+            .expect("the Add server… button");
+        vcx.simulate_click(button.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(env.ws.read_with(&vcx, |ws, _| matches!(
+            ws.overlay,
+            Some(Overlay::AddServer { .. })
+        )));
+        assert_eq!(
+            NO_SERVER_TEXT, "Add a Proxmox server to see overviews",
+            "the page's line"
+        );
+    }
+
+    /// ⌘W in an overview neither closes nor hides it.
+    #[test]
+    fn cmd_w_leaves_the_overview() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_guests(&env, "s1", &mut cx);
+        focus_overview(&env, guest_key(101), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.simulate_keystrokes("cmd-w");
+        assert_eq!(shown(&env, &mut vcx), Some(guest_key(101)));
+        let guest = view(&env, 101, &mut vcx);
+        assert!(overview_focused(
+            &env,
+            |cx| guest.focus_handle(cx),
+            &mut vcx
+        ));
+    }
+
+    /// ⌘1…⌘9 and ⌘⇧[ ] select Terminal tabs only: with none, the overview
+    /// keeps focus. It ignores ⌘D, ⌘⇧D, ⌘⌥arrows, ⌘T and ⌘R (Terminal
+    /// commands, bound in the Terminal panel only).
+    #[test]
+    fn cmd_digit_leaves_the_overview() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_guests(&env, "s1", &mut cx);
+        focus_overview(&env, guest_key(102), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.simulate_keystrokes("cmd-1 cmd-} cmd-{");
+        let guest = view(&env, 102, &mut vcx);
+        assert!(
+            overview_focused(&env, |cx| guest.focus_handle(cx), &mut vcx),
+            "no Terminal tab: focus stays"
+        );
+        vcx.simulate_keystrokes("cmd-d cmd-shift-d cmd-alt-left cmd-t cmd-r");
+        assert_eq!(shown(&env, &mut vcx), Some(guest_key(102)));
+        assert!(nodes(&env, &mut vcx).is_empty());
+    }
+
+    /// ⌥1 ⌥2 ⌥3 switch sections; Config and Snapshots are wanted when
+    /// first shown; ⌘⇧R wants everything.
+    #[test]
+    fn alt_digits_switch_sections() {
+        use crate::guest_detail::{DetailKind, Section};
+
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_guests(&env, "s1", &mut cx);
+        focus_overview(&env, guest_key(101), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let section =
+            |vcx: &mut VisualTestContext| view(&env, 101, vcx).read_with(vcx, |v, _| v.section());
+        let wanted = |kind, vcx: &mut VisualTestContext| {
+            data(&env, 101, vcx).read_with(vcx, |d, _| d.wanted(kind))
+        };
+        assert_eq!(section(&mut vcx), Section::Summary);
+        // Summary lists the config's static addresses: it wants the config.
+        assert!(wanted(DetailKind::Config, &mut vcx));
+        assert!(!wanted(DetailKind::Snapshots, &mut vcx));
+
+        vcx.simulate_keystrokes("alt-2");
+        assert_eq!(section(&mut vcx), Section::Config);
+        assert!(wanted(DetailKind::Config, &mut vcx));
+        assert!(!wanted(DetailKind::Snapshots, &mut vcx));
+        vcx.simulate_keystrokes("alt-3");
+        assert_eq!(section(&mut vcx), Section::Snapshots);
+        assert!(wanted(DetailKind::Snapshots, &mut vcx));
+        vcx.simulate_keystrokes("alt-1");
+        assert_eq!(section(&mut vcx), Section::Summary);
+
+        // ⌘⇧R on a fresh overview, still on Summary: everything is wanted.
+        focus_overview(&env, guest_key(102), &mut vcx);
+        let fresh = data(&env, 102, &mut vcx);
+        assert!(!fresh.read_with(&vcx, |d, _| d.wanted(DetailKind::Snapshots)));
+        vcx.simulate_keystrokes("cmd-shift-r");
+        fresh.read_with(&vcx, |d, _| {
+            for kind in DetailKind::ALL {
+                assert!(d.wanted(kind), "{kind:?}");
+            }
+        });
+    }
+
+    /// Only the shown overview is visible (polls), and none while the
+    /// window is hidden.
+    #[test]
+    fn visible_follows_selection() {
+        use gpui::WindowVisibility;
+
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
         set_lab(&env, &mut cx);
-        open_node_detail(&env, "pve1", &mut cx);
+        select(&env, node_row(), &mut cx);
+        show_guest(&env, 101, &mut cx);
+        show_guest(&env, 102, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let node = node_data(&env, "pve1", &mut vcx);
+        let visible = |vcx: &mut VisualTestContext| {
+            (
+                node.read_with(vcx, |d, _| d.visible),
+                [101, 102].map(|vmid| data(&env, vmid, vcx).read_with(vcx, |d, _| d.visible)),
+            )
+        };
+        assert_eq!(visible(&mut vcx), (false, [false, true]));
+        show_guest(&env, 101, &mut vcx);
+        assert_eq!(visible(&mut vcx), (false, [true, false]));
+        select(&env, node_row(), &mut vcx);
+        assert_eq!(visible(&mut vcx), (true, [false, false]));
+
+        vcx.simulate_visibility_change(WindowVisibility::Hidden);
+        assert_eq!(visible(&mut vcx), (false, [false, false]));
+        vcx.simulate_visibility_change(WindowVisibility::Visible);
+        assert_eq!(visible(&mut vcx), (true, [false, false]));
+        // A placeholder shows: no overview polls.
+        select(&env, server_key("s1"), &mut vcx);
+        assert_eq!(visible(&mut vcx), (false, [false, false]));
+    }
+
+    /// A guest clicked in a node's who list selects its row (opening its
+    /// node) and shows its overview, focused.
+    #[test]
+    fn who_row_selects_guest() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        focus_overview(&env, node_row(), &mut cx);
+        let sidebar = env.ws.read_with(&cx, |ws, _| ws.sidebar.clone());
+        sidebar.update(&mut cx, |s, cx| {
+            s.select_key(&node_row(), cx);
+        });
         node_view(&env, "pve1", &mut cx).update(&mut cx, |_, cx| {
             cx.emit(NodeDetailEvent::OpenGuest { vmid: 101 })
         });
         cx.run_until_parked();
-        assert_eq!(
-            order(&env, &mut cx),
-            (vec![node_key("s1", "pve1"), detail_key("s1", 101)], Some(1))
-        );
+        assert_eq!(shown(&env, &mut cx), Some(guest_key(101)));
+        assert_eq!(sidebar_selected(&env, &mut cx), Some(guest_key(101)));
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let guest = view(&env, 101, &mut vcx);
+        assert!(overview_focused(
+            &env,
+            |cx| guest.focus_handle(cx),
+            &mut vcx
+        ));
     }
 
-    /// `1`…`5` pick the range while the node tab has focus; ⌘⇧R and ⌘W
-    /// work there too.
+    /// `1`…`5` pick the range while the node overview has focus; ⌘⇧R
+    /// works there too, and ⌘W does nothing.
     #[test]
     fn range_keys_switch_range() {
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
         set_lab(&env, &mut cx);
-        open_node_detail(&env, "pve1", &mut cx);
+        focus_overview(&env, node_row(), &mut cx);
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
         let data = node_data(&env, "pve1", &mut vcx);
         let range = |vcx: &mut VisualTestContext| data.read_with(vcx, |d, _| d.range);
@@ -1665,42 +1770,12 @@ mod workspace_tests {
         assert_eq!(range(&mut vcx), Timeframe::Hour);
         vcx.simulate_keystrokes("2");
         assert_eq!(range(&mut vcx), Timeframe::Day);
-        vcx.simulate_keystrokes("cmd-shift-r");
+        vcx.simulate_keystrokes("cmd-shift-r cmd-w");
+        assert_eq!(shown(&env, &mut vcx), Some(node_row()));
+        assert!(data.read_with(&vcx, |d, _| d.visible));
         // Not in the sidebar: typing there filters.
         vcx.simulate_keystrokes("cmd-0 3");
         assert_eq!(range(&mut vcx), Timeframe::Day);
-        vcx.simulate_keystrokes("escape escape");
-        vcx.simulate_keystrokes("cmd-w");
-        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.centre_order.len()), 0);
-        assert!(!data.read_with(&vcx, |d, _| d.visible), "closed: hidden");
-    }
-
-    /// Only the active node tab is visible (polls), and none while the
-    /// window is hidden.
-    #[test]
-    fn node_tab_visibility_follows_active() {
-        use gpui::WindowVisibility;
-
-        let mut cx = TestAppContext::single();
-        let env = open(with_lab(&[]), &mut cx);
-        set_lab(&env, &mut cx);
-        open_node_detail(&env, "pve1", &mut cx);
-        open_detail(&env, 101, &mut cx);
-        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
-        let node = node_data(&env, "pve1", &mut vcx);
-        let visible = |vcx: &mut VisualTestContext| {
-            (
-                node.read_with(vcx, |d, _| d.visible),
-                data(&env, 101, vcx).read_with(vcx, |d, _| d.visible),
-            )
-        };
-        assert_eq!(visible(&mut vcx), (false, true));
-        activate_centre(&env, node_key("s1", "pve1"), &mut vcx);
-        assert_eq!(visible(&mut vcx), (true, false));
-        vcx.simulate_visibility_change(WindowVisibility::Hidden);
-        assert_eq!(visible(&mut vcx), (false, false));
-        vcx.simulate_visibility_change(WindowVisibility::Visible);
-        assert_eq!(visible(&mut vcx), (true, false));
     }
 
     // ---- guest sessions ----
@@ -1804,10 +1879,10 @@ mod workspace_tests {
         ]
     }
 
-    /// Opens guest 101's detail tab with the Docker host's status and
+    /// Shows guest 101's overview with the Docker host's status and
     /// addresses in it (as a poll would have left them).
-    fn docker_tab(env: &Env, cx: &mut TestAppContext) {
-        open_detail(env, 101, cx);
+    fn docker_overview(env: &Env, cx: &mut TestAppContext) {
+        show_guest(env, 101, cx);
         let status = proxmox_api::GuestStatus {
             status: "running".into(),
             uptime: Some(3600),
@@ -1846,7 +1921,7 @@ mod workspace_tests {
         let mut cx = TestAppContext::single();
         let (env, calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
         docker_resources(&env, &mut cx);
-        docker_tab(&env, &mut cx);
+        docker_overview(&env, &mut cx);
         ssh_to(&env, 101, None, &mut cx);
 
         let opened = nodes(&env, &mut cx);
@@ -1863,19 +1938,13 @@ mod workspace_tests {
             !calls_now(&calls).is_empty()
         });
         assert_eq!(calls_now(&calls)[0], "root@100.101.2.3:22");
-        // Saved as a guest session, in tab order after the detail tab.
+        // Saved as a guest session.
         assert_eq!(
             saved_details(&env),
-            vec![
-                OpenNode::Detail {
-                    server: "s1".into(),
-                    detail: 101
-                },
-                OpenNode::Guest {
-                    server: "s1".into(),
-                    guest: 101
-                },
-            ]
+            vec![OpenNode::Guest {
+                server: "s1".into(),
+                guest: 101
+            }]
         );
         // Its tree row shows the session glyph.
         let sidebar = env.ws.read_with(&cx, |ws, _| ws.sidebar.clone());
@@ -1902,7 +1971,7 @@ mod workspace_tests {
         let mut cx = TestAppContext::single();
         let (env, _calls) = open_recording(with_lab(&[]), |_| None, &mut cx);
         docker_resources(&env, &mut cx);
-        docker_tab(&env, &mut cx);
+        docker_overview(&env, &mut cx);
         let draw = |cx: &mut TestAppContext| {
             cx.update_window(env.window.into(), |_, window, cx| {
                 window.draw(cx).clear(cx);
@@ -1912,7 +1981,7 @@ mod workspace_tests {
         draw(&mut cx);
         view(&env, 101, &mut cx).update(&mut cx, |v, cx| v.toggle_show_all(cx));
         draw(&mut cx);
-        open_detail(&env, 102, &mut cx);
+        show_guest(&env, 102, &mut cx);
         draw(&mut cx);
     }
 
@@ -1921,13 +1990,13 @@ mod workspace_tests {
         let mut cx = TestAppContext::single();
         let (env, _calls) = open_recording(with_lab(&[]), |_| None, &mut cx);
         docker_resources(&env, &mut cx);
-        docker_tab(&env, &mut cx);
+        docker_overview(&env, &mut cx);
         ssh_to(&env, 101, None, &mut cx);
-        // Back to the detail tab, then SSH again: the session is focused,
+        // Back to the overview, then SSH again: the session is focused,
         // not opened twice.
-        open_detail(&env, 101, &mut cx);
+        focus_overview(&env, guest_key(101), &mut cx);
         env.ws.read_with(&cx, |ws, _| {
-            assert!(matches!(ws.centre_key(), Some(TabKey::Detail { .. })));
+            assert_eq!(ws.overviews.shown(), Some(&guest_key(101)));
             assert_eq!(ws.zone, Zone::Centre);
         });
         ssh_to(&env, 101, None, &mut cx);
@@ -1947,7 +2016,7 @@ mod workspace_tests {
             s.set_nodes_for_test("s1", vec![cluster_node("pve1", NO_SUCH_ADDRESS)], cx)
         });
         docker_resources(&env, &mut cx);
-        docker_tab(&env, &mut cx);
+        docker_overview(&env, &mut cx);
         env.window
             .update(&mut cx, |ws, window, cx| {
                 ws.open_tree_node("s1", "pve1", window, cx);
@@ -1979,7 +2048,7 @@ mod workspace_tests {
             &mut cx,
         );
         docker_resources(&env, &mut cx);
-        docker_tab(&env, &mut cx);
+        docker_overview(&env, &mut cx);
         ssh_to(&env, 101, None, &mut cx);
         wait_until(&mut cx, "the second address", |_| {
             calls_now(&calls).len() == 2
@@ -2001,7 +2070,7 @@ mod workspace_tests {
         let mut cx = TestAppContext::single();
         let (env, calls) = open_recording(with_lab(&[]), |_| Some(auth_failed()), &mut cx);
         docker_resources(&env, &mut cx);
-        docker_tab(&env, &mut cx);
+        docker_overview(&env, &mut cx);
         ssh_to(&env, 101, None, &mut cx);
         wait_until(&mut cx, "the login refused", |cx| {
             matches!(state_of(&env, 0, cx), NodeState::Disconnected { .. })
@@ -2025,7 +2094,7 @@ mod workspace_tests {
         let mut cx = TestAppContext::single();
         let (env, calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
         docker_resources(&env, &mut cx);
-        docker_tab(&env, &mut cx);
+        docker_overview(&env, &mut cx);
         ssh_to(&env, 101, None, &mut cx);
         wait_until(&mut cx, "every address refused", |cx| {
             matches!(state_of(&env, 0, cx), NodeState::Disconnected { .. })
@@ -2055,7 +2124,7 @@ mod workspace_tests {
         let mut cx = TestAppContext::single();
         let (env, calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
         docker_resources(&env, &mut cx);
-        docker_tab(&env, &mut cx);
+        docker_overview(&env, &mut cx);
         let settings = crate::settings::GuestSettings {
             user: Some("ubuntu".into()),
             address: Some("10.9.9.9:2222".into()),
@@ -2076,7 +2145,7 @@ mod workspace_tests {
         let mut cx = TestAppContext::single();
         let (env, calls) = open_recording(with_lab(&[]), |_| None, &mut cx);
         docker_resources(&env, &mut cx);
-        docker_tab(&env, &mut cx);
+        docker_overview(&env, &mut cx);
         let before = Settings::load(&env.path).unwrap();
         ssh_to(&env, 101, Some("192.168.1.40"), &mut cx);
         wait_until(&mut cx, "the connect", |_| !calls_now(&calls).is_empty());
@@ -2125,7 +2194,7 @@ mod workspace_tests {
             }
         );
         assert!(calls_now(&calls).is_empty());
-        docker_tab(&env, &mut cx);
+        docker_overview(&env, &mut cx);
         wait_until(&mut cx, "every address refused", |cx| {
             matches!(state_of(&env, 0, cx), NodeState::Disconnected { .. })
         });
@@ -2141,7 +2210,7 @@ mod workspace_tests {
         let mut cx = TestAppContext::single();
         let (env, calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
         docker_resources(&env, &mut cx);
-        open_detail(&env, 102, &mut cx);
+        show_guest(&env, 102, &mut cx);
         let running = data(&env, 102, &mut cx).read_with(&cx, |d, _| d.running());
         assert_eq!(
             crate::guest_detail::summary::ssh_disabled_reason(running),
@@ -2177,7 +2246,7 @@ mod workspace_tests {
         });
         cx.run_until_parked();
 
-        open_detail(&env, 103, &mut cx);
+        show_guest(&env, 103, &mut cx);
         view(&env, 103, &mut cx).update(&mut cx, |_, cx| cx.emit(GuestDetailEvent::PctEnter));
         cx.run_until_parked();
         assert!(nodes(&env, &mut cx).is_empty(), "stopped: nothing opens");
@@ -2186,7 +2255,7 @@ mod workspace_tests {
             Some("Start the guest first.")
         );
 
-        open_detail(&env, 101, &mut cx);
+        show_guest(&env, 101, &mut cx);
         // The Summary draws with the button.
         cx.update_window(env.window.into(), |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
@@ -2208,7 +2277,7 @@ mod workspace_tests {
         let mut cx = TestAppContext::single();
         let (env, _calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
         docker_resources(&env, &mut cx);
-        open_detail(&env, 102, &mut cx);
+        show_guest(&env, 102, &mut cx);
         let stopped = proxmox_api::GuestStatus {
             status: "stopped".into(),
             uptime: None,
@@ -2336,7 +2405,7 @@ mod workspace_tests {
         let mut cx = TestAppContext::single();
         let (env, _calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
         docker_resources(&env, &mut cx);
-        open_detail(&env, 101, &mut cx);
+        show_guest(&env, 101, &mut cx);
         let status = |agent: bool| proxmox_api::GuestStatus {
             status: "running".into(),
             uptime: Some(60),
@@ -2390,7 +2459,7 @@ mod workspace_tests {
         let mut cx = TestAppContext::single();
         let (env, calls) = open_recording(with_lab(&[]), |_| Some(refused()), &mut cx);
         docker_resources(&env, &mut cx);
-        open_detail(&env, 101, &mut cx);
+        show_guest(&env, 101, &mut cx);
         let status = proxmox_api::GuestStatus {
             status: "running".into(),
             uptime: Some(60),
@@ -2464,8 +2533,9 @@ mod workspace_tests {
             ["root@192.168.1.40:22", "root@10.0.0.5:22"]
         );
         assert!(
-            env.ws.read_with(&cx, |ws, _| ws.details.is_empty()),
-            "no tab"
+            env.ws
+                .read_with(&cx, |ws, _| ws.overviews.guest("s1", 101).is_none()),
+            "no overview"
         );
         let asked: Vec<String> = server
             .requests()
@@ -2757,7 +2827,7 @@ mod workspace_tests {
     }
 
     /// ⌃` from outside shows Terminal and focuses its pane; from inside
-    /// it goes to the centre's active tab, or the sidebar with none.
+    /// it goes to the centre: the shown overview's own focus.
     #[test]
     fn ctrl_backtick_toggles_terminal_focus() {
         let mut cx = TestAppContext::single();
@@ -2776,33 +2846,50 @@ mod workspace_tests {
 
         vcx.simulate_keystrokes("ctrl-`");
         assert!(!pane_focused(&env, &mut vcx));
+        let centre = env.ws.read_with(&vcx, |ws, _| ws.centre_focus.clone());
         assert!(
-            sidebar_has_focus(&env, &mut vcx),
-            "no centre tab: the sidebar"
+            overview_focused(&env, |_| centre.clone(), &mut vcx),
+            "the server's placeholder: the centre itself"
         );
         assert!(
             env.ws.read_with(&vcx, |ws, _| ws.terminal_shown()),
             "the panel stays"
         );
 
-        env.window
-            .update(&mut vcx, |ws, window, cx| {
-                ws.open_detail("s1", 101, window, cx)
-            })
-            .unwrap();
+        select(&env, guest_key(101), &mut vcx);
         vcx.simulate_keystrokes("ctrl-`");
         assert!(pane_focused(&env, &mut vcx));
         vcx.simulate_keystrokes("ctrl-`");
-        let detail_focused = env
-            .window
-            .update(&mut vcx, |ws, window, cx| {
-                ws.details[0]
-                    .view
-                    .focus_handle(cx)
-                    .contains_focused(window, cx)
-            })
-            .unwrap();
-        assert!(detail_focused);
+        let guest = view(&env, 101, &mut vcx);
+        assert!(overview_focused(
+            &env,
+            |cx| guest.focus_handle(cx),
+            &mut vcx
+        ));
+    }
+
+    /// Esc in Resources goes to the centre (spec Goal 5), even when the
+    /// Terminal was the last place focused.
+    #[test]
+    fn esc_in_resources_focuses_the_centre() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_guests(&env, "s1", &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.settle(&mut vcx);
+        assert!(pane_focused(&env, &mut vcx));
+        select_row(&env, &guest_key(101), &mut vcx);
+        vcx.simulate_keystrokes("escape");
+        tmux.settle(&mut vcx);
+        assert!(!pane_focused(&env, &mut vcx));
+        let guest = view(&env, 101, &mut vcx);
+        assert!(overview_focused(
+            &env,
+            |cx| guest.focus_handle(cx),
+            &mut vcx
+        ));
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.zone), Zone::Centre);
     }
 
     /// ⌘1 from the sidebar, with the bottom dock hidden, shows Terminal and
@@ -2903,8 +2990,7 @@ mod workspace_tests {
     }
 
     /// A press on a bare spot of the Terminal panel's strip leaves focus
-    /// on the pane (the panel div takes it, then hands it on); the same
-    /// for the centre's tab bar and its detail tab.
+    /// on the pane (the panel div takes it, then hands it on).
     #[test]
     fn strip_click_keeps_pane_focused() {
         let mut cx = TestAppContext::single();
@@ -2926,26 +3012,6 @@ mod workspace_tests {
             written.iter().any(|l| l == "send-keys -H -t %0 78"),
             "{written:?}"
         );
-
-        env.window
-            .update(&mut vcx, |ws, window, cx| {
-                ws.open_detail("s1", 101, window, cx)
-            })
-            .unwrap();
-        vcx.run_until_parked();
-        let detail_focused = |vcx: &mut VisualTestContext| {
-            env.window
-                .update(vcx, |ws, window, cx| {
-                    ws.details[0].view.focus_handle(cx).is_focused(window)
-                })
-                .unwrap()
-        };
-        assert!(detail_focused(&mut vcx));
-        let tabs = vcx.debug_bounds("centre-tabs").expect("centre tabs drawn");
-        let at = point(tabs.right() - px(20.), tabs.center().y);
-        vcx.simulate_click(at, gpui::Modifiers::none());
-        vcx.run_until_parked();
-        assert!(detail_focused(&mut vcx), "the detail tab keeps focus");
     }
 
     /// Dragging the bottom dock's edge across several cells sizes tmux

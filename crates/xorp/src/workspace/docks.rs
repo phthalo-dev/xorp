@@ -255,8 +255,12 @@ impl Workspace {
                 return;
             }
         };
-        // The selection is not tracked yet.
         settings.layout = self.layout.to_settings();
+        // A saved selection still waiting for its row stays saved.
+        settings.layout.selection = self
+            .pending_selection
+            .clone()
+            .or_else(|| self.overviews.shown().cloned());
         if let Err(e) = settings.save(path) {
             eprintln!("xorp: could not save {}: {e}", path.display());
         }
@@ -296,16 +300,11 @@ impl Workspace {
         self.toggle_dock(side, window, cx);
     }
 
-    /// Focus leaving a dock (Esc in Tasks, or its dock hidden): the active
-    /// tab; with no tab open, the sidebar if shown, else the empty content
-    /// area.
+    /// Focus leaving a dock (Esc in Tasks, or its dock hidden): where the
+    /// workspace's focus goes, the Terminal panel's active tab or the
+    /// centre.
     pub(super) fn focus_from_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.has_tabs() && self.sidebar_shown() {
-            let handle = self.sidebar.focus_handle(cx);
-            window.focus(&handle, cx);
-        } else {
-            self.focus_active(true, window, cx);
-        }
+        self.focus_active(true, window, cx);
     }
 
     /// Moves `panel` to the dock on `side`, shown and active there.

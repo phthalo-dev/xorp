@@ -502,13 +502,37 @@ pub enum TreeAction {
     Nothing,
 }
 
-/// Enter: servers and the storage branch open and close; the rest is the
-/// row's primary action (decided by the workspace).
+/// Enter: servers and the storage branch open and close; a node or a
+/// guest gets its primary action (decided by the workspace); a storage pool
+/// has none.
 pub fn on_enter(row: &Row) -> TreeAction {
     match row.key {
         RowKey::Server(_) | RowKey::StorageGroup { .. } => TreeAction::Toggle(row.key.clone()),
-        _ => TreeAction::Primary(row.key.clone()),
+        RowKey::Node { .. } | RowKey::Guest { .. } => TreeAction::Primary(row.key.clone()),
+        RowKey::Storage { .. } => TreeAction::Nothing,
     }
+}
+
+/// The row `key` in the whole tree, collapsed rows and the filter aside:
+/// its label and its ancestors' keys, server first. `None` when there is
+/// no such row.
+pub fn find_row(servers: &[TreeServer<'_>], key: &RowKey) -> Option<(String, Vec<RowKey>)> {
+    fn walk(item: &Item, key: &RowKey, path: &mut Vec<RowKey>) -> Option<String> {
+        if item.row.key == *key {
+            return Some(item.row.label.clone());
+        }
+        path.push(item.row.key.clone());
+        for child in &item.children {
+            if let Some(label) = walk(child, key, path) {
+                return Some(label);
+            }
+        }
+        path.pop();
+        None
+    }
+    let server = servers.iter().find(|s| s.id == key.server())?;
+    let mut path = Vec::new();
+    walk(&server_tree(server), key, &mut path).map(|label| (label, path))
 }
 
 /// ←: collapse an open row, else go to its parent.
@@ -1076,6 +1100,15 @@ mod tests {
         assert_eq!(on_enter(&rows[1]), TreeAction::Primary(rows[1].key.clone()));
         let db = rows.iter().find(|r| r.key == g(102)).unwrap();
         assert_eq!(on_enter(db), TreeAction::Primary(g(102)));
+        // A storage pool has no Enter of its own.
+        expanded.insert(sg("pve1"));
+        let rows = flatten(&servers, &expanded, "");
+        let pool = rows
+            .iter()
+            .find(|r| matches!(r.key, RowKey::Storage { .. }))
+            .unwrap();
+        assert_eq!(on_enter(pool), TreeAction::Nothing);
+        expanded.remove(&sg("pve1"));
 
         toggle(&mut expanded, &key);
         let rows = flatten(&servers, &expanded, "");
@@ -1098,5 +1131,41 @@ mod tests {
         assert_eq!(on_right(&rows, 1), TreeAction::Select(2));
         assert_eq!(on_right(&rows, 6), TreeAction::Toggle(sg("pve1")));
         assert_eq!(on_right(&rows, 4), TreeAction::Nothing);
+    }
+
+    /// Any row is found, collapsed or not, with its label and ancestors;
+    /// a row that doesn't exist isn't.
+    #[test]
+    fn find_row_walks_the_whole_tree() {
+        let res = lab();
+        let none = HashSet::new();
+        let servers = [server(&res, &none)];
+        let server_key = RowKey::Server("s1".into());
+        let pve1 = RowKey::Node {
+            server: "s1".into(),
+            node: "pve1".into(),
+        };
+        assert_eq!(
+            find_row(&servers, &server_key),
+            Some(("Lab".to_owned(), vec![]))
+        );
+        assert_eq!(
+            find_row(&servers, &g(102)),
+            Some(("102 db".to_owned(), vec![server_key.clone(), pve1.clone()]))
+        );
+        let pool = RowKey::Storage {
+            server: "s1".into(),
+            node: "pve1".into(),
+            storage: "local-lvm".into(),
+        };
+        assert_eq!(
+            find_row(&servers, &pool),
+            Some((
+                "local-lvm".to_owned(),
+                vec![server_key.clone(), pve1, sg("pve1")]
+            ))
+        );
+        assert_eq!(find_row(&servers, &g(999)), None);
+        assert_eq!(find_row(&servers, &RowKey::Server("s2".into())), None);
     }
 }

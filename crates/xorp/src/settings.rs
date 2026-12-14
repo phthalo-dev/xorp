@@ -141,10 +141,12 @@ pub enum OpenNode {
     /// An SSH session to a guest. Its fields are disjoint from `Tree`'s and
     /// `Detail`'s, so untagged matching can't confuse them.
     Guest { server: String, guest: u32 },
-    /// A guest's detail tab.
+    /// An M5 guest detail tab. Still read, so an M5 file loads, but never
+    /// restored (the overview of the selected row replaced detail tabs),
+    /// and dropped by the next save.
     Detail { server: String, detail: u32 },
-    /// A node's detail tab. `node_detail` (the node's name) is disjoint
-    /// from every other variant's fields.
+    /// An M5 node detail tab, like `Detail`. `node_detail` (the node's
+    /// name) is disjoint from every other variant's fields.
     NodeDetail { server: String, node_detail: String },
 }
 

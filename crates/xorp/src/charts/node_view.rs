@@ -384,7 +384,8 @@ impl Render for WhoList {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeDetailEvent {
-    /// Open or focus a guest's detail tab (clicked in a who list).
+    /// Show a guest's overview (clicked in a who list): its row is
+    /// selected.
     OpenGuest { vmid: u32 },
 }
 

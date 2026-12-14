@@ -34,9 +34,10 @@ const CONFIRM_WIDTH: f32 = 280.;
 /// One entry of a row's action menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuItem {
-    /// A guest's detail tab (what Enter on its row does too).
+    /// Select the row and focus its overview (what ⌘I does too).
     OpenDetails,
-    /// An SSH session into the guest itself.
+    /// An SSH session into the guest itself (what Enter on its row does
+    /// too).
     SshToGuest,
     /// A container's shell through its node: a tmux window running `pct
     /// enter` (what Enter on a running container did in M3).

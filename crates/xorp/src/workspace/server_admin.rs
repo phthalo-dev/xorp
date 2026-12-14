@@ -71,7 +71,11 @@ impl Workspace {
             ServersEvent::ActionStarted { server, vmid, upid } => {
                 start_begun(&mut self.start_waits, server, *vmid, upid)
             }
-            ServersEvent::Reset(server) => forget_waits(&mut self.start_waits, server),
+            // Its overviews show another server's data, or none: they go.
+            ServersEvent::Reset(server) => {
+                forget_waits(&mut self.start_waits, server);
+                self.server_reset(server, None, window, cx);
+            }
             ServersEvent::Changed(server) => {
                 let fine = servers.read(cx).state(server).is_none_or(|s| {
                     s.cert_problem.is_none() && !s.connecting && s.error().is_none()
@@ -79,17 +83,10 @@ impl Workspace {
                 if fine {
                     self.cert_notified.remove(server);
                 }
-                // A detail tab's label follows its guest's name.
-                if self.details.iter().any(|d| d.server == *server) {
-                    if let Some(key) = self
-                        .centre_key()
-                        .filter(|k| self.zone == Zone::Centre && self.detail(k).is_some())
-                    {
-                        let title = self.label(&key, cx);
-                        window.set_window_title(&title);
-                    }
-                    cx.notify();
-                }
+                // The title follows a guest's or server's name; a saved
+                // selection applies once its row is there.
+                self.update_title(window, cx);
+                self.apply_pending_selection(window, cx);
                 self.resolve_waiting(Some(server), window, cx)
             }
             ServersEvent::CertProblem(server, problem) => {
@@ -313,21 +310,24 @@ impl Workspace {
             self.remove_node(index, window, cx);
         }
         self.sync_guest_sessions(cx);
-        // Its guests' detail tabs close with it.
-        let details: Vec<usize> = (0..self.details.len())
-            .filter(|&i| self.details[i].server == server)
-            .collect();
-        for index in details.into_iter().rev() {
-            self.close_detail(index, window, cx);
-        }
-        // And its nodes' tabs.
-        let node_details: Vec<usize> = (0..self.node_details.len())
-            .filter(|&i| self.node_details[i].server == server)
-            .collect();
-        for index in node_details.into_iter().rev() {
-            self.close_node_detail(index, window, cx);
-        }
+        // The next server takes the selection, else the one before it.
+        let next = {
+            let ids: Vec<String> = self
+                .servers
+                .read(cx)
+                .iter()
+                .map(|s| s.config.id.clone())
+                .collect();
+            let at = ids.iter().position(|id| id == server);
+            at.and_then(|i| {
+                ids.get(i + 1)
+                    .or_else(|| i.checked_sub(1).and_then(|j| ids.get(j)))
+            })
+            .cloned()
+        };
         self.servers.update(cx, |s, cx| s.remove(server, cx));
+        // Its overviews go, none left polling.
+        self.server_reset(server, next, window, cx);
         if self.has_tabs() {
             // Converted nodes are labelled by their host now.
             self.rebuild(Some, window, cx);
