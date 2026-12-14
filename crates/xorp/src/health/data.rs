@@ -1,5 +1,5 @@
-//! The server health page's data: per node, its ZFS pools, disks and failed
-//! tasks, fetched only while the page is visible.
+//! The server health page's data: per node, its ZFS pools, disks and recent
+//! tasks (for failures and their retries), fetched only while the page is visible.
 //!
 //! Like a node overview's [`NodeData`](crate::charts::data::NodeData), it
 //! runs a 1 s timer only while visible; hidden, it sends nothing. Each
@@ -25,9 +25,10 @@ use crate::tasks::unix_now;
 /// How often each node's health is fetched again while the page is visible.
 pub const HEALTH_INTERVAL: Duration = Duration::from_secs(300);
 
-/// The poll kinds the header waits on: each must answer once after the page
-/// opens (or the server is reset) before it says anything but `Checking`.
-const OPENED_KINDS: [PollKind; 3] = [PollKind::Resources, PollKind::Status, PollKind::Tasks];
+/// The poll kinds the header waits on: each must answer once since the
+/// server last (re)connected or changed endpoint before it says anything
+/// but `Checking`.
+const CHECKED_KINDS: [PollKind; 3] = [PollKind::Resources, PollKind::Status, PollKind::Tasks];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HealthDataEvent {
@@ -85,7 +86,7 @@ fn fetch(client: ApiClient, node: String, since: i64) -> impl Future<Output = Fe
     let zfs = on_tokio(async move { c.node_zfs(&n).await });
     let (c, n) = (client.clone(), node.clone());
     let disks = on_tokio(async move { c.node_disks(&n).await });
-    let tasks = on_tokio(async move { client.node_failed_tasks(&node, since).await });
+    let tasks = on_tokio(async move { client.node_tasks(&node, since).await });
     async move {
         Fetched {
             zfs: zfs.await.unwrap_or_else(|| Err(task_stopped(host.clone()))),
@@ -109,11 +110,6 @@ fn online_nodes(state: Option<&ServerState>) -> Vec<String> {
         .collect()
 }
 
-/// `answered(kind)` for each of [`OPENED_KINDS`] now (0: removed).
-fn answered(state: Option<&ServerState>) -> [u64; 3] {
-    OPENED_KINDS.map(|kind| state.map_or(0, |s| s.answered(kind)))
-}
-
 /// What the page shows, to tell whether it changed.
 #[derive(PartialEq)]
 struct Shown {
@@ -134,9 +130,6 @@ pub struct HealthData {
     pub access: BTreeMap<String, DiskAccess>,
     pub visible: bool,
     servers: Entity<Servers>,
-    /// `answered` of [`OPENED_KINDS`] when the page opened (or the server
-    /// was reset): the header is `Checking` until each has grown.
-    opened: [u64; 3],
     /// The server's endpoint generation the data is for (`None`: removed).
     endpoint_gen: Option<u64>,
     /// When each node is next due; absent: never answered (due).
@@ -161,8 +154,6 @@ impl HealthData {
     /// Server `server`'s health. Hidden: nothing is fetched until shown.
     pub fn new(servers: Entity<Servers>, server: String, cx: &mut Context<Self>) -> Self {
         let sub = cx.subscribe(&servers, |this, _, event, cx| this.on_servers(event, cx));
-        let state = servers.read(cx).state(&server);
-        let opened = answered(state);
         let endpoint = endpoint_gen(&servers, &server, cx);
         let mut data = HealthData {
             server,
@@ -170,7 +161,6 @@ impl HealthData {
             access: BTreeMap::new(),
             visible: false,
             servers,
-            opened,
             endpoint_gen: endpoint,
             next_due: BTreeMap::new(),
             requests: BTreeMap::new(),
@@ -227,7 +217,8 @@ impl HealthData {
 
     /// The page header: `Unreachable` while the server isn't up to date,
     /// else `Checking` until resources, status and tasks have each answered
-    /// since the page opened, else the problem count.
+    /// since the server last (re)connected or changed endpoint, else the
+    /// problem count.
     pub fn header(&self, cx: &App) -> HeaderState {
         self.header_for(&self.problems(cx), cx)
     }
@@ -241,12 +232,8 @@ impl HealthData {
                 .unwrap_or_default();
             return HeaderState::Unreachable { message };
         }
-        let now = answered(state);
-        if now
-            .iter()
-            .zip(self.opened)
-            .any(|(now, opened)| *now <= opened)
-        {
+        let answered = |kind| state.is_some_and(|s| s.answered_since_connect(kind));
+        if !CHECKED_KINDS.into_iter().all(answered) {
             return HeaderState::Checking;
         }
         match problems.len() {
@@ -312,7 +299,6 @@ impl HealthData {
         self.per_node.clear();
         self.access.clear();
         self.endpoint_gen = endpoint_gen(&self.servers, &self.server, cx);
-        self.opened = answered(self.servers.read(cx).state(&self.server));
     }
 
     /// Re-reads the server: a new endpoint resets; nodes no longer online
@@ -741,7 +727,7 @@ mod tests {
             .find(|r| r.target.contains("/nodes/pve1/tasks?"))
             .unwrap()
             .target;
-        assert!(tasks.contains("errors=1"), "{tasks}");
+        assert!(!tasks.contains("errors="), "{tasks}");
         let since: i64 = tasks
             .split("since=")
             .nth(1)
@@ -895,6 +881,48 @@ mod tests {
             Job::Poll(Ok(PollData::Tasks(Vec::new()))),
             &mut cx,
         );
+        assert_eq!(header(&cx), HeaderState::Healthy);
+        env.stop(&mut cx);
+    }
+
+    /// Opened on a server that already answered everything since it
+    /// connected: no `Checking` wait for the next (60 s) status poll.
+    #[test]
+    fn not_checking_when_opened_after_answers() {
+        let mut cx = TestAppContext::single();
+        let env = env(&mut cx);
+        env.answer_all(&mut cx);
+        let data = env.data(&mut cx);
+        assert_eq!(
+            data.read_with(&cx, |d, cx| d.header(cx)),
+            HeaderState::Healthy
+        );
+        env.stop(&mut cx);
+    }
+
+    /// After the server points elsewhere, the open page is `Checking` again
+    /// until resources, status and tasks have each answered anew.
+    #[test]
+    fn checking_again_after_endpoint_change() {
+        let mut cx = TestAppContext::single();
+        let env = env(&mut cx);
+        let data = env.data(&mut cx);
+        let header = |cx: &TestAppContext| data.read_with(cx, |d, cx| d.header(cx));
+        env.answer_all(&mut cx);
+        assert_eq!(header(&cx), HeaderState::Healthy);
+
+        env.servers.update(&mut cx, |s, cx| {
+            s.bump_endpoint_gen_for_test("s1", cx);
+            s.emit_for_test(ServersEvent::Reset("s1".into()), cx);
+        });
+        assert_eq!(header(&cx), HeaderState::Checking);
+        env.servers.update(&mut cx, |s, cx| {
+            s.set_resources_for_test("s1", resources("online"), cx);
+            s.set_quorum_for_test("s1", None, cx);
+        });
+        assert_eq!(header(&cx), HeaderState::Checking, "tasks not yet");
+        env.servers
+            .update(&mut cx, |s, cx| s.set_tasks_for_test("s1", Vec::new(), cx));
         assert_eq!(header(&cx), HeaderState::Healthy);
         env.stop(&mut cx);
     }

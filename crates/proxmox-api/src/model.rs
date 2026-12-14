@@ -147,6 +147,14 @@ fn de_flag<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     })
 }
 
+/// Like `de_flag`, but absent or `null` is `None` (not known), not false.
+fn de_opt_flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    Ok(match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(de_flag(v).unwrap_or(false)),
+    })
+}
+
 fn data(json: &str) -> Result<Value, ParseError> {
     let mut v: Value = serde_json::from_str(json)?;
     match v.get_mut("data") {
@@ -484,12 +492,13 @@ struct RawClusterEntry {
     online: bool,
     #[serde(default, deserialize_with = "de_lenient")]
     nodes: Option<u32>,
-    #[serde(default, deserialize_with = "de_flag")]
-    quorate: bool,
+    #[serde(default, deserialize_with = "de_opt_flag")]
+    quorate: Option<bool>,
 }
 
 /// Parses `/cluster/status`: `type == "node"` entries become nodes, and the
-/// `type == "cluster"` entry (absent when standalone) gives the quorum.
+/// `type == "cluster"` entry (absent when standalone) gives the quorum,
+/// if it carries both `nodes` and `quorate`.
 pub fn parse_cluster_status(json: &str) -> Result<ClusterStatus, ParseError> {
     let entries: Vec<RawClusterEntry> = data_array(json)?
         .into_iter()
@@ -498,7 +507,7 @@ pub fn parse_cluster_status(json: &str) -> Result<ClusterStatus, ParseError> {
     let quorum = entries.iter().find(|e| e.kind == "cluster").and_then(|e| {
         Some(Quorum {
             nodes: e.nodes?,
-            quorate: e.quorate,
+            quorate: e.quorate?,
         })
     });
     let nodes = entries

@@ -572,6 +572,17 @@ fn quorum_accepts_bool_and_string_flags() {
 }
 
 #[test]
+fn quorum_without_quorate_is_unknown() {
+    // A missing `quorate` is not lost quorum, like a missing `nodes`.
+    let j = r#"{"data":[{"type":"cluster","name":"c","nodes":3}]}"#;
+    assert_eq!(parse_cluster_status(j).unwrap().quorum, None);
+    let j = r#"{"data":[{"type":"cluster","name":"c","nodes":3,"quorate":null}]}"#;
+    assert_eq!(parse_cluster_status(j).unwrap().quorum, None);
+    let j = r#"{"data":[{"type":"cluster","name":"c","quorate":1}]}"#;
+    assert_eq!(parse_cluster_status(j).unwrap().quorum, None);
+}
+
+#[test]
 fn zfs_pools_parse() {
     let p = parse_zfs_pools(&fx("node_zfs_handwritten.json")).unwrap();
     assert_eq!(p.len(), 2);

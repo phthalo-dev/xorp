@@ -580,14 +580,11 @@ impl ApiClient {
         self.parse(parse_disks(&body))
     }
 
-    /// `GET /nodes/{node}/tasks?errors=1&since={since}&limit=500`.
-    pub async fn node_failed_tasks(
-        &self,
-        node: &str,
-        since: i64,
-    ) -> Result<Vec<TaskSummary>, ApiError> {
+    /// `GET /nodes/{node}/tasks?since={since}&limit=500`: every task, not
+    /// only failures, so a later successful run can clear an older failure.
+    pub async fn node_tasks(&self, node: &str, since: i64) -> Result<Vec<TaskSummary>, ApiError> {
         let since = since.to_string();
-        let query = [("errors", "1"), ("since", since.as_str()), ("limit", "500")];
+        let query = [("since", since.as_str()), ("limit", "500")];
         let body = self
             .call(Method::GET, &["nodes", node, "tasks"], &query)
             .await?;

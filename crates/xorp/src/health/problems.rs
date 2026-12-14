@@ -89,12 +89,16 @@ fn offline_nodes(input: &HealthInput) -> Vec<Problem> {
         .collect()
 }
 
+/// Lost quorum, only for a cluster of more than one node.
 fn quorum_problem(input: &HealthInput) -> Option<Problem> {
-    input.quorum.filter(|q| !q.quorate).map(|_| Problem {
-        kind: ProblemKind::Quorum,
-        text: "The cluster has lost quorum".to_owned(),
-        target: None,
-    })
+    input
+        .quorum
+        .filter(|q| q.nodes > 1 && !q.quorate)
+        .map(|_| Problem {
+            kind: ProblemKind::Quorum,
+            text: "The cluster has lost quorum".to_owned(),
+            target: None,
+        })
 }
 
 fn zfs_problems(input: &HealthInput) -> Vec<Problem> {
@@ -583,6 +587,25 @@ mod tests {
     }
 
     #[test]
+    fn single_node_cluster_has_no_quorum_problem() {
+        let q = Quorum {
+            nodes: 1,
+            quorate: false,
+        };
+        assert!(run(&[], Some(q), &[], &BTreeMap::new()).is_empty());
+        let q = Quorum {
+            nodes: 0,
+            quorate: false,
+        };
+        assert!(run(&[], Some(q), &[], &BTreeMap::new()).is_empty());
+        let q = Quorum {
+            nodes: 2,
+            quorate: false,
+        };
+        assert_eq!(run(&[], Some(q), &[], &BTreeMap::new()).len(), 1);
+    }
+
+    #[test]
     fn standalone_has_no_quorum_problem() {
         assert!(run(&[], None, &[], &BTreeMap::new()).is_empty());
     }
@@ -840,6 +863,18 @@ mod tests {
             task("pve1", t + 50, "vzdump", "102", Some(t + 60), Some("OK")),
         ];
         assert_eq!(run(&[], None, &tasks, &BTreeMap::new()).len(), 1);
+    }
+
+    /// A failure still in `/cluster/tasks`, retried successfully later: the
+    /// OK run is only in the node's own task list (fetched by the page), and
+    /// still clears it.
+    #[test]
+    fn later_success_in_node_tasks_clears_cluster_failure() {
+        let t = NOW - 1000;
+        let cluster = [failed("pve1", "vzdump", "101", t)];
+        let ok = task("pve1", t + 50, "vzdump", "101", Some(t + 60), Some("OK"));
+        let per_node = per("pve1", health(None, None, vec![ok]));
+        assert!(run(&[], None, &cluster, &per_node).is_empty());
     }
 
     #[test]

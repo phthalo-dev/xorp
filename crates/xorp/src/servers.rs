@@ -372,6 +372,9 @@ pub struct ServerState {
     resources_seq: u64,
     /// Successful answers per poll kind (changed or not). Never reset.
     answered: HashMap<PollKind, u64>,
+    /// `answered` when the last (re)connect or endpoint change began: see
+    /// [`answered_since_connect`](Self::answered_since_connect).
+    answered_at_connect: HashMap<PollKind, u64>,
     /// Tasks Xorp started here, oldest first.
     pub tracked: Vec<TrackedTask>,
     /// Fetched (or loading) logs, by UPID: failed tracked tasks', and those
@@ -421,6 +424,7 @@ impl ServerState {
             resources_started: None,
             resources_seq: 0,
             answered: HashMap::new(),
+            answered_at_connect: HashMap::new(),
             tracked: Vec::new(),
             logs: HashMap::new(),
             log_queue: Vec::new(),
@@ -480,12 +484,25 @@ impl ServerState {
         self.answered.get(&kind).copied().unwrap_or(0)
     }
 
+    /// Whether `kind` has answered at least once since the last (re)connect
+    /// or endpoint change began.
+    pub fn answered_since_connect(&self, kind: PollKind) -> bool {
+        self.answered(kind) > self.answered_at_connect.get(&kind).copied().unwrap_or(0)
+    }
+
+    /// From now on, [`answered_since_connect`](Self::answered_since_connect)
+    /// waits for a fresh answer of each kind.
+    fn mark_answered_baseline(&mut self) {
+        self.answered_at_connect = self.answered.clone();
+    }
+
     /// Starts a (re)connect: drops the client and in-flight requests, shuts
     /// the clock until the next successful probe and clears errors. Returns
     /// the generation the connect's result must carry.
     fn begin_connect(&mut self, now: Instant) -> u64 {
         self.connect_gen += 1;
         self.connecting = true;
+        self.mark_answered_baseline();
         self.requests.clear();
         self.task_requests.clear();
         self.resources_started = None;
@@ -563,6 +580,7 @@ impl ServerState {
     /// left to finish; their answers are dropped ([`Self::apply_power`]).
     fn reset_for_endpoint(&mut self) {
         self.endpoint_gen += 1;
+        self.mark_answered_baseline();
         self.pending.clear();
         self.pending_marks.clear();
         self.tracked.clear();
@@ -1169,6 +1187,7 @@ impl Servers {
             state.resources.clear();
             state.nodes.clear();
             state.tasks.clear();
+            state.quorum = None;
             state.last_ok = None;
             state.reset_for_endpoint();
         }
@@ -1632,7 +1651,14 @@ impl Servers {
     /// the `Reset` event.
     #[cfg(test)]
     pub(crate) fn bump_endpoint_gen_for_test(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.edit_state_for_test(id, |state| state.endpoint_gen += 1, cx);
+        self.edit_state_for_test(
+            id,
+            |state| {
+                state.endpoint_gen += 1;
+                state.mark_answered_baseline();
+            },
+            cx,
+        );
     }
 
     /// Tests: emits `event` as if the registry had.
@@ -3197,6 +3223,65 @@ mod tests {
             assert!(state.pending.is_empty() && state.tracked.is_empty());
             assert_eq!(state.endpoint_gen, 1);
         });
+    }
+
+    /// An edit that points the server elsewhere drops the old cluster's
+    /// quorum; a label edit keeps it.
+    #[test]
+    fn update_clears_quorum_on_an_endpoint_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = Settings::default();
+        settings.upsert_server(config("x"));
+        settings.save(&path).unwrap();
+        let mut cx = gpui::TestAppContext::single();
+        // No secret: it never connects.
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let servers = cx.new(|cx| Servers::new(Some(path), store, cx));
+        cx.run_until_parked();
+        let lost = Quorum {
+            nodes: 3,
+            quorate: false,
+        };
+        servers.update(&mut cx, |s, cx| s.set_quorum_for_test("x", Some(lost), cx));
+        let quorum = |cx: &mut gpui::TestAppContext| {
+            servers.read_with(cx, |s, _| s.state("x").unwrap().quorum)
+        };
+
+        let mut relabelled = config("x");
+        relabelled.label = "Lab 2".into();
+        servers.update(&mut cx, |s, cx| s.update(relabelled, None, cx));
+        cx.run_until_parked();
+        assert_eq!(quorum(&mut cx), Some(lost));
+
+        let mut moved = config("x");
+        moved.host = "pve2.lan".into();
+        servers.update(&mut cx, |s, cx| s.update(moved, None, cx));
+        cx.run_until_parked();
+        assert_eq!(quorum(&mut cx), None);
+    }
+
+    /// `answered_since_connect` counts only answers after the last
+    /// (re)connect or endpoint change began.
+    #[test]
+    fn answered_since_connect_resets_on_connect_and_endpoint_change() {
+        let mut s = ServerState::new(config("a"), Instant::now());
+        let tasks = || Job::Poll(Ok(PollData::Tasks(Vec::new())));
+        assert!(!s.answered_since_connect(PollKind::Tasks));
+        apply(&mut s, PollKind::Tasks, tasks());
+        assert!(s.answered_since_connect(PollKind::Tasks));
+        assert!(!s.answered_since_connect(PollKind::Status));
+
+        s.begin_connect(Instant::now());
+        assert!(!s.answered_since_connect(PollKind::Tasks));
+        apply(&mut s, PollKind::Tasks, tasks());
+        assert!(s.answered_since_connect(PollKind::Tasks));
+
+        s.reset_for_endpoint();
+        assert!(!s.answered_since_connect(PollKind::Tasks));
+        apply(&mut s, PollKind::Tasks, tasks());
+        assert!(s.answered_since_connect(PollKind::Tasks));
+        assert_eq!(s.answered(PollKind::Tasks), 3, "never reset");
     }
 
     #[test]

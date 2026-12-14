@@ -840,10 +840,10 @@ async fn node_disks_path() {
 }
 
 #[tokio::test]
-async fn node_failed_tasks_query() {
+async fn node_tasks_query() {
     let (ca, server) = trusted_server(|_| ok("{\"data\":[]}")).await;
     let tasks = client(&ca, &server)
-        .node_failed_tasks("pve1", 1_700_000_000)
+        .node_tasks("pve1", 1_700_000_000)
         .await
         .unwrap();
     assert!(tasks.is_empty());
@@ -851,9 +851,13 @@ async fn node_failed_tasks_query() {
     let (path, query) = target.split_once('?').expect("query string");
     assert_eq!(path, "/api2/json/nodes/pve1/tasks");
     let pairs: Vec<&str> = query.split('&').collect();
-    for want in ["errors=1", "since=1700000000", "limit=500"] {
+    for want in ["since=1700000000", "limit=500"] {
         assert!(pairs.contains(&want), "{want} missing from {query}");
     }
+    assert!(
+        !pairs.iter().any(|p| p.starts_with("errors")),
+        "errors in {query}"
+    );
 }
 
 #[tokio::test]
