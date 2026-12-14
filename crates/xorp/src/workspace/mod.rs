@@ -154,7 +154,8 @@ use crate::keymap::{
     FocusDown, FocusLeft, FocusRight, FocusSidebar, FocusTerminal, FocusUp, NewTab, NextTab,
     PrevTab, Reconnect, SelectTab1, SelectTab2, SelectTab3, SelectTab4, SelectTab5, SelectTab6,
     SelectTab7, SelectTab8, SelectTab9, SplitDown, SplitRight, TERMINAL_PANEL_CONTEXT,
-    ToggleBottomDock, ToggleResourcesDock, ToggleRightDock, WORKSPACE_CONTEXT,
+    ToggleBottomDock, ToggleMaximizeBottom, ToggleResourcesDock, ToggleRightDock,
+    WORKSPACE_CONTEXT,
 };
 use crate::node::{NodeEvent, NodeSession, NodeState};
 use crate::plain_shell::{PlainShell, TerminalEvent};
@@ -1406,7 +1407,7 @@ impl Workspace {
     /// re-rendered only when they notify.
     fn frame(
         &self,
-        main: impl IntoElement,
+        main: Option<gpui::AnyElement>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1418,6 +1419,8 @@ impl Workspace {
         let (left, left_handle) = handle(self, DockSide::Left, cx).unzip();
         let (right, right_handle) = handle(self, DockSide::Right, cx).unzip();
         let (bottom, bottom_handle) = handle(self, DockSide::Bottom, cx).unzip();
+        // Maximized, there is no inner edge to drag.
+        let bottom_handle = bottom_handle.filter(|_| !self.maximized());
         div()
             .relative()
             .size_full()
@@ -1431,7 +1434,14 @@ impl Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(div().flex_1().min_h_0().w_full().child(main))
+                    .children(main.map(|main| {
+                        div()
+                            .debug_selector(|| "centre".into())
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .child(main)
+                    }))
                     .children(bottom)
                     .children(bottom_handle),
             )
@@ -1527,6 +1537,9 @@ impl Render for Workspace {
                     ws.toggle_dock(DockSide::Right, w, cx)
                 }),
             )
+            .on_action(
+                cx.listener(|ws, _: &ToggleMaximizeBottom, w, cx| ws.toggle_maximize_bottom(w, cx)),
+            )
             .on_action(cx.listener(Self::focus_sidebar))
             .on_action(cx.listener(Self::focus_terminal))
             .bg(self.theme.background)
@@ -1536,7 +1549,8 @@ impl Render for Workspace {
         if self.full_window() {
             return root.children(self.overlay.as_ref().map(Overlay::view));
         }
-        let centre = self.centre(cx);
+        // Maximized, the bottom dock is all there is: no centre.
+        let centre = (!self.maximized()).then(|| self.centre(cx));
         root.child(self.frame(centre, window, cx))
             .children(
                 self.overlay

@@ -581,7 +581,11 @@ impl Workspace {
             Zone::Terminal => self.terminal_target(cx),
             Zone::Centre => None,
         };
-        Some(terminal.unwrap_or_else(|| self.centre_target(cx)))
+        Some(
+            terminal
+                .or_else(|| self.maximized_target(cx))
+                .unwrap_or_else(|| self.centre_target(cx)),
+        )
     }
 
     /// The Terminal panel's active tab's target, while the panel shows:

@@ -103,18 +103,34 @@ impl DockLayout {
         d.visible && d.active == Some(panel)
     }
 
-    /// Show or hide a dock. An empty dock stays hidden.
+    /// Show or hide a dock. An empty dock stays hidden. Hiding the bottom
+    /// dock ends its maximize; a side dock toggled while the bottom dock is
+    /// maximized ends it too, and is shown (it was not drawn).
     pub fn toggle(&mut self, side: DockSide) {
+        let maximized = self.bottom_maximized;
         let d = self.dock_mut(side);
         if d.panels.is_empty() {
             return;
         }
+        if side != DockSide::Bottom && maximized {
+            d.visible = true;
+            self.bottom_maximized = false;
+            return;
+        }
         d.visible = !d.visible;
+        if side == DockSide::Bottom && !d.visible {
+            self.bottom_maximized = false;
+        }
     }
 
-    /// Show the panel's dock and make the panel its active one.
+    /// Show the panel's dock and make the panel its active one. A panel
+    /// outside the bottom dock ends its maximize (it would not be drawn).
     pub fn show_panel(&mut self, panel: PanelId) {
-        let d = self.dock_mut(self.dock_of(panel));
+        let side = self.dock_of(panel);
+        if side != DockSide::Bottom {
+            self.bottom_maximized = false;
+        }
+        let d = self.dock_mut(side);
         d.visible = true;
         d.active = Some(panel);
     }
@@ -142,6 +158,9 @@ impl DockLayout {
             src.active = None;
             src.visible = false;
         }
+        if from == DockSide::Bottom && !self.bottom.visible {
+            self.bottom_maximized = false;
+        }
         let dst = self.dock_mut(to);
         dst.panels.push(panel);
         dst.active = Some(panel);
@@ -165,8 +184,15 @@ impl DockLayout {
         clamp_size(side, self.dock(side).size.unwrap_or(default), window_height)
     }
 
+    /// Maximize the bottom dock, showing it first if hidden; or restore it.
+    /// Nothing happens while the bottom dock is empty.
     pub fn toggle_maximized(&mut self) {
-        self.bottom_maximized = !self.bottom_maximized;
+        if self.bottom_maximized {
+            self.bottom_maximized = false;
+        } else if !self.bottom.panels.is_empty() {
+            self.bottom.visible = true;
+            self.bottom_maximized = true;
+        }
     }
 
     pub fn bottom_maximized(&self) -> bool {
@@ -214,6 +240,8 @@ impl DockLayout {
                 d.visible = false;
             }
         }
+        // Maximized means a shown bottom dock.
+        layout.bottom_maximized &= layout.bottom.visible;
         layout
     }
 
@@ -354,5 +382,57 @@ mod tests {
         assert!(l.bottom_maximized());
         let back = DockLayout::from_settings(&l.to_settings());
         assert_eq!(back, l);
+    }
+
+    #[test]
+    fn maximize_shows_the_bottom_dock_and_hiding_it_clears_it() {
+        let mut l = base();
+        l.toggle(DockSide::Bottom);
+        l.toggle_maximized();
+        assert!(l.dock(DockSide::Bottom).visible && l.bottom_maximized());
+        l.toggle(DockSide::Bottom);
+        assert!(!l.bottom_maximized());
+        l.toggle_maximized();
+        l.toggle_maximized();
+        assert!(!l.bottom_maximized());
+    }
+
+    #[test]
+    fn maximize_does_nothing_with_an_empty_bottom_dock() {
+        let mut l = base();
+        l.move_panel(PanelId::Terminal, DockSide::Left);
+        l.move_panel(PanelId::Tasks, DockSide::Left);
+        l.toggle_maximized();
+        assert!(!l.bottom_maximized());
+        assert!(!l.dock(DockSide::Bottom).visible);
+    }
+
+    #[test]
+    fn emptying_the_bottom_dock_or_showing_a_side_panel_clears_maximize() {
+        let mut l = base();
+        l.toggle_maximized();
+        l.move_panel(PanelId::Tasks, DockSide::Right);
+        assert!(l.bottom_maximized(), "Terminal is still there");
+        l.move_panel(PanelId::Terminal, DockSide::Left);
+        assert!(!l.bottom_maximized());
+
+        let mut l = base();
+        l.toggle_maximized();
+        l.show_panel(PanelId::Resources);
+        assert!(!l.bottom_maximized());
+
+        let mut l = base();
+        l.toggle_maximized();
+        l.toggle(DockSide::Left);
+        assert!(!l.bottom_maximized());
+        assert!(l.dock(DockSide::Left).visible, "shown, not hidden");
+    }
+
+    #[test]
+    fn a_saved_maximize_with_a_hidden_bottom_dock_is_repaired() {
+        let mut s = LayoutSettings::default();
+        s.bottom.visible = false;
+        s.bottom_maximized = true;
+        assert!(!DockLayout::from_settings(&s).bottom_maximized());
     }
 }

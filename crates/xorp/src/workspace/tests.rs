@@ -97,7 +97,7 @@ mod workspace_tests {
 
     use super::*;
     use crate::dock::{DockSide, PanelId};
-    use crate::keymap::{DockBottom, DockRight};
+    use crate::keymap::{DockBottom, DockLeft, DockRight};
     use crate::session::Connector;
     use crate::settings::{LayoutSettings, OpenNode, Settings};
     use proxmox_api::Timeframe;
@@ -683,6 +683,239 @@ mod workspace_tests {
         vcx.simulate_keystrokes("cmd-alt-b");
         assert!(!dock_visible(&env, DockSide::Right, &mut vcx));
         assert!(!saved_layout(&env).right.visible);
+    }
+
+    fn viewport_height(env: &Env, vcx: &mut VisualTestContext) -> f32 {
+        env.window
+            .update(vcx, |_, window, _| f32::from(window.viewport_size().height))
+            .unwrap()
+    }
+
+    /// ⌘⇧Esc: the bottom dock fills the window and the centre and side docks
+    /// are not drawn; ⌘⇧Esc again restores the saved size. The flag is saved.
+    #[test]
+    fn maximize_bottom_fills_window_and_restores() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.settle(&mut vcx);
+        let h = viewport_height(&env, &mut vcx);
+        let normal = vcx.debug_bounds("dock-bottom").expect("bottom drawn");
+        assert!(f32::from(normal.size.height) < h);
+        assert!(vcx.debug_bounds("centre").is_some());
+        assert!(vcx.debug_bounds("dock-left").is_some());
+        let saved_size = env
+            .ws
+            .read_with(&vcx, |ws, _| ws.layout.dock(DockSide::Bottom).size);
+
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        tmux.settle(&mut vcx);
+        let full = vcx.debug_bounds("dock-bottom").expect("bottom drawn");
+        assert_eq!(f32::from(full.size.height), h);
+        assert_eq!(
+            f32::from(full.size.width),
+            f32::from(vcx.update(|w, _| w.viewport_size().width))
+        );
+        assert!(vcx.debug_bounds("centre").is_none(), "centre not drawn");
+        assert!(vcx.debug_bounds("dock-left").is_none(), "left not drawn");
+        assert!(saved_layout(&env).bottom_maximized);
+
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        tmux.settle(&mut vcx);
+        let back = vcx.debug_bounds("dock-bottom").expect("bottom drawn");
+        assert_eq!(back.size.height, normal.size.height);
+        assert!(vcx.debug_bounds("centre").is_some());
+        assert!(vcx.debug_bounds("dock-left").is_some());
+        assert!(!saved_layout(&env).bottom_maximized);
+        assert_eq!(
+            env.ws
+                .read_with(&vcx, |ws, _| ws.layout.dock(DockSide::Bottom).size),
+            saved_size,
+            "the saved size is untouched"
+        );
+    }
+
+    /// tmux hears exactly one resize going in and one coming out.
+    #[test]
+    fn maximize_resizes_tmux_once_each_way() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.settle(&mut vcx);
+        size_calls(&env, &mut vcx);
+
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        let written = tmux.settle(&mut vcx);
+        let big = env.ws.read_with(&vcx, |ws, _| ws.content_size).unwrap();
+        assert_eq!(size_calls(&env, &mut vcx), vec![big], "{written:?}");
+        assert_eq!(resizes(&written).len(), 1, "{written:?}");
+
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        let written = tmux.settle(&mut vcx);
+        let small = env.ws.read_with(&vcx, |ws, _| ws.content_size).unwrap();
+        assert_ne!(big, small);
+        assert_eq!(size_calls(&env, &mut vcx), vec![small], "{written:?}");
+        assert_eq!(resizes(&written).len(), 1, "{written:?}");
+        assert_eq!(state_of_entity(&env, &mut vcx), NodeState::Attached);
+    }
+
+    /// Maximizing shows a hidden bottom dock; hiding it again clears the
+    /// flag. Focus in the centre or a side dock moves to the bottom dock's
+    /// panel. An empty bottom dock ignores the key.
+    #[test]
+    fn maximize_shows_hidden_dock_moves_focus_and_clears_on_hide() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.simulate_keystrokes("cmd-j");
+        assert!(!dock_visible(&env, DockSide::Bottom, &mut vcx));
+        vcx.simulate_keystrokes("cmd-0");
+        assert!(sidebar_has_focus(&env, &mut vcx));
+
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        assert!(dock_visible(&env, DockSide::Bottom, &mut vcx));
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.layout.bottom_maximized()));
+        assert!(!sidebar_has_focus(&env, &mut vcx), "not on a hidden panel");
+        let in_terminal = env
+            .window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.terminal_focus.contains_focused(window, cx)
+            })
+            .unwrap();
+        assert!(in_terminal, "the bottom dock's panel has focus");
+
+        vcx.simulate_keystrokes("cmd-j");
+        assert!(!dock_visible(&env, DockSide::Bottom, &mut vcx));
+        assert!(!env.ws.read_with(&vcx, |ws, _| ws.layout.bottom_maximized()));
+        assert!(!saved_layout(&env).bottom_maximized);
+
+        env.window
+            .update(&mut vcx, |ws, _, cx| {
+                ws.move_panel(PanelId::Terminal, DockSide::Left, cx);
+                ws.move_panel(PanelId::Tasks, DockSide::Left, cx);
+            })
+            .unwrap();
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        assert!(!env.ws.read_with(&vcx, |ws, _| ws.layout.bottom_maximized()));
+        assert!(!dock_visible(&env, DockSide::Bottom, &mut vcx));
+    }
+
+    /// While maximized, the panel menu's moves still work; moving the only
+    /// panel out of the bottom dock ends the maximize.
+    #[test]
+    fn maximized_panel_menu_moves_work() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.layout.bottom_maximized()));
+
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.open_panel_menu(PanelId::Tasks, point(px(400.), px(400.)), window, cx)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        vcx.dispatch_action(DockRight);
+        vcx.run_until_parked();
+        assert_eq!(
+            env.ws
+                .read_with(&vcx, |ws, _| ws.layout.dock_of(PanelId::Tasks)),
+            DockSide::Right
+        );
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.layout.bottom_maximized()));
+
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.open_panel_menu(PanelId::Terminal, point(px(400.), px(400.)), window, cx)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        vcx.dispatch_action(DockLeft);
+        vcx.run_until_parked();
+        env.ws.read_with(&vcx, |ws, _| {
+            assert_eq!(ws.layout.dock_of(PanelId::Terminal), DockSide::Left);
+            assert!(!ws.layout.bottom_maximized());
+            assert!(!saved_layout(&env).bottom_maximized);
+        });
+    }
+
+    /// ⌘⌥B with an empty right dock changes nothing: no save, no resize.
+    #[test]
+    fn right_dock_toggle_noop_when_empty() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.settle(&mut vcx);
+        size_calls(&env, &mut vcx);
+        let saves = |vcx: &VisualTestContext| env.ws.read_with(vcx, |ws, _| ws.layout_saves.get());
+        let before = (
+            saves(&vcx),
+            env.ws.read_with(&vcx, |ws, _| ws.layout.clone()),
+        );
+
+        vcx.simulate_keystrokes("cmd-alt-b");
+        let written = tmux.settle(&mut vcx);
+        assert_eq!(saves(&vcx), before.0, "nothing saved");
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.layout.clone()), before.1);
+        assert_eq!(size_calls(&env, &mut vcx), vec![]);
+        assert_eq!(resizes(&written), Vec::<String>::new());
+    }
+
+    /// A saved layout (Tasks on the right, Bottom at 300, Left hidden) is
+    /// applied on launch.
+    #[test]
+    fn layout_restores_on_launch() {
+        let mut settings = with_lab(&[]);
+        settings.layout.left.visible = false;
+        settings.layout.right = crate::settings::DockSettings {
+            panels: vec![PanelId::Tasks],
+            active: Some(PanelId::Tasks),
+            size: Some(280),
+            visible: true,
+        };
+        settings.layout.bottom = crate::settings::DockSettings {
+            panels: vec![PanelId::Terminal],
+            active: Some(PanelId::Terminal),
+            size: Some(300),
+            visible: true,
+        };
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        env.ws.read_with(&vcx, |ws, _| {
+            assert_eq!(ws.shown_panel(DockSide::Right), Some(PanelId::Tasks));
+            assert_eq!(ws.shown_panel(DockSide::Bottom), Some(PanelId::Terminal));
+            assert_eq!(ws.shown_panel(DockSide::Left), None);
+            assert!(!ws.sidebar_shown());
+        });
+        let h = viewport_height(&env, &mut vcx);
+        assert_eq!(
+            env.ws
+                .read_with(&vcx, |ws, _| ws.layout.size(DockSide::Bottom, h)),
+            300.
+        );
+        let bottom = vcx.debug_bounds("dock-bottom").expect("bottom drawn");
+        assert_eq!(f32::from(bottom.size.height), 300.);
+        assert!(vcx.debug_bounds("dock-right").is_some());
+        assert!(vcx.debug_bounds("dock-left").is_none());
+    }
+
+    /// A saved maximize is applied on launch too.
+    #[test]
+    fn maximized_restores_on_launch() {
+        let mut settings = with_lab(&[]);
+        settings.layout.bottom_maximized = true;
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let h = viewport_height(&env, &mut vcx);
+        let bottom = vcx.debug_bounds("dock-bottom").expect("bottom drawn");
+        assert_eq!(f32::from(bottom.size.height), h);
+        assert!(vcx.debug_bounds("centre").is_none());
     }
 
     /// With no server there is nothing in the docks to draw.

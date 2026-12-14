@@ -195,7 +195,7 @@ impl Workspace {
     /// The panel the dock on `side` draws: its active one if drawn, else
     /// its first drawn one. None while hidden or with nothing to draw.
     pub(super) fn shown_panel(&self, side: DockSide) -> Option<PanelId> {
-        if !self.layout.dock(side).visible {
+        if !self.layout.dock(side).visible || (side != DockSide::Bottom && self.maximized()) {
             return None;
         }
         let panels = self.drawn_panels(side);
@@ -203,6 +203,14 @@ impl Workspace {
         active
             .filter(|a| panels.contains(a))
             .or_else(|| panels.first().copied())
+    }
+
+    /// The bottom dock fills the window: maximized, and with something to
+    /// draw. The centre and the side docks are then not drawn.
+    pub(super) fn maximized(&self) -> bool {
+        self.layout.bottom_maximized()
+            && self.layout.dock(DockSide::Bottom).visible
+            && !self.drawn_panels(DockSide::Bottom).is_empty()
     }
 
     pub(super) fn panel_shown(&self, panel: PanelId) -> bool {
@@ -302,9 +310,42 @@ impl Workspace {
         self.toggle_dock(side, window, cx);
     }
 
+    /// ⌘⇧Esc: maximizes the bottom dock (showing it first if hidden), or
+    /// restores it. Not over an overlay, and not with nothing in the dock to
+    /// draw. Focus in the centre or a side dock moves to the dock's panel.
+    pub(super) fn toggle_maximize_bottom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() || self.drawn_panels(DockSide::Bottom).is_empty() {
+            return;
+        }
+        let was_maximized = self.maximized();
+        self.update_layout(|l| l.toggle_maximized(), cx);
+        if !was_maximized && !self.dock_has_focus(DockSide::Bottom, window, cx) {
+            self.focus_from_dock(window, cx);
+        }
+    }
+
+    /// The focus handle `panel` takes: Terminal's active tab's target.
+    fn panel_focus_handle(&self, panel: PanelId, cx: &App) -> Option<FocusHandle> {
+        match panel {
+            PanelId::Resources => Some(self.sidebar.focus_handle(cx)),
+            PanelId::Tasks => Some(self.tasks_panel.focus_handle(cx)),
+            PanelId::Terminal => self.terminal_target(cx),
+        }
+    }
+
+    /// The bottom dock's shown panel's focus handle, while it fills the
+    /// window: the only thing drawn.
+    pub(super) fn maximized_target(&self, cx: &App) -> Option<FocusHandle> {
+        if !self.maximized() {
+            return None;
+        }
+        self.panel_focus_handle(self.shown_panel(DockSide::Bottom)?, cx)
+    }
+
     /// Focus leaving a dock (Esc in Tasks, or its dock hidden): where the
     /// workspace's focus goes, the Terminal panel's active tab or the
-    /// centre.
+    /// centre (the maximized bottom dock's panel, when that is all there
+    /// is).
     pub(super) fn focus_from_dock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_active(true, window, cx);
     }
@@ -324,16 +365,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.update_layout(|l| l.activate(panel), cx);
-        let handle = match panel {
-            PanelId::Resources => self.sidebar.focus_handle(cx),
-            PanelId::Tasks => self.tasks_panel.focus_handle(cx),
-            PanelId::Terminal => {
-                self.zone = Zone::Terminal;
-                self.focus_active(true, window, cx);
-                return;
-            }
-        };
-        window.focus(&handle, cx);
+        if panel == PanelId::Terminal {
+            self.zone = Zone::Terminal;
+            self.focus_active(true, window, cx);
+            return;
+        }
+        if let Some(handle) = self.panel_focus_handle(panel, cx) {
+            window.focus(&handle, cx);
+        }
     }
 
     // ---- the panel menu ----
@@ -612,8 +651,17 @@ impl Workspace {
             // The workspace's own rendering, not embedded cached.
             PanelId::Terminal => self.terminal_panel(window, cx),
         };
+        let maximized = side == DockSide::Bottom && self.maximized();
         let dock = div()
             .id(("dock", side as usize))
+            .debug_selector(|| {
+                match side {
+                    DockSide::Left => "dock-left",
+                    DockSide::Right => "dock-right",
+                    DockSide::Bottom => "dock-bottom",
+                }
+                .into()
+            })
             .flex_none()
             .flex()
             .flex_col()
@@ -624,6 +672,7 @@ impl Workspace {
         let dock = match side {
             DockSide::Left => dock.h_full().w(size).border_r_1(),
             DockSide::Right => dock.h_full().w(size).border_l_1(),
+            DockSide::Bottom if maximized => dock.size_full(),
             DockSide::Bottom => dock.w_full().h(size).border_t_1(),
         };
         Some(dock.into_any_element())

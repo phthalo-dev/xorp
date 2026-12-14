@@ -103,6 +103,7 @@ actions!(
         ToggleResourcesDock,
         ToggleBottomDock,
         ToggleRightDock,
+        ToggleMaximizeBottom,
         FocusSidebar,
         FocusTerminal,
     ]
@@ -263,6 +264,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-b", ToggleResourcesDock, workspace),
         KeyBinding::new("cmd-j", ToggleBottomDock, workspace),
         KeyBinding::new("cmd-alt-b", ToggleRightDock, workspace),
+        KeyBinding::new("cmd-shift-escape", ToggleMaximizeBottom, workspace),
         KeyBinding::new("cmd-0", FocusSidebar, workspace),
         KeyBinding::new("ctrl-`", FocusTerminal, workspace),
         // Tree keys act only while the sidebar has focus; other typing
