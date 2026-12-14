@@ -144,7 +144,7 @@ impl Render for SessionMenu {
             .rounded(px(6.))
             .border_1()
             .border_color(c.border)
-            .bg(c.elevated_surface_background)
+            .bg(c.surface_background)
             .shadow_lg()
             .text_color(c.text)
             .text_size(px(13.))

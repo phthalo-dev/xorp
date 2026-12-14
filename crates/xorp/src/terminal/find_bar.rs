@@ -88,7 +88,7 @@ pub fn render_find_bar(state: &FindState, colors: &ThemeColors) -> Div {
         .rounded(px(4.))
         .border_1()
         .border_color(colors.border)
-        .bg(colors.elevated_surface_background)
+        .bg(colors.surface_background)
         .text_color(colors.text)
         .text_size(px(13.))
         .child(div().flex_grow(1.).child(format!("{}▏", state.query)))

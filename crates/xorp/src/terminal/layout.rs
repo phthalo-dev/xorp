@@ -38,8 +38,9 @@ pub fn layout_row(row: &[SnapshotCell], theme: &TerminalTheme) -> Vec<StyledRun>
             continue;
         }
         let flags = cell.flags;
-        let mut fg = theme.resolve(cell.fg);
-        let mut bg = theme.resolve(cell.bg);
+        let plain_fg = theme.resolve(cell.fg);
+        let plain_bg = theme.resolve(cell.bg);
+        let (mut fg, mut bg) = (plain_fg, plain_bg);
         if flags.contains(CellFlags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
         }
@@ -48,8 +49,7 @@ pub fn layout_row(row: &[SnapshotCell], theme: &TerminalTheme) -> Vec<StyledRun>
             // bars) stay readable on the selection color. A translucent
             // selection is laid over the cell's own background so the run
             // background stays opaque.
-            bg = theme.resolve(cell.bg).blend(theme.selection);
-            let plain_fg = theme.resolve(cell.fg);
+            bg = plain_bg.blend(theme.selection);
             fg = if plain_fg == theme.background || plain_fg == bg {
                 theme.foreground
             } else {
