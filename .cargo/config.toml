@@ -1,0 +1,4 @@
+# `cargo run` signs the app with a stable dev identity first, so the Keychain
+# stops asking for tokens after every rebuild. See scripts/dev-run.sh.
+[target.'cfg(target_os = "macos")']
+runner = "scripts/dev-run.sh"
