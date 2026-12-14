@@ -12,6 +12,7 @@ pub mod guest_addr;
 pub mod guest_detail;
 pub mod health;
 pub mod host_key_prompt;
+pub mod icons;
 pub mod keymap;
 pub mod meter;
 pub mod node;
@@ -68,51 +69,53 @@ fn open_main_window(cx: &mut App) {
 }
 
 fn main() {
-    application().run(|cx: &mut App| {
-        keymap::bind_keys(cx);
-        cx.on_action(|_: &keymap::Quit, cx| cx.quit());
-        cx.set_menus(app_menus());
-        // One window per app in M1: closing it ends the app.
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-
-        let settings = settings::settings_path()
-            .as_deref()
-            .map(settings::Settings::load_or_default)
-            .unwrap_or_default();
-        let setting_malformed = settings.theme_malformed();
-        let setting = settings.theme;
-        // With no home folder (never on macOS), an empty system folder:
-        // the built-ins only.
-        let home = dirs::home_dir().unwrap_or_else(|| "/var/empty".into());
-        let dirs = ThemeDirs::for_home(&home);
-        // The themes are read off the UI thread; the window opens once they
-        // are, already in the user's theme. The watcher's baseline is taken
-        // first, so an edit made during the scan is picked up.
-        let scanned = cx.background_executor().spawn({
-            let dirs = dirs.clone();
-            async move {
-                let baseline = fingerprint(&dirs);
-                (baseline, scan(&dirs, &Catalog::default()))
-            }
-        });
-        cx.spawn(async move |cx| {
-            let (baseline, (catalog, errors)) = scanned.await;
-            cx.update(|cx| {
-                let system = cx.window_appearance().into();
-                theme::global::init(catalog, errors, setting, system, cx);
-                if setting_malformed {
-                    theme::global::tell_setting_malformed(cx);
+    application()
+        .with_assets(icons::Assets)
+        .run(|cx: &mut App| {
+            keymap::bind_keys(cx);
+            cx.on_action(|_: &keymap::Quit, cx| cx.quit());
+            cx.set_menus(app_menus());
+            // One window per app in M1: closing it ends the app.
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
                 }
-                open_main_window(cx);
-                theme::global::spawn_watcher(dirs, baseline, cx);
-                cx.activate(true);
+            })
+            .detach();
+
+            let settings = settings::settings_path()
+                .as_deref()
+                .map(settings::Settings::load_or_default)
+                .unwrap_or_default();
+            let setting_malformed = settings.theme_malformed();
+            let setting = settings.theme;
+            // With no home folder (never on macOS), an empty system folder:
+            // the built-ins only.
+            let home = dirs::home_dir().unwrap_or_else(|| "/var/empty".into());
+            let dirs = ThemeDirs::for_home(&home);
+            // The themes are read off the UI thread; the window opens once they
+            // are, already in the user's theme. The watcher's baseline is taken
+            // first, so an edit made during the scan is picked up.
+            let scanned = cx.background_executor().spawn({
+                let dirs = dirs.clone();
+                async move {
+                    let baseline = fingerprint(&dirs);
+                    (baseline, scan(&dirs, &Catalog::default()))
+                }
             });
-        })
-        .detach();
-    });
+            cx.spawn(async move |cx| {
+                let (baseline, (catalog, errors)) = scanned.await;
+                cx.update(|cx| {
+                    let system = cx.window_appearance().into();
+                    theme::global::init(catalog, errors, setting, system, cx);
+                    if setting_malformed {
+                        theme::global::tell_setting_malformed(cx);
+                    }
+                    open_main_window(cx);
+                    theme::global::spawn_watcher(dirs, baseline, cx);
+                    cx.activate(true);
+                });
+            })
+            .detach();
+        });
 }
