@@ -677,7 +677,8 @@ impl Workspace {
     }
 
     /// ⌃`: from outside the Terminal panel, shows it and focuses its active
-    /// tab; from inside, focuses the centre (the shown overview).
+    /// tab; from inside, focuses the centre (the shown overview), restoring
+    /// a maximized bottom dock first (the centre isn't drawn while it is).
     pub(super) fn focus_terminal(
         &mut self,
         _: &FocusTerminal,
@@ -692,6 +693,9 @@ impl Workspace {
                 self.show_terminal(true, window, cx);
             }
             return;
+        }
+        if self.maximized() {
+            self.update_layout(|l| l.clear_maximized(), cx);
         }
         self.zone = Zone::Centre;
         let target = self.centre_target(cx);
@@ -1284,21 +1288,23 @@ impl Workspace {
         )
     }
 
-    /// The window's notice, small, in the centre's top-right corner.
+    /// The window's notice, small, in the top-right corner of the centre
+    /// (of the window while the bottom dock is maximized).
     pub(super) fn window_notice(&self) -> Option<gpui::AnyElement> {
-        self.notice_element(self.notice.clone()?)
+        self.notice_element("window-notice", self.notice.clone()?)
     }
 
     /// The active node's notice, in the Terminal panel body's top-right
     /// corner.
     pub(super) fn node_notice(&self) -> Option<gpui::AnyElement> {
         let node = self.active_key()?.node()?;
-        self.notice_element(self.nodes.get(node)?.notice.clone()?)
+        self.notice_element("node-notice", self.nodes.get(node)?.notice.clone()?)
     }
 
-    fn notice_element(&self, message: String) -> Option<gpui::AnyElement> {
+    fn notice_element(&self, selector: &'static str, message: String) -> Option<gpui::AnyElement> {
         Some(
             div()
+                .debug_selector(move || selector.into())
                 .absolute()
                 .top(px(8.))
                 .right(px(8.))

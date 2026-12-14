@@ -550,6 +550,9 @@ impl Workspace {
                     ws.sync_sidebar(cx);
                     ws.sync_terminal_shown(cx);
                     ws.ensure_selection(window, cx);
+                    // Whether the centre (and the bottom dock's maximize)
+                    // is drawn follows the servers too.
+                    ws.sync_overview_visibility(cx);
                     if ws.full_window() && ws.overlay.is_none() {
                         ws.overlay = Some(ws.add_server_view(window, cx));
                     }
@@ -573,7 +576,15 @@ impl Workspace {
             if ws.full_window() {
                 ws.overlay = Some(ws.add_server_view(window, cx));
             } else {
-                ws.focus_active(true, window, cx);
+                // No session: not the empty Terminal panel but Resources,
+                // else the centre.
+                ws.zone = Zone::Centre;
+                if ws.panel_shown(PanelId::Resources) {
+                    let handle = ws.sidebar.focus_handle(cx);
+                    window.focus(&handle, cx);
+                } else {
+                    ws.focus_active(true, window, cx);
+                }
             }
         } else {
             for origin in restored {
@@ -1551,7 +1562,10 @@ impl Render for Workspace {
         }
         // Maximized, the bottom dock is all there is: no centre.
         let centre = (!self.maximized()).then(|| self.centre(cx));
+        // The centre draws the window's notice; maximized, the window does.
+        let notice = self.maximized().then(|| self.window_notice()).flatten();
         root.child(self.frame(centre, window, cx))
+            .children(notice)
             .children(
                 self.overlay
                     .as_ref()

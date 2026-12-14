@@ -232,7 +232,8 @@ impl Workspace {
 
     /// Changes the layout with `change`; if that changed anything, the
     /// sidebar learns whether it is drawn, tmux is sized once if Terminal
-    /// was shown or moved, and the layout is saved.
+    /// was shown or moved, the shown overview polls only if the centre is
+    /// drawn, and the layout is saved.
     pub(super) fn update_layout(
         &mut self,
         change: impl FnOnce(&mut DockLayout),
@@ -246,6 +247,7 @@ impl Workspace {
             }
             self.sync_sidebar(cx);
             self.sync_terminal_shown(cx);
+            self.sync_overview_visibility(cx);
             self.save_layout(cx);
             cx.notify();
         }

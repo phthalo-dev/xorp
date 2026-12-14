@@ -367,7 +367,8 @@ mod workspace_tests {
                 })
                 .unwrap()
         };
-        assert!(!sidebar_focused(&mut vcx));
+        // Launch with no session: Resources has focus.
+        assert!(sidebar_focused(&mut vcx));
 
         vcx.simulate_keystrokes("cmd-0");
         assert!(sidebar_focused(&mut vcx));
@@ -648,6 +649,9 @@ mod workspace_tests {
                 })
                 .unwrap()
         };
+        // Launch with no session focuses Resources; ⌃` the empty panel.
+        assert!(!terminal_focused(&mut vcx));
+        vcx.simulate_keystrokes("ctrl-`");
         assert!(terminal_focused(&mut vcx), "the empty panel has focus");
 
         vcx.simulate_keystrokes("cmd-j");
@@ -3549,5 +3553,166 @@ mod workspace_tests {
             assert_eq!(n.client_size(), size);
             assert!(n.size_calls.is_empty(), "nothing sent");
         });
+    }
+
+    /// ⌃` from Terminal while the bottom dock is maximized: the centre
+    /// isn't drawn, so the dock is restored first, then the overview
+    /// takes focus.
+    #[test]
+    fn ctrl_backtick_while_maximized() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_guests(&env, "s1", &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        select(&env, guest_key(101), &mut vcx);
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        tmux.settle(&mut vcx);
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.maximized()));
+        assert!(pane_focused(&env, &mut vcx));
+
+        vcx.simulate_keystrokes("ctrl-`");
+        tmux.settle(&mut vcx);
+        assert!(!env.ws.read_with(&vcx, |ws, _| ws.maximized()));
+        assert!(!saved_layout(&env).bottom_maximized);
+        assert!(vcx.debug_bounds("centre").is_some(), "centre drawn");
+        let guest = view(&env, 101, &mut vcx);
+        assert!(overview_focused(
+            &env,
+            |cx| guest.focus_handle(cx),
+            &mut vcx
+        ));
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.zone), Zone::Centre);
+    }
+
+    /// While the bottom dock is maximized the centre isn't drawn, so the
+    /// shown overview doesn't poll; restored, it does again.
+    #[test]
+    fn maximized_overview_does_not_poll() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_guests(&env, "s1", &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        select(&env, guest_key(101), &mut vcx);
+        let guest = data(&env, 101, &mut vcx);
+        assert!(guest.read_with(&vcx, |d, _| d.visible));
+
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        tmux.settle(&mut vcx);
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.maximized()));
+        assert!(!guest.read_with(&vcx, |d, _| d.visible), "hidden: no polls");
+
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        tmux.settle(&mut vcx);
+        assert!(!env.ws.read_with(&vcx, |ws, _| ws.maximized()));
+        assert!(guest.read_with(&vcx, |d, _| d.visible));
+    }
+
+    /// A launch into a saved maximize starts with no overview polling.
+    #[test]
+    fn maximized_launch_does_not_poll() {
+        let mut settings = with_lab(&[]);
+        settings.layout.bottom_maximized = true;
+        settings.layout.selection = Some(guest_key(101));
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        set_guests(&env, "s1", &mut cx);
+        assert_eq!(shown(&env, &mut cx), Some(guest_key(101)));
+        assert!(env.ws.read_with(&cx, |ws, _| ws.maximized()));
+        assert!(!data(&env, 101, &mut cx).read_with(&cx, |d, _| d.visible));
+    }
+
+    /// A window notice (a finished task's, say) is drawn while the bottom
+    /// dock is maximized, not only in the centre.
+    #[test]
+    fn notice_drawn_while_maximized() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        env.ws.update(&mut vcx, |ws, cx| {
+            ws.show_window_notice("Start of web: done".into(), cx)
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("window-notice").is_some(), "drawn");
+
+        vcx.simulate_keystrokes("cmd-shift-escape");
+        tmux.settle(&mut vcx);
+        assert!(vcx.debug_bounds("centre").is_none());
+        assert!(
+            vcx.debug_bounds("window-notice").is_some(),
+            "still drawn, maximized"
+        );
+        env.ws.update(&mut vcx, |ws, cx| {
+            ws.show_window_notice("Stop of web: done".into(), cx)
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("window-notice").is_some(), "a new one too");
+    }
+
+    /// First launch with a server and no saved sessions: focus starts in
+    /// Resources, not the empty Terminal panel.
+    #[test]
+    fn first_launch_focuses_resources() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        assert!(sidebar_has_focus(&env, &mut vcx));
+    }
+
+    /// ... or, with Resources not drawn, the centre.
+    #[test]
+    fn first_launch_without_resources_focuses_the_centre() {
+        let mut settings = with_lab(&[]);
+        settings.layout.left.visible = false;
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let centre = env.ws.read_with(&vcx, |ws, _| ws.centre_focus.clone());
+        assert!(overview_focused(&env, |_| centre.clone(), &mut vcx));
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.zone), Zone::Centre);
+    }
+
+    /// A maximize flag with nothing drawn in the bottom dock (Terminal on
+    /// the left, no server for Resources or Tasks) is stale: ⌘J clears it
+    /// (and saves) though the empty dock itself ignores the key.
+    #[test]
+    fn toggle_dock_drops_stale_maximize() {
+        let mut settings = Settings::default();
+        settings.layout.left = crate::settings::DockSettings {
+            panels: vec![PanelId::Terminal],
+            active: Some(PanelId::Terminal),
+            size: None,
+            visible: true,
+        };
+        settings.layout.bottom = crate::settings::DockSettings {
+            panels: vec![PanelId::Resources, PanelId::Tasks],
+            active: Some(PanelId::Resources),
+            size: None,
+            visible: true,
+        };
+        settings.layout.bottom_maximized = true;
+        let mut cx = TestAppContext::single();
+        let env = open(settings, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        // A session (so not the full-window form), opened without showing.
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                let node = cx.new(|_| NodeSession::waiting(tree_origin("pve1"), String::new()));
+                ws.push_node(node, false, window, cx);
+            })
+            .unwrap();
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.layout.bottom_maximized(), "the flag as saved");
+            assert!(!ws.maximized(), "nothing to draw: stale");
+        });
+
+        vcx.simulate_keystrokes("cmd-j");
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(!ws.layout.bottom_maximized(), "cleared");
+            assert!(ws.layout.dock(DockSide::Bottom).visible, "not toggled");
+        });
+        assert!(!saved_layout(&env).bottom_maximized);
     }
 }

@@ -239,11 +239,14 @@ impl Workspace {
     }
 
     /// Shows the shown overview's data (polling) and hides every other
-    /// one's; none while the window is hidden.
+    /// one's; none while the window is hidden or the centre isn't drawn
+    /// (the bottom dock maximized, no server).
     pub(super) fn sync_overview_visibility(&mut self, cx: &mut Context<Self>) {
         let shown = self.overviews.shown().cloned();
+        // Maximized, the bottom dock is drawn in the centre's place.
+        let drawn = self.window_visible && !self.maximized() && self.has_servers;
         for (key, overview) in &self.overviews.cache {
-            let visible = self.window_visible && shown.as_ref() == Some(key);
+            let visible = drawn && shown.as_ref() == Some(key);
             overview.set_visible(visible, cx);
         }
     }
