@@ -4,3 +4,6 @@
 #[allow(dead_code)]
 pub mod chart;
 pub mod series;
+// Used by the node tab in a later task.
+#[allow(dead_code)]
+pub mod usage;
