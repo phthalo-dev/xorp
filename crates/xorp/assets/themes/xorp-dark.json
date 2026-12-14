@@ -9,7 +9,7 @@
       "style": {
         "background": "#282c34",
         "surface.background": "#282c34",
-        "panel.background": "#282c34",
+        "panel.background": "#363a45",
         "tab_bar.background": "#363a45",
         "tab.inactive_background": "#363a45",
         "status_bar.background": "#282c34",

@@ -402,7 +402,7 @@ impl Render for TasksPanel {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(c.tab_bar_background)
+            .bg(c.panel_background)
             .text_color(c.text)
             .child(list)
     }

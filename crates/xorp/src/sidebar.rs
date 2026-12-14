@@ -719,7 +719,7 @@ impl Render for Sidebar {
             .flex()
             .flex_col()
             .pt(px(4.))
-            .bg(c.tab_bar_background)
+            .bg(c.panel_background)
             .text_color(c.text)
             .children(filter)
             .child(body)
