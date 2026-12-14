@@ -1479,30 +1479,71 @@ mod workspace_tests {
         vcx.update(|window, cx| window.draw(cx).clear(cx));
     }
 
-    /// A storage group row shows the placeholder: its name, then
-    /// "Overview coming soon".
+    /// Storage group `node`'s page of server s1.
+    fn group_key() -> RowKey {
+        RowKey::StorageGroup {
+            server: "s1".into(),
+            node: "pve1".into(),
+        }
+    }
+
+    /// A storage group row lists the node's pools (not a guest's page, not
+    /// the node's charts), and clicking one selects it and shows its pool
+    /// page.
     #[test]
-    fn storage_group_row_shows_placeholder() {
+    fn storage_group_row_lists_pools_and_opens_one() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab_with(&env, vec![storage_at("local", 40)], &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let found = env
+            .window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.select_row(&group_key(), window, cx)
+            })
+            .unwrap();
+        assert!(found, "the tree has the row");
+        vcx.run_until_parked();
+        assert_eq!(shown(&env, &mut vcx), Some(group_key()));
+        assert!(env.ws.read_with(&vcx, |ws, _| matches!(
+            ws.overviews.cache.get(&group_key()),
+            Some(Overview::StorageGroup(_))
+        )));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(vcx.debug_bounds("storage-group-header").is_some());
+        assert!(vcx.debug_bounds("node-chart:CPU").is_none());
+        let bounds = vcx
+            .debug_bounds("pool-row:local")
+            .expect("the pool is listed");
+        vcx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(sidebar_selected(&env, &mut vcx), Some(storage_key("local")));
+        assert_eq!(shown(&env, &mut vcx), Some(storage_key("local")));
+        assert!(env.ws.read_with(&vcx, |ws, _| matches!(
+            ws.overviews.cache.get(&storage_key("local")),
+            Some(Overview::Storage(_))
+        )));
+    }
+
+    /// A pool row that doesn't exist (any more) does nothing when clicked.
+    #[test]
+    fn storage_group_click_on_missing_pool_does_nothing() {
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
         set_lab(&env, &mut cx);
-        let pool = RowKey::StorageGroup {
-            server: "s1".into(),
-            node: "pve1".into(),
-        };
-        let text = env
-            .ws
-            .read_with(&cx, |ws, cx| ws.placeholder_text(&pool, cx));
-        assert!(text.1.contains("Overview coming soon"), "{text:?}");
-        select(&env, pool.clone(), &mut cx);
-        assert_eq!(shown(&env, &mut cx), Some(pool));
-        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
-        vcx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(vcx.debug_bounds("overview-placeholder").is_some());
-        assert!(
-            env.ws
-                .read_with(&vcx, |ws, _| ws.overviews.guest("s1", 101).is_none())
-        );
+        select(&env, group_key(), &mut cx);
+        let view = env.ws.read_with(&cx, |ws, _| {
+            ws.overviews
+                .groups()
+                .next()
+                .map(|d| d.view.clone())
+                .expect("the group page is cached")
+        });
+        view.update(&mut cx, |_, cx| {
+            cx.emit(StorageGroupEvent::Open(storage_key("gone")))
+        });
+        cx.run_until_parked();
+        assert_eq!(shown(&env, &mut cx), Some(group_key()));
     }
 
     /// Server s1's health page: its data and its view.
@@ -1595,7 +1636,6 @@ mod workspace_tests {
         assert!(vcx.debug_bounds("pool-header").is_some());
         assert!(vcx.debug_bounds("node-chart:local").is_some());
         assert!(vcx.debug_bounds("node-chart:CPU").is_none());
-        assert!(vcx.debug_bounds("overview-placeholder").is_none());
     }
 
     /// A pool page's range survives selecting another row and coming back,
@@ -1639,7 +1679,7 @@ mod workspace_tests {
     }
 
     /// A server row (and, at launch, the first server, selected for the
-    /// user) shows its health page, not the placeholder.
+    /// user) shows its health page.
     #[test]
     fn server_row_shows_health_page() {
         let mut cx = TestAppContext::single();
@@ -1655,7 +1695,6 @@ mod workspace_tests {
         assert!(data.read_with(&cx, |d, _| d.visible), "shown: it polls");
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
         vcx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(vcx.debug_bounds("overview-placeholder").is_none());
         assert!(vcx.debug_bounds("health-header").is_some());
         assert!(vcx.debug_bounds("health-node:pve1").is_some());
     }

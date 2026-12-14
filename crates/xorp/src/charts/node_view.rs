@@ -68,7 +68,7 @@ fn range_key(tf: Timeframe) -> &'static str {
     }
 }
 
-fn bytes(v: f64) -> String {
+pub(crate) fn bytes(v: f64) -> String {
     format_value(v, Unit::Bytes)
 }
 

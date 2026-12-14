@@ -42,8 +42,8 @@
 //! Resources: a click or an arrow shows it at once, focus staying in
 //! Resources. A guest row shows its detail view ([`GuestDetail`]), a node
 //! row its node page ([`NodeDetail`]), a server row its cluster health
-//! ([`ServerHealth`]), a storage row a placeholder ("Overview coming
-//! soon"). Overviews are made on first
+//! ([`ServerHealth`]), a storage pool row the node page in pool mode, a node's
+//! Storage folder its pools ([`StorageGroup`]). Overviews are made on first
 //! selection and cached while the app runs, so a guest's section and
 //! unsaved Config edits, and a node's chart range, survive selecting
 //! another row (nothing is sent). A removed server's overviews are
@@ -177,6 +177,7 @@ use crate::session::SshEnv;
 use crate::settings::{self, ServerConfig};
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::ssh_address_form::{SshAddressEvent, SshAddressForm};
+use crate::storage_group::{StorageGroup, StorageGroupEvent};
 use crate::tab_bar::{
     NodeTabs, TAB_BAR_HEIGHT, TabKey, TabView, render_tab_bar, retarget, select_tab, step_tab,
     tab_order, without_node,
@@ -533,7 +534,7 @@ impl Workspace {
                 ws.focus_active(true, window, cx);
             }),
             // Likewise a bare spot of the centre, while the shown overview
-            // has a focus of its own (a placeholder's is the centre's).
+            // has a focus of its own (the centre's own is the no-server page's).
             cx.on_focus(&centre_focus, window, |ws, window, cx| {
                 ws.zone = Zone::Centre;
                 if ws.centre_target(cx) != ws.centre_focus {

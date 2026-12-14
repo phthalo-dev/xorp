@@ -12,17 +12,14 @@
 //!
 //! A guest row shows the M4 detail view, a node row the M5 node page, a
 //! server row its cluster health, a storage pool row the node page in pool
-//! mode, and a storage branch row a placeholder: its name, then "Overview
-//! coming soon". With no server configured but a session open, the centre
+//! mode, and a node's storage folder row the pools on that node. With no server configured but a session open, the centre
 //! offers Add server… instead.
 
-use super::details::{DetailEntry, NodeDetailEntry, ServerHealthEntry};
+use super::details::{DetailEntry, NodeDetailEntry, ServerHealthEntry, StorageGroupEntry};
 use super::*;
 use crate::pane_tree::PaneTree;
 use crate::sidebar::find_row_in;
 
-/// The placeholder's line under the row's name.
-pub(super) const PLACEHOLDER_TEXT: &str = "Overview coming soon";
 /// How long the selection must stay put before it is saved: holding an
 /// arrow key writes the settings file once, not once per row.
 pub(super) const SELECTION_SAVE_DELAY: Duration = Duration::from_millis(500);
@@ -36,18 +33,18 @@ pub(super) enum Overview {
     Server(ServerHealthEntry),
     /// A storage pool: the node page in pool mode.
     Storage(NodeDetailEntry),
-    /// A storage branch row (M7 fills it in).
-    Placeholder(RowKey),
+    /// A node's storage folder: its pools.
+    StorageGroup(StorageGroupEntry),
 }
 
 impl Overview {
-    /// Its view's focus; `None` for a placeholder (the centre's own).
-    fn focus_handle(&self, cx: &App) -> Option<FocusHandle> {
+    /// Its view's focus.
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
         match self {
-            Overview::Guest(d) => Some(d.view.focus_handle(cx)),
-            Overview::Node(d) | Overview::Storage(d) => Some(d.view.focus_handle(cx)),
-            Overview::Server(d) => Some(d.view.focus_handle(cx)),
-            Overview::Placeholder(_) => None,
+            Overview::Guest(d) => d.view.focus_handle(cx),
+            Overview::Node(d) | Overview::Storage(d) => d.view.focus_handle(cx),
+            Overview::Server(d) => d.view.focus_handle(cx),
+            Overview::StorageGroup(d) => d.view.focus_handle(cx),
         }
     }
 
@@ -59,7 +56,8 @@ impl Overview {
                 d.data.update(cx, |d, cx| d.set_visible(visible, cx))
             }
             Overview::Server(d) => d.data.update(cx, |d, cx| d.set_visible(visible, cx)),
-            Overview::Placeholder(_) => {}
+            // Built from the server's resources: nothing to poll.
+            Overview::StorageGroup(_) => {}
         }
     }
 }
@@ -108,6 +106,13 @@ impl Overviews {
     pub(super) fn servers(&self) -> impl Iterator<Item = &ServerHealthEntry> {
         self.cache.values().filter_map(|o| match o {
             Overview::Server(d) => Some(d),
+            _ => None,
+        })
+    }
+
+    pub(super) fn groups(&self) -> impl Iterator<Item = &StorageGroupEntry> {
+        self.cache.values().filter_map(|o| match o {
+            Overview::StorageGroup(d) => Some(d),
             _ => None,
         })
     }
@@ -214,7 +219,9 @@ impl Workspace {
                     window,
                     cx,
                 )),
-                _ => Overview::Placeholder(key.clone()),
+                RowKey::StorageGroup { server, node } => Overview::StorageGroup(
+                    self.new_storage_group_overview(server.clone(), node.clone(), window, cx),
+                ),
             };
             self.overviews.cache.insert(key.clone(), overview);
         }
@@ -442,12 +449,6 @@ impl Workspace {
         }
     }
 
-    /// The placeholder's two lines: the row's name and
-    /// [`PLACEHOLDER_TEXT`].
-    pub(super) fn placeholder_text(&self, key: &RowKey, cx: &App) -> (String, &'static str) {
-        (self.overview_label(key, cx), PLACEHOLDER_TEXT)
-    }
-
     /// The window's title: the tab or overview of the place focus goes
     /// to, else the other's, else the app's name.
     pub(super) fn title(&self, cx: &App) -> String {
@@ -469,17 +470,17 @@ impl Workspace {
     }
 
     /// The centre's focus target: the shown overview's own focus, else the
-    /// centre itself (a placeholder, the no-server page).
+    /// centre itself (the no-server page).
     pub(super) fn centre_target(&self, cx: &App) -> FocusHandle {
         self.overviews
             .shown()
             .and_then(|key| self.overviews.cache.get(key))
-            .and_then(|o| o.focus_handle(cx))
+            .map(|o| o.focus_handle(cx))
             .unwrap_or_else(|| self.centre_focus.clone())
     }
 
     /// The centre: the shown overview (cached like a pane: redrawn when its
-    /// view notifies), a placeholder, or with no server the Add server…
+    /// view notifies), or with no server the Add server…
     /// page; with the window's notice.
     pub(super) fn centre(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let body = if !self.has_servers {
@@ -505,7 +506,11 @@ impl Workspace {
                     .clone()
                     .cached(StyleRefinement::default().size_full())
                     .into_any_element(),
-                Some(Overview::Placeholder(key)) => self.placeholder_page(key, cx),
+                Some(Overview::StorageGroup(d)) => d
+                    .view
+                    .clone()
+                    .cached(StyleRefinement::default().size_full())
+                    .into_any_element(),
                 None => div().size_full().into_any_element(),
             }
         };
@@ -526,29 +531,6 @@ impl Workspace {
                     .child(body),
             )
             .children(self.window_notice())
-            .into_any_element()
-    }
-
-    /// A storage row's page until its M7 page: its name, and a line saying
-    /// the overview comes later.
-    fn placeholder_page(&self, key: &RowKey, cx: &App) -> gpui::AnyElement {
-        let (name, line) = self.placeholder_text(key, cx);
-        div()
-            .debug_selector(|| "overview-placeholder".into())
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(6.))
-            .child(
-                div()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(self.theme.foreground)
-                    .child(name),
-            )
-            .child(div().text_color(self.theme.ansi[8]).child(line))
             .into_any_element()
     }
 

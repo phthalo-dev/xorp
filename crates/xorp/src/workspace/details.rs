@@ -36,6 +36,14 @@ pub(super) struct ServerHealthEntry {
     pub(super) _events: Subscription,
 }
 
+/// A node's storage folder page: its pools.
+pub(super) struct StorageGroupEntry {
+    pub(super) server: String,
+    pub(super) view: Entity<StorageGroup>,
+    /// A pool row clicked.
+    pub(super) _events: Subscription,
+}
+
 impl Workspace {
     /// Guest `vmid`'s overview, hidden (the visibility sync shows it). Its
     /// kind and node come from the server's resources if known; otherwise
@@ -136,6 +144,49 @@ impl Workspace {
             data,
             view,
             _events: events,
+        }
+    }
+
+    /// Node `node`'s storage folder page.
+    pub(super) fn new_storage_group_overview(
+        &mut self,
+        server: String,
+        node: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> StorageGroupEntry {
+        let servers = self.servers.clone();
+        let view = cx.new(|cx| StorageGroup::new(servers, server.clone(), node, cx));
+        let events = cx.subscribe_in(&view, window, Self::on_storage_group_event);
+        StorageGroupEntry {
+            server,
+            view,
+            _events: events,
+        }
+    }
+
+    /// A pool row clicked on a storage folder page: its row is selected, if
+    /// it exists; otherwise nothing.
+    pub(super) fn on_storage_group_event(
+        &mut self,
+        view: &Entity<StorageGroup>,
+        event: &StorageGroupEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server) = self
+            .overviews
+            .groups()
+            .find(|d| d.view == *view)
+            .map(|d| d.server.clone())
+        else {
+            return;
+        };
+        match event {
+            StorageGroupEvent::Open(key) if key.server() == server => {
+                self.select_existing(key.clone(), window, cx)
+            }
+            StorageGroupEvent::Open(_) => {}
         }
     }
 

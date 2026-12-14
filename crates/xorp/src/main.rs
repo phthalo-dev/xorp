@@ -22,6 +22,7 @@ pub mod session;
 pub mod settings;
 pub mod sidebar;
 pub mod ssh_address_form;
+pub mod storage_group;
 pub mod tab_bar;
 pub mod tasks;
 pub mod tasks_panel;
