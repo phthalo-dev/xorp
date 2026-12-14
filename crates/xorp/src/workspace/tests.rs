@@ -495,7 +495,7 @@ mod workspace_tests {
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
         env.window
             .update(&mut vcx, |ws, window, cx| {
-                ws.open_panel_menu(PanelId::Tasks, point(px(400.), px(400.)), window, cx)
+                ws.open_panel_menu(PanelId::Tasks, px(400.), window, cx)
             })
             .unwrap();
         vcx.run_until_parked();
@@ -540,7 +540,7 @@ mod workspace_tests {
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
         env.window
             .update(&mut vcx, |ws, window, cx| {
-                ws.open_panel_menu(PanelId::Tasks, point(px(400.), px(400.)), window, cx)
+                ws.open_panel_menu(PanelId::Tasks, px(400.), window, cx)
             })
             .unwrap();
         vcx.run_until_parked();
@@ -553,7 +553,7 @@ mod workspace_tests {
         });
     }
 
-    /// Clicking another panel's tab in the same dock shows it and gives it
+    /// Activating another panel in the same dock shows it and gives it
     /// focus.
     #[test]
     fn tab_click_focuses_the_shown_panel() {
@@ -619,17 +619,20 @@ mod workspace_tests {
         std::fs::write(&env.path, bytes).unwrap();
     }
 
-    /// The Tasks tab counts the tasks Xorp started that still run, not
+    /// The Tasks badge counts the tasks Xorp started that still run, not
     /// the cluster's others.
     #[test]
-    fn tasks_tab_shows_running_count() {
+    fn tasks_badge_counts_only_xorp_tasks() {
         let mut cx = TestAppContext::single();
         let env = open(with_lab(&[]), &mut cx);
-        let label = |cx: &mut TestAppContext| {
+        let count = |cx: &mut TestAppContext| {
             env.ws
-                .read_with(cx, |ws, cx| ws.panel_label(PanelId::Tasks, cx))
+                .read_with(cx, |ws, cx| ws.tasks_panel.read(cx).running_count())
         };
-        assert_eq!(label(&mut cx), "Tasks");
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        assert_eq!(count(&mut cx), 0);
+        assert!(vcx.debug_bounds("status-tasks-badge").is_none());
 
         let upid = |n: u32| {
             Upid(format!(
@@ -665,12 +668,9 @@ mod workspace_tests {
             );
         });
         cx.run_until_parked();
-        assert_eq!(label(&mut cx), "Tasks 2");
-        assert_eq!(
-            env.ws
-                .read_with(&cx, |ws, cx| ws.panel_label(PanelId::Resources, cx)),
-            "Resources"
-        );
+        assert_eq!(count(&mut cx), 2, "the vzdump is not Xorp's");
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("status-tasks-badge").is_some());
     }
 
     /// ⌘J hides and shows the bottom dock (Terminal, its active panel),
@@ -868,7 +868,7 @@ mod workspace_tests {
 
         env.window
             .update(&mut vcx, |ws, window, cx| {
-                ws.open_panel_menu(PanelId::Tasks, point(px(400.), px(400.)), window, cx)
+                ws.open_panel_menu(PanelId::Tasks, px(400.), window, cx)
             })
             .unwrap();
         vcx.run_until_parked();
@@ -892,7 +892,7 @@ mod workspace_tests {
 
         env.window
             .update(&mut vcx, |ws, window, cx| {
-                ws.open_panel_menu(PanelId::Terminal, point(px(400.), px(400.)), window, cx)
+                ws.open_panel_menu(PanelId::Terminal, px(400.), window, cx)
             })
             .unwrap();
         vcx.run_until_parked();
@@ -3987,6 +3987,43 @@ mod workspace_tests {
         );
     }
 
+    /// A dock has no header: the Terminal strip is the bottom dock's first
+    /// row, just under its 1 px top border.
+    #[test]
+    fn docks_have_no_header() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        let dock = vcx.debug_bounds("dock-bottom").expect("dock drawn");
+        let strip = vcx.debug_bounds("terminal-strip").expect("strip drawn");
+        assert_eq!(strip.top(), dock.top() + px(1.), "{strip:?} in {dock:?}");
+    }
+
+    /// The Terminal strip, its background and its bottom line run the
+    /// dock's full width, under `+` and `⌄` too; the buttons are 22 px
+    /// squares centred in the 30 px row, above its 1 px line.
+    #[test]
+    fn terminal_strip_spans_dock_width() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        let dock = vcx.debug_bounds("dock-bottom").expect("dock drawn");
+        let strip = vcx.debug_bounds("terminal-strip").expect("strip drawn");
+        assert_eq!(strip.left(), dock.left());
+        assert_eq!(strip.size.width, dock.size.width);
+        assert_eq!(f32::from(strip.size.height), TAB_BAR_HEIGHT);
+        let row_centre = strip.top() + (strip.size.height - px(1.)) / 2.;
+        for id in ["terminal-plus", "terminal-sessions"] {
+            let b = vcx.debug_bounds(id).expect("button drawn");
+            assert_eq!(f32::from(b.size.width), 22., "{id}");
+            assert_eq!(f32::from(b.size.height), 22., "{id}");
+            assert_eq!(b.center().y, row_centre, "{id} centred");
+            assert!(b.right() <= strip.right(), "{id}");
+        }
+    }
+
     /// Dragging the bottom dock's edge across several cells sizes tmux
     /// once, on release, at the final size.
     #[test]
@@ -4057,7 +4094,7 @@ mod workspace_tests {
 
         env.window
             .update(&mut vcx, |ws, window, cx| {
-                ws.open_panel_menu(PanelId::Tasks, point(px(400.), px(400.)), window, cx)
+                ws.open_panel_menu(PanelId::Tasks, px(400.), window, cx)
             })
             .unwrap();
         vcx.run_until_parked();
@@ -4727,7 +4764,7 @@ mod workspace_tests {
         let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
         env.window
             .update(&mut vcx, |ws, window, cx| {
-                ws.open_panel_menu(PanelId::Tasks, point(px(400.), px(400.)), window, cx)
+                ws.open_panel_menu(PanelId::Tasks, px(400.), window, cx)
             })
             .unwrap();
         vcx.run_until_parked();
@@ -4840,7 +4877,7 @@ mod workspace_tests {
         // Nothing while a modal is open.
         env.window
             .update(&mut vcx, |ws, window, cx| {
-                ws.open_panel_menu(PanelId::Tasks, point(px(400.), px(400.)), window, cx)
+                ws.open_panel_menu(PanelId::Tasks, px(400.), window, cx)
             })
             .unwrap();
         click(&mut vcx, PanelId::Resources);

@@ -186,7 +186,9 @@ pub struct TabView {
 
 /// A row of tabs, subtle in the Zed manner: the active tab on the theme's
 /// active-tab background, the others muted on the tab bar, no heavy
-/// borders. `on_select` gets the clicked tab's index.
+/// borders. It fills its row's height; the row's container draws the
+/// bottom line, so it runs under whatever sits beside the tabs. `on_select`
+/// gets the clicked tab's index.
 pub fn render_tab_bar(
     tabs: Vec<TabView>,
     colors: &ThemeColors,
@@ -196,14 +198,12 @@ pub fn render_tab_bar(
     div()
         .id("tab-bar")
         .flex_none()
-        .h(px(TAB_BAR_HEIGHT))
+        .h_full()
         .w_full()
         .flex()
         .items_end()
         .overflow_x_scroll()
         .bg(colors.tab_bar_background)
-        .border_b_1()
-        .border_color(colors.border_variant)
         .text_size(px(12.5))
         .children(tabs.into_iter().enumerate().map(|(i, tab)| {
             let on_select = on_select.clone();

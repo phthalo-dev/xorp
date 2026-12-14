@@ -17,8 +17,8 @@ use crate::icons::{Icon, icon};
 use crate::sidebar::Tooltip;
 use crate::theme::ActiveThemeExt;
 
-/// An icon button's side.
-const BUTTON: f32 = 22.;
+/// An icon button's side (the Terminal strip's buttons too).
+pub(super) const BUTTON: f32 = 22.;
 
 /// The panels whose icons go on the bar's left and right: the left dock's,
 /// then the right dock's followed by the bottom dock's, each in its dock's
@@ -143,7 +143,7 @@ impl Workspace {
                 MouseButton::Right,
                 cx.listener(move |ws, e: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
-                    ws.open_panel_menu(panel, e.position, window, cx);
+                    ws.open_panel_menu(panel, e.position.x, window, cx);
                 }),
             );
         let running = match panel {

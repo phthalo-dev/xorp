@@ -1,13 +1,13 @@
 use super::*;
 use gpui::EventEmitter;
 
+use super::status_bar;
+use crate::icons::{Icon, icon};
 use crate::keymap::{MenuClose, SESSION_MENU_CONTEXT};
 
 /// The session menu's last item.
 pub(super) const CONNECT_VIA_SSH: &str = "Connect via SSH…";
 const SESSION_MENU_WIDTH: f32 = 220.;
-/// The Terminal panel's `+` and `⌄` buttons' width.
-const STRIP_BUTTON_WIDTH: f32 = 28.;
 /// The empty Terminal panel's text.
 const NO_SESSION_TEXT: &str = "No shell open. + connects via SSH.";
 
@@ -1457,38 +1457,46 @@ impl Workspace {
                 }
             });
         });
-        let strip_button = |id: &'static str, label: &'static str| {
+        // The status bar's icon-button style.
+        let strip_button = |id: &'static str, glyph: Icon| {
             div()
                 .id(id)
+                .debug_selector(move || id.into())
                 .flex_none()
-                .h_full()
-                .w(px(STRIP_BUTTON_WIDTH))
+                .size(px(status_bar::BUTTON))
                 .flex()
                 .items_center()
                 .justify_center()
+                .rounded(px(4.))
                 .cursor_pointer()
-                .text_color(c.text_muted)
-                .hover(|s| s.text_color(c.text))
-                .child(label)
+                .hover(|s| s.bg(c.ghost_element_hover))
+                .child(icon(glyph, c.icon_muted))
         };
-        let plus = strip_button("terminal-plus", "+")
+        let plus = strip_button("terminal-plus", Icon::Plus)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|ws, _, window, cx| ws.plus(window, cx)));
-        let more = strip_button("terminal-sessions", "⌄").on_mouse_down(
+        let more = strip_button("terminal-sessions", Icon::ChevronDown).on_mouse_down(
             MouseButton::Left,
             cx.listener(|ws, e: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
                 ws.open_session_menu(e.position, window, cx);
             }),
         );
+        // The row's background and its one line run the full width, under
+        // the buttons too.
         let strip = div()
             .debug_selector(|| "terminal-strip".into())
             .flex_none()
             .h(px(TAB_BAR_HEIGHT))
             .w_full()
             .flex()
+            .items_center()
+            .gap(px(2.))
+            .pr(px(4.))
             .bg(c.tab_bar_background)
-            .child(div().flex_1().min_w_0().child(tab_bar))
+            .border_b_1()
+            .border_color(c.border_variant)
+            .child(div().flex_1().min_w_0().h_full().child(tab_bar))
             .child(plus)
             .child(more);
 

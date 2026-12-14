@@ -1,6 +1,7 @@
-//! The docks around the centre: each dock's header (its panels' tabs and
-//! the ⋯ button), its shown panel's body, the resize handles on the docks'
-//! inner edges and the panel menu (Dock left / Dock right / Dock bottom).
+//! The docks around the centre: each dock's shown panel's body (no header:
+//! the status bar switches panels), the resize handles on the docks' inner
+//! edges and the panel menu (Dock left / Dock right / Dock bottom), opened
+//! from the status bar.
 //!
 //! The model is [`DockLayout`]; every change to it goes through
 //! [`Workspace::update_layout`], which saves it, and a resize saves only
@@ -14,10 +15,9 @@
 
 use gpui::{
     Anchor, AnyElement, App, AppContext, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
-    StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Window, canvas, div, point,
-    prelude::FluentBuilder, px,
+    FocusHandle, Focusable, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, StatefulInteractiveElement,
+    StyleRefinement, Styled, Subscription, Window, canvas, div, point, prelude::FluentBuilder, px,
 };
 
 use super::title_bar::STATUS_BAR_HEIGHT;
@@ -27,8 +27,6 @@ use crate::keymap::{DockBottom, DockLeft, DockRight, MenuClose, PANEL_MENU_CONTE
 use crate::settings;
 use crate::theme::ActiveThemeExt;
 
-/// A dock header's height.
-const HEADER_HEIGHT: f32 = 26.;
 /// A resize handle's thickness, straddling the dock's inner edge.
 const HANDLE: f32 = 6.;
 const MENU_WIDTH: f32 = 160.;
@@ -161,14 +159,13 @@ impl Render for PanelMenu {
     }
 }
 
-/// The open panel menu, for `panel`, anchored at `anchor` (window
-/// coordinates); focus goes back to `return_focus` when it closes.
+/// The open panel menu, for `panel`; its bottom-left corner sits at
+/// `anchor` (window coordinates, on the status bar's top). Focus goes back
+/// to `return_focus` when it closes.
 pub(super) struct PanelMenuState {
     pub(super) view: Entity<PanelMenu>,
     pub(super) panel: PanelId,
     anchor: Point<Pixels>,
-    /// Anchored on the status bar: the menu opens upward from it.
-    opens_up: bool,
     pub(super) return_focus: Option<FocusHandle>,
     _events: Subscription,
 }
@@ -219,19 +216,6 @@ impl Workspace {
 
     pub(super) fn panel_shown(&self, panel: PanelId) -> bool {
         self.shown_panel(self.layout.dock_of(panel)) == Some(panel)
-    }
-
-    /// A panel's tab label: Tasks counts the tasks Xorp started that still
-    /// run.
-    pub(super) fn panel_label(&self, panel: PanelId, cx: &App) -> String {
-        match panel {
-            PanelId::Resources => "Resources".into(),
-            PanelId::Terminal => "Terminal".into(),
-            PanelId::Tasks => match self.tasks_panel.read(cx).running_count() {
-                0 => "Tasks".into(),
-                n => format!("Tasks {n}"),
-            },
-        }
     }
 
     /// Changes the layout with `change`; if that changed anything, the
@@ -372,7 +356,7 @@ impl Workspace {
         self.update_layout(|l| l.move_panel(panel, side), cx);
     }
 
-    /// A click on `panel`'s tab: it becomes its dock's shown panel, and
+    /// `panel` becomes its dock's shown panel (a status-bar click), and
     /// takes focus (the panel it replaces is no longer drawn): Terminal's
     /// active tab for Terminal.
     pub(super) fn activate_panel(
@@ -394,11 +378,13 @@ impl Workspace {
 
     // ---- the panel menu ----
 
-    /// The panel's menu at `anchor`, focused. Not over another modal.
+    /// The panel's menu, focused, opening upward from the status bar's
+    /// top at `x` (its only caller is a status-bar icon). Not over another
+    /// modal.
     pub(super) fn open_panel_menu(
         &mut self,
         panel: PanelId,
-        anchor: Point<Pixels>,
+        x: Pixels,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -410,19 +396,12 @@ impl Workspace {
         let events = cx.subscribe_in(&view, window, Self::on_panel_menu_event);
         let return_focus = window.focused(cx);
         window.focus(&view.focus_handle(cx), cx);
-        // A press on the status bar: the menu opens upward from its top.
         let status_top = px(f32::from(window.viewport_size().height) - STATUS_BAR_HEIGHT);
-        let opens_up = anchor.y >= status_top;
-        let anchor = if opens_up {
-            point(anchor.x, status_top)
-        } else {
-            anchor
-        };
+        let anchor = point(x, status_top);
         self.panel_menu = Some(PanelMenuState {
             view,
             panel,
             anchor,
-            opens_up,
             return_focus,
             _events: events,
         });
@@ -443,7 +422,7 @@ impl Workspace {
         if let PanelMenuEvent::Move(side) = event {
             self.move_panel(panel, *side, cx);
             // The focus given back may be in a panel the move hid (one
-            // now behind the moved panel's tab).
+            // now behind the moved panel).
             if let Some(focused) = self.focused_panel(window, cx)
                 && !self.panel_shown(focused)
             {
@@ -499,7 +478,7 @@ impl Workspace {
                 .child(
                     gpui::anchored()
                         .position(menu.anchor)
-                        .when(menu.opens_up, |a| a.anchor(Anchor::BottomLeft))
+                        .anchor(Anchor::BottomLeft)
                         .snap_to_window_with_margin(px(8.))
                         .child(menu.view.clone()),
                 )
@@ -651,8 +630,9 @@ impl Workspace {
 
     // ---- drawing ----
 
-    /// The dock on `side`: its header over its shown panel's body, sized
-    /// for its place in the frame. None while there is nothing to draw.
+    /// The dock on `side`: its shown panel's body and its border on the
+    /// inner edge, sized for its place in the frame. None while there is
+    /// nothing to draw.
     pub(super) fn render_dock(
         &self,
         side: DockSide,
@@ -693,7 +673,6 @@ impl Workspace {
             .flex_col()
             .overflow_hidden()
             .border_color(border)
-            .child(self.dock_header(side, shown, cx))
             .child(div().flex_1().min_h_0().overflow_hidden().child(body));
         let dock = match side {
             DockSide::Left => dock.h_full().w(size).border_r_1(),
@@ -702,74 +681,5 @@ impl Workspace {
             DockSide::Bottom => dock.w_full().h(size).border_t_1(),
         };
         Some(dock.into_any_element())
-    }
-
-    /// A dock's header: a tab per drawn panel (a click activates it, a
-    /// right click opens its menu) and the ⋯ button, the shown panel's
-    /// menu.
-    fn dock_header(
-        &self,
-        side: DockSide,
-        shown: PanelId,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let c = &theme.colors;
-        let muted = c.text_muted;
-        let tabs = self.drawn_panels(side).into_iter().map(|panel| {
-            let active = panel == shown;
-            div()
-                .id(("dock-tab", side as usize * 4 + panel as usize))
-                .h_full()
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .cursor_pointer()
-                .text_color(if active { c.text } else { muted })
-                .when(active, |d| d.font_weight(FontWeight::MEDIUM))
-                .when(!active, |d| d.hover(|s| s.text_color(c.text)))
-                .child(self.panel_label(panel, cx))
-                .on_click(cx.listener(move |ws, _, window, cx| {
-                    ws.activate_panel(panel, window, cx);
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |ws, e: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        ws.open_panel_menu(panel, e.position, window, cx);
-                    }),
-                )
-        });
-        let more = div()
-            .id(("dock-more", side as usize))
-            .flex_none()
-            .h_full()
-            .px(px(8.))
-            .flex()
-            .items_center()
-            .cursor_pointer()
-            .text_color(muted)
-            .hover(|s| s.text_color(c.text))
-            .child("⋯")
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |ws, e: &MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    ws.open_panel_menu(shown, e.position, window, cx);
-                }),
-            );
-        div()
-            .flex_none()
-            .h(px(HEADER_HEIGHT))
-            .w_full()
-            .flex()
-            .items_center()
-            .bg(c.tab_bar_background)
-            .border_b_1()
-            .border_color(c.border_variant)
-            .text_size(px(12.))
-            .whitespace_nowrap()
-            .child(div().flex_1().min_w_0().h_full().flex().children(tabs))
-            .child(more)
     }
 }
