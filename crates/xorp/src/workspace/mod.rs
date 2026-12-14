@@ -1681,6 +1681,9 @@ impl Workspace {
                     .overflow_hidden()
                     .border_1()
                     .border_color(c.border)
+                    // The frame paints the body. A child must not paint its own
+                    // background: clipping is rectangular, so its square corners
+                    // would show outside this rounded border.
                     .bg(c.surface_background)
                     .shadow_lg()
                     .child(child),

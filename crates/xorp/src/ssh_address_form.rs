@@ -183,7 +183,6 @@ impl Render for SshAddressForm {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .bg(c.surface_background)
             .text_color(c.text)
             .text_size(px(14.))
             .child(

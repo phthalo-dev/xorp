@@ -410,7 +410,6 @@ impl Render for ConnectView {
             .flex()
             .items_center()
             .justify_center()
-            .bg(c.surface_background)
             .text_color(c.text)
             .text_size(px(14.))
             .child(form)
