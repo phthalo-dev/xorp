@@ -215,6 +215,7 @@ mod docks;
 mod guests;
 mod overview;
 mod server_admin;
+mod status_bar;
 mod terminal;
 mod title_bar;
 
@@ -225,7 +226,9 @@ use overview::Overviews;
 use overview::{NO_SERVER_TEXT, Overview, SELECTION_SAVE_DELAY};
 use server_admin::RetrustPrompt;
 use terminal::{DividerDrag, NodeEntry, PickerState, SessionMenuState};
-use title_bar::{STATUS_BAR_HEIGHT, TITLE_BAR_HEIGHT};
+#[cfg(test)]
+use title_bar::STATUS_BAR_HEIGHT;
+use title_bar::TITLE_BAR_HEIGHT;
 
 pub const APP_TITLE: &str = "Xorp";
 const OVERLAY_WIDTH: f32 = 620.;
@@ -1779,8 +1782,7 @@ impl Render for Workspace {
         let notice = self.maximized().then(|| self.window_notice(cx)).flatten();
         root.child(self.title_bar(window, cx))
             .child(self.frame(centre, window, cx))
-            // The status bar's place, until it is drawn.
-            .child(div().flex_none().h(px(STATUS_BAR_HEIGHT)).w_full())
+            .child(self.status_bar(window, cx))
             .children(notice.map(below_title_bar))
             .children(
                 self.overlay

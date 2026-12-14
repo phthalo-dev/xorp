@@ -13,13 +13,14 @@
 //! embedded view.
 
 use gpui::{
-    AnyElement, App, AppContext, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
+    Anchor, AnyElement, App, AppContext, Context, CursorStyle, DispatchPhase, Entity, EventEmitter,
     FocusHandle, Focusable, FontWeight, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
     StatefulInteractiveElement, StyleRefinement, Styled, Subscription, Window, canvas, div, point,
     prelude::FluentBuilder, px,
 };
 
+use super::title_bar::STATUS_BAR_HEIGHT;
 use super::{Workspace, Zone};
 use crate::dock::{DockLayout, DockSide, PanelId};
 use crate::keymap::{DockBottom, DockLeft, DockRight, MenuClose, PANEL_MENU_CONTEXT};
@@ -135,6 +136,7 @@ impl Render for PanelMenu {
         });
         div()
             .id("panel-menu")
+            .debug_selector(|| "panel-menu".into())
             .key_context(PANEL_MENU_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|m, _: &DockLeft, _, cx| m.choose(DockSide::Left, cx)))
@@ -163,8 +165,10 @@ impl Render for PanelMenu {
 /// coordinates); focus goes back to `return_focus` when it closes.
 pub(super) struct PanelMenuState {
     pub(super) view: Entity<PanelMenu>,
-    panel: PanelId,
+    pub(super) panel: PanelId,
     anchor: Point<Pixels>,
+    /// Anchored on the status bar: the menu opens upward from it.
+    opens_up: bool,
     pub(super) return_focus: Option<FocusHandle>,
     _events: Subscription,
 }
@@ -406,10 +410,19 @@ impl Workspace {
         let events = cx.subscribe_in(&view, window, Self::on_panel_menu_event);
         let return_focus = window.focused(cx);
         window.focus(&view.focus_handle(cx), cx);
+        // A press on the status bar: the menu opens upward from its top.
+        let status_top = px(f32::from(window.viewport_size().height) - STATUS_BAR_HEIGHT);
+        let opens_up = anchor.y >= status_top;
+        let anchor = if opens_up {
+            point(anchor.x, status_top)
+        } else {
+            anchor
+        };
         self.panel_menu = Some(PanelMenuState {
             view,
             panel,
             anchor,
+            opens_up,
             return_focus,
             _events: events,
         });
@@ -486,6 +499,7 @@ impl Workspace {
                 .child(
                     gpui::anchored()
                         .position(menu.anchor)
+                        .when(menu.opens_up, |a| a.anchor(Anchor::BottomLeft))
                         .snap_to_window_with_margin(px(8.))
                         .child(menu.view.clone()),
                 )

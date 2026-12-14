@@ -1,4 +1,5 @@
 use super::docks::dragged_size;
+use super::status_bar::{panel_icon, panel_name, status_sides};
 use super::*;
 
 fn win(id: u32, active: Option<u32>) -> xorp_tmux::Window {
@@ -76,6 +77,41 @@ fn dragged_size_follows_the_pointer() {
     assert_eq!(dragged_size(DockSide::Left, 260., d(f32::NAN, 0.)), 260.);
     // No travel along the axis: a fractional size stays as it is.
     assert_eq!(dragged_size(DockSide::Bottom, 407.2, d(30., 0.)), 407.2);
+}
+
+/// Icons sit on their panel's dock's side: left-dock panels on the left;
+/// right-dock, then bottom-dock, panels on the right. Unavailable panels
+/// have none.
+#[test]
+fn status_sides_follow_docks() {
+    let all = |_: PanelId| true;
+    let mut layout = crate::dock::DockLayout::default();
+    assert_eq!(
+        status_sides(&layout, all),
+        (
+            vec![PanelId::Resources],
+            vec![PanelId::Terminal, PanelId::Tasks]
+        )
+    );
+    layout.move_panel(PanelId::Tasks, DockSide::Right);
+    assert_eq!(
+        status_sides(&layout, all).1,
+        vec![PanelId::Tasks, PanelId::Terminal]
+    );
+    let (left, right) = status_sides(&layout, |p| p != PanelId::Resources);
+    assert!(left.is_empty());
+    assert_eq!(right, vec![PanelId::Tasks, PanelId::Terminal]);
+}
+
+#[test]
+fn panel_icons_and_names() {
+    use crate::icons::Icon;
+    assert_eq!(panel_icon(PanelId::Resources), Icon::PanelLeft);
+    assert_eq!(panel_icon(PanelId::Terminal), Icon::Terminal);
+    assert_eq!(panel_icon(PanelId::Tasks), Icon::ListChecks);
+    assert_eq!(panel_name(PanelId::Resources), "Resources");
+    assert_eq!(panel_name(PanelId::Terminal), "Terminal");
+    assert_eq!(panel_name(PanelId::Tasks), "Tasks");
 }
 
 #[test]
@@ -4718,5 +4754,190 @@ mod workspace_tests {
         assert!(env.ws.read_with(&vcx, |ws, _| ws.overlay.is_some()));
         vcx.simulate_keystrokes("cmd-k cmd-t");
         assert!(!theme_picker_open(&env, &mut vcx));
+    }
+    /// The centre of the status-bar icon for `panel`.
+    fn status_icon_centre(
+        vcx: &mut VisualTestContext,
+        panel: PanelId,
+    ) -> gpui::Point<gpui::Pixels> {
+        let name = format!("status-icon-{}", panel_name(panel).to_lowercase());
+        vcx.debug_bounds(Box::leak(name.into_boxed_str()))
+            .expect("status icon drawn")
+            .center()
+    }
+
+    /// A status-bar click hides the shown panel's dock, then shows it with
+    /// that panel active; a side panel's click ends a maximized bottom dock.
+    #[test]
+    fn status_click_toggles_and_unmaximizes() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let click = |vcx: &mut VisualTestContext, panel| {
+            env.window
+                .update(vcx, |ws, window, cx| ws.status_click(panel, window, cx))
+                .unwrap()
+        };
+        assert!(
+            env.ws
+                .read_with(&vcx, |ws, _| ws.panel_shown(PanelId::Terminal))
+        );
+        click(&mut vcx, PanelId::Terminal);
+        assert!(!dock_visible(&env, DockSide::Bottom, &mut vcx));
+        click(&mut vcx, PanelId::Terminal);
+        assert!(dock_visible(&env, DockSide::Bottom, &mut vcx));
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.panel_shown(PanelId::Terminal));
+            assert_eq!(
+                ws.layout.dock(DockSide::Bottom).active,
+                Some(PanelId::Terminal)
+            );
+        });
+
+        // Hidden with Terminal active: clicking Tasks shows the dock on Tasks.
+        click(&mut vcx, PanelId::Terminal);
+        click(&mut vcx, PanelId::Tasks);
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.layout.dock(DockSide::Bottom).visible);
+            assert!(ws.panel_shown(PanelId::Tasks));
+            assert!(!ws.panel_shown(PanelId::Terminal));
+        });
+        // Shown dock, other panel: switches without hiding.
+        click(&mut vcx, PanelId::Terminal);
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.layout.dock(DockSide::Bottom).visible);
+            assert!(ws.panel_shown(PanelId::Terminal));
+        });
+
+        // A hidden left dock is shown with Resources active.
+        click(&mut vcx, PanelId::Resources);
+        assert!(!dock_visible(&env, DockSide::Left, &mut vcx));
+        click(&mut vcx, PanelId::Resources);
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.layout.dock(DockSide::Left).visible);
+            assert!(ws.panel_shown(PanelId::Resources));
+        });
+
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.toggle_maximize_bottom(window, cx)
+            })
+            .unwrap();
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(ws.maximized());
+            assert!(!ws.panel_shown(PanelId::Resources), "drawn as not shown");
+        });
+        click(&mut vcx, PanelId::Resources);
+        env.ws.read_with(&vcx, |ws, _| {
+            assert!(!ws.maximized());
+            assert!(ws.panel_shown(PanelId::Resources));
+            assert!(
+                ws.layout.dock(DockSide::Bottom).visible,
+                "restored, not hidden"
+            );
+        });
+
+        // Nothing while a modal is open.
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.open_panel_menu(PanelId::Tasks, point(px(400.), px(400.)), window, cx)
+            })
+            .unwrap();
+        click(&mut vcx, PanelId::Resources);
+        assert!(dock_visible(&env, DockSide::Left, &mut vcx));
+    }
+
+    /// The bar draws an icon per available panel, on its dock's side; a
+    /// mouse click on one goes through `status_click`.
+    #[test]
+    fn status_bar_icons_click() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        let bar = vcx.debug_bounds("status-bar").expect("status bar drawn");
+        assert_eq!(f32::from(bar.size.height), 28.);
+        assert_eq!(
+            f32::from(bar.bottom()),
+            viewport_height(&env, &mut vcx),
+            "at the window's bottom"
+        );
+        let resources = status_icon_centre(&mut vcx, PanelId::Resources);
+        let terminal = status_icon_centre(&mut vcx, PanelId::Terminal);
+        let tasks = status_icon_centre(&mut vcx, PanelId::Tasks);
+        let mid = bar.center().x;
+        assert!(resources.x < mid);
+        assert!(terminal.x > mid && tasks.x > terminal.x);
+
+        vcx.simulate_click(terminal, gpui::Modifiers::none());
+        assert!(!dock_visible(&env, DockSide::Bottom, &mut vcx));
+        vcx.simulate_click(terminal, gpui::Modifiers::none());
+        assert!(dock_visible(&env, DockSide::Bottom, &mut vcx));
+    }
+
+    /// A right press on a status icon opens that panel's menu, inside the
+    /// window and above the status bar.
+    #[test]
+    fn status_icon_right_click_opens_panel_menu_on_screen() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        let at = status_icon_centre(&mut vcx, PanelId::Tasks);
+        vcx.simulate_mouse_down(at, MouseButton::Right, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(
+            env.ws
+                .read_with(&vcx, |ws, _| ws.panel_menu.as_ref().map(|m| m.panel)),
+            Some(PanelId::Tasks)
+        );
+        let menu = vcx.debug_bounds("panel-menu").expect("menu drawn");
+        let viewport = vcx.update(|w, _| w.viewport_size());
+        assert!(f32::from(menu.left()) >= 0. && f32::from(menu.top()) >= 0.);
+        assert!(menu.right() <= viewport.width, "{menu:?} in {viewport:?}");
+        let bar = vcx.debug_bounds("status-bar").expect("status bar drawn");
+        assert!(menu.bottom() <= bar.top(), "opens upward: {menu:?} {bar:?}");
+    }
+
+    /// The running count shows on the Tasks icon even with its dock hidden.
+    #[test]
+    fn tasks_badge_shows_while_hidden() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("status-tasks-badge").is_none());
+        servers(&env, &mut cx).update(&mut cx, |s, cx| {
+            s.edit_state_for_test(
+                "s1",
+                |st| {
+                    st.track(
+                        "pve1",
+                        Upid(
+                            "UPID:pve1:00000001:00000000:60000001:qmstart:101:root@pam!xorp:"
+                                .into(),
+                        ),
+                        Some(101),
+                        std::time::SystemTime::now(),
+                        Instant::now(),
+                    );
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            env.ws
+                .read_with(&cx, |ws, cx| ws.tasks_panel.read(cx).running_count()),
+            1
+        );
+        env.window
+            .update(&mut vcx, |ws, window, cx| {
+                ws.toggle_dock(DockSide::Bottom, window, cx)
+            })
+            .unwrap();
+        vcx.run_until_parked();
+        assert!(!dock_visible(&env, DockSide::Bottom, &mut vcx));
+        assert!(vcx.debug_bounds("status-tasks-badge").is_some());
     }
 }
