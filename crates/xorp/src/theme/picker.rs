@@ -226,7 +226,7 @@ impl Render for ThemePicker {
             .flex_col()
             .gap(px(12.))
             .p(px(20.))
-            .bg(colors.elevated_surface_background)
+            .bg(colors.surface_background)
             .text_color(colors.text)
             .text_size(px(14.))
             .child(
