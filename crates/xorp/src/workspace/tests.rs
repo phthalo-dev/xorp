@@ -3729,6 +3729,30 @@ mod workspace_tests {
         );
     }
 
+    /// The close button on an inactive tab closes that tab's tmux window.
+    #[test]
+    fn inactive_tab_close_button_kills_its_window() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut first = fake_node(&env, &mut vcx);
+        let mut second = fake_node(&env, &mut vcx);
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.active), Some(1));
+        let button = vcx
+            .debug_bounds("tab-close-0")
+            .expect("close button laid out");
+        vcx.simulate_mouse_move(button.center(), None, gpui::Modifiers::none());
+        vcx.simulate_click(button.center(), gpui::Modifiers::none());
+        let written = first.settle(&mut vcx);
+        second.settle(&mut vcx);
+        assert!(
+            written.iter().any(|l| l == "kill-window -t @0"),
+            "{written:?}"
+        );
+        // The press closed the tab without selecting it first.
+        assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.active), Some(1));
+    }
+
     /// The fake node's pane %0.
     fn fake_pane(env: &Env, vcx: &mut VisualTestContext) -> Entity<crate::terminal::TerminalPane> {
         env.ws.read_with(vcx, |ws, cx| {

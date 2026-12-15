@@ -236,9 +236,12 @@ pub fn render_tab_bar(
                 .hover(|s| s.bg(colors.ghost_element_hover))
                 .cursor_pointer()
                 .child(icon(Icon::Close, colors.icon_muted).size(px(12.)))
-                // Not a press on the tab: it doesn't select it.
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, window, cx| on_close(i, window, cx));
+                // Closes on the press, as the strip's ⌄ opens its menu, and
+                // the press stops here: it doesn't select the tab.
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_close(i, window, cx)
+                });
             div()
                 .id(("tab", i))
                 .group(group)
