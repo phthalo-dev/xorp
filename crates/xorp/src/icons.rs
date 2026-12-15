@@ -12,16 +12,18 @@ pub enum Icon {
     Plus,
     ChevronDown,
     Ellipsis,
+    Close,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 6] = [
+    pub const ALL: [Icon; 7] = [
         Icon::PanelLeft,
         Icon::Terminal,
         Icon::ListChecks,
         Icon::Plus,
         Icon::ChevronDown,
         Icon::Ellipsis,
+        Icon::Close,
     ];
 
     /// The asset path GPUI resolves through [`Assets`].
@@ -33,6 +35,7 @@ impl Icon {
             Icon::Plus => "icons/plus.svg",
             Icon::ChevronDown => "icons/chevron-down.svg",
             Icon::Ellipsis => "icons/ellipsis.svg",
+            Icon::Close => "icons/x.svg",
         }
     }
 
@@ -44,6 +47,7 @@ impl Icon {
             Icon::Plus => include_bytes!("../assets/icons/plus.svg"),
             Icon::ChevronDown => include_bytes!("../assets/icons/chevron-down.svg"),
             Icon::Ellipsis => include_bytes!("../assets/icons/ellipsis.svg"),
+            Icon::Close => include_bytes!("../assets/icons/x.svg"),
         }
     }
 }
@@ -70,8 +74,6 @@ impl AssetSource for Assets {
 }
 
 /// A 14px icon tinted with `color`.
-// Callers (title bar, status bar) arrive in later M9 tasks.
-#[allow(dead_code)]
 pub fn icon(icon: Icon, color: Hsla) -> Svg {
     svg().path(icon.path()).size(px(14.)).text_color(color)
 }

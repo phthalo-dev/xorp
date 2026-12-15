@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use crate::protocol::PaneId;
+use crate::protocol::{PaneId, WindowId};
 
 /// Maximum bytes carried by one `send-keys -H` command.
 pub const SEND_KEYS_CHUNK: usize = 512;
@@ -74,6 +74,10 @@ pub fn split_window(pane: PaneId, horizontal: bool) -> String {
 
 pub fn kill_pane(pane: PaneId) -> String {
     format!("kill-pane -t {pane}")
+}
+
+pub fn kill_window(window: WindowId) -> String {
+    format!("kill-window -t {window}")
 }
 
 pub fn resize_pane(pane: PaneId, axis: Axis, cells: u16) -> String {

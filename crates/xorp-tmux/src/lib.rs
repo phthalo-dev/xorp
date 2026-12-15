@@ -9,8 +9,8 @@ pub mod seed;
 
 pub use client::{ClientEvent, ControlClient, Window};
 pub use command::{
-    Axis, SEND_KEYS_CHUNK, capture_pane, kill_pane, list_panes, list_windows, new_window,
-    pane_modes, quote, refresh_client_size, resize_pane, select_pane, send_keys,
+    Axis, SEND_KEYS_CHUNK, capture_pane, kill_pane, kill_window, list_panes, list_windows,
+    new_window, pane_modes, quote, refresh_client_size, resize_pane, select_pane, send_keys,
     set_window_size_latest, split_window,
 };
 pub use layout::{Divider, LayoutError, LayoutNode, Rect, ResizeTarget, parse_layout};

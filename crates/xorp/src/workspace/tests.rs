@@ -3706,6 +3706,27 @@ mod workspace_tests {
         tmux
     }
 
+    /// A tab's close button on a live tmux tab closes that tmux window,
+    /// and the press doesn't select the tab first.
+    #[test]
+    fn tab_close_button_kills_the_tmux_window() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        let id = env.ws.read_with(&vcx, |ws, _| match ws.order.first() {
+            Some(TabKey::Window { window, .. }) => *window,
+            other => panic!("expected a tmux tab, got {other:?}"),
+        });
+        let button = vcx.debug_bounds("tab-close-0").expect("close button laid out");
+        vcx.simulate_click(button.center(), gpui::Modifiers::none());
+        let written = tmux.settle(&mut vcx);
+        assert!(
+            written.iter().any(|l| l == &format!("kill-window -t {id}")),
+            "{written:?}"
+        );
+    }
+
     /// The fake node's pane %0.
     fn fake_pane(env: &Env, vcx: &mut VisualTestContext) -> Entity<crate::terminal::TerminalPane> {
         env.ws.read_with(vcx, |ws, cx| {

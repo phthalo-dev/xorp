@@ -879,6 +879,29 @@ impl Workspace {
         }
     }
 
+    /// A tab's close button: a live tmux tab closes its tmux window; a
+    /// plain shell, a status tab or a tmux tab with no live link closes its
+    /// node, as ⌘W does.
+    pub(super) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs_live() {
+            return;
+        }
+        let Some(key) = self.order.get(index).cloned() else {
+            return;
+        };
+        match key {
+            TabKey::Window { node, .. } if self.nodes[node].node.read(cx).state.can_reconnect() => {
+                self.remove_node(node, window, cx)
+            }
+            TabKey::Window { node, window: id } => {
+                self.nodes[node]
+                    .node
+                    .update(cx, |node, _| node.kill_window(id));
+            }
+            TabKey::Plain { node } | TabKey::Status { node } => self.remove_node(node, window, cx),
+        }
+    }
+
     /// The active tab's tmux window and its focused pane, while the
     /// overlay is closed. Without a live link the node sends nothing.
     pub(super) fn active_pane(&self, cx: &App) -> Option<(usize, WindowId, PaneId)> {
@@ -1453,14 +1476,22 @@ impl Workspace {
             })
             .collect();
         let this = cx.weak_entity();
-        let tab_bar = render_tab_bar(tabs, c, move |i, window, cx| {
-            let _ = this.update(cx, |ws, cx| {
-                if ws.tabs_live() {
-                    ws.activate_index(Some(i), window, cx);
-                    ws.focus_active(true, window, cx);
-                }
-            });
-        });
+        let closer = this.clone();
+        let tab_bar = render_tab_bar(
+            tabs,
+            c,
+            move |i, window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.tabs_live() {
+                        ws.activate_index(Some(i), window, cx);
+                        ws.focus_active(true, window, cx);
+                    }
+                });
+            },
+            move |i, window, cx| {
+                let _ = closer.update(cx, |ws, cx| ws.close_tab(i, window, cx));
+            },
+        );
         // The status bar's icon-button style.
         let strip_button = |id: &'static str, glyph: Icon| {
             div()

@@ -81,6 +81,7 @@ fn resize_and_split_shapes() {
         "split-window -v -t %3 -P -F '#{pane_id}'"
     );
     assert_eq!(kill_pane(PaneId(3)), "kill-pane -t %3");
+    assert_eq!(kill_window(WindowId(2)), "kill-window -t @2");
     assert_eq!(select_pane(PaneId(3)), "select-pane -t %3");
     assert_eq!(
         resize_pane(PaneId(3), Axis::Width, 80),

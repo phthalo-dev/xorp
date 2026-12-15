@@ -7,11 +7,12 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Div, InteractiveElement, MouseButton, ParentElement, Stateful, StatefulInteractiveElement,
-    Styled, Window, div, prelude::FluentBuilder, px,
+    App, Div, InteractiveElement, MouseButton, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
 };
 use xorp_tmux::WindowId;
 
+use crate::icons::{Icon, icon};
 use crate::theme::resolve::ThemeColors;
 
 /// Height of the tab bar.
@@ -188,13 +189,16 @@ pub struct TabView {
 /// inactive ones muted on the tab bar with a line under them, the active one
 /// on the theme's active-tab background with no line under it, so it opens
 /// onto the content below. A filler after the tabs carries the line on to
-/// the row's end. `on_select` gets the clicked tab's index.
+/// the row's end. Hovering a tab shows its close button. `on_select` and
+/// `on_close` get the tab's index.
 pub fn render_tab_bar(
     tabs: Vec<TabView>,
     colors: &ThemeColors,
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+    on_close: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let on_select = Rc::new(on_select);
+    let on_close = Rc::new(on_close);
     let line = colors.border;
     div()
         .id("tab-bar")
@@ -207,6 +211,8 @@ pub fn render_tab_bar(
         .text_size(px(13.))
         .children(tabs.into_iter().enumerate().map(|(i, tab)| {
             let on_select = on_select.clone();
+            let on_close = on_close.clone();
+            let group = SharedString::from(format!("tab-{i}"));
             let fg = if tab.dimmed {
                 colors.text_disabled
             } else if tab.active {
@@ -214,17 +220,38 @@ pub fn render_tab_bar(
             } else {
                 colors.text_muted
             };
+            // Always laid out, shown only while the tab is hovered, so the
+            // tab's width doesn't jump.
+            let close = div()
+                .id(("tab-close", i))
+                .debug_selector(move || format!("tab-close-{i}"))
+                .flex_none()
+                .size(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .opacity(0.)
+                .group_hover(group.clone(), |s| s.opacity(1.))
+                .hover(|s| s.bg(colors.ghost_element_hover))
+                .cursor_pointer()
+                .child(icon(Icon::Close, colors.icon_muted).size(px(12.)))
+                // Not a press on the tab: it doesn't select it.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| on_close(i, window, cx));
             div()
                 .id(("tab", i))
+                .group(group)
                 .flex_none()
                 .h_full()
                 .max_w(px(240.))
-                .px(px(16.))
+                .pl(px(16.))
+                .pr(px(6.))
                 .flex()
                 .items_center()
+                .gap(px(6.))
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .text_ellipsis()
                 .text_color(fg)
                 .border_r_1()
                 .border_color(line)
@@ -238,7 +265,14 @@ pub fn render_tab_bar(
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     on_select(i, window, cx)
                 })
-                .child(tab.label)
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(tab.label),
+                )
+                .child(close)
         }))
         .child(
             div()

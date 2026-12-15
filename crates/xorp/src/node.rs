@@ -47,8 +47,8 @@ use gpui::{AppContext, Context, Entity, EventEmitter, Task, Window};
 use xorp_ssh::{HostSpec, PtyChannel, SshConnection};
 use xorp_terminal::TermSize;
 use xorp_tmux::{
-    Axis, ClientEvent, ControlClient, PaneId, WindowId, kill_pane, new_window, refresh_client_size,
-    resize_pane, select_pane, split_window,
+    Axis, ClientEvent, ControlClient, PaneId, WindowId, kill_pane, kill_window, new_window,
+    refresh_client_size, resize_pane, select_pane, split_window,
 };
 
 use crate::guest_addr::falls_through;
@@ -833,6 +833,13 @@ impl NodeSession {
     pub fn kill_pane(&mut self, pane: PaneId) {
         if let Some(link) = &mut self.link {
             link.send(&[kill_pane(pane)]);
+        }
+    }
+
+    /// Closes tmux window `window` and every pane in it.
+    pub fn kill_window(&mut self, window: WindowId) {
+        if let Some(link) = &mut self.link {
+            link.send(&[kill_window(window)]);
         }
     }
 
