@@ -3753,6 +3753,25 @@ mod workspace_tests {
         assert_eq!(env.ws.read_with(&vcx, |ws, _| ws.active), Some(1));
     }
 
+    /// Closing a node's last window from its tab closes the node once the
+    /// session ends: no reconnect tab is left to close a second time.
+    #[test]
+    fn closing_the_last_window_closes_the_node() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        let button = vcx
+            .debug_bounds("tab-close-0")
+            .expect("close button laid out");
+        vcx.simulate_mouse_move(button.center(), None, gpui::Modifiers::none());
+        vcx.simulate_click(button.center(), gpui::Modifiers::none());
+        tmux.settle(&mut vcx);
+        tmux.pty.output(b"%window-close @0\n%exit\n");
+        tmux.settle(&mut vcx);
+        assert!(env.ws.read_with(&vcx, |ws, _| ws.nodes.is_empty()));
+    }
+
     /// The fake node's pane %0.
     fn fake_pane(env: &Env, vcx: &mut VisualTestContext) -> Entity<crate::terminal::TerminalPane> {
         env.ws.read_with(vcx, |ws, cx| {

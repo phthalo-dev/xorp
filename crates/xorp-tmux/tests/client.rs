@@ -478,6 +478,71 @@ fn window_close_removes_window() {
     assert!(events.is_empty());
 }
 
+/// Some tmux versions announce a window killed in the attached session as
+/// unlinked; a window in the list closes either way.
+#[test]
+fn unlinked_close_of_a_listed_window_removes_it() {
+    let mut c = ControlClient::new();
+    attach(
+        &mut c,
+        &[
+            "@0 0 b25d,80x24,0,0,0 1 bash",
+            "@1 1 b25d,80x24,0,0,1 0 top",
+        ],
+        &[pane_row(0, 0), pane_row(1, 1)],
+    );
+    let mut lines = seed_replies(1, &modes_row(0, 0, false, 24), None, &[]);
+    lines.extend(seed_replies(4, &modes_row(0, 0, false, 24), None, &[]));
+    feed_owned(&mut c, &lines);
+    let (events, _) = feed(&mut c, &["%unlinked-window-close @1"]);
+    assert_eq!(
+        events,
+        vec![
+            ClientEvent::PaneClosed(PaneId(1)),
+            ClientEvent::WindowClosed(WindowId(1))
+        ]
+    );
+    assert_eq!(c.windows().len(), 1);
+}
+
+/// `refresh` lists again; a window missing from the new list is closed.
+#[test]
+fn refresh_closes_windows_no_longer_listed() {
+    let mut c = ControlClient::new();
+    attach(
+        &mut c,
+        &[
+            "@0 0 b25d,80x24,0,0,0 1 bash",
+            "@1 1 b25d,80x24,0,0,1 0 top",
+        ],
+        &[pane_row(0, 0), pane_row(1, 1)],
+    );
+    let mut lines = seed_replies(1, &modes_row(0, 0, false, 24), None, &[]);
+    lines.extend(seed_replies(4, &modes_row(0, 0, false, 24), None, &[]));
+    feed_owned(&mut c, &lines);
+    let cmds = c.refresh();
+    assert_eq!(
+        String::from_utf8(cmds).unwrap(),
+        format!("{}\n{}\n", list_windows(), list_panes())
+    );
+    let (events, _) = feed(
+        &mut c,
+        &[
+            "%begin 1 900 1",
+            "@0 0 b25d,80x24,0,0,0 1 bash",
+            "%end 1 900 1",
+            "%begin 1 901 1",
+            &pane_row(0, 0),
+            "%end 1 901 1",
+        ],
+    );
+    assert!(
+        events.contains(&ClientEvent::WindowClosed(WindowId(1))),
+        "{events:?}"
+    );
+    assert_eq!(c.windows().len(), 1);
+}
+
 #[test]
 fn split_adds_and_seeds_new_pane() {
     let mut c = one_pane();

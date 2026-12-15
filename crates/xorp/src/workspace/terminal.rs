@@ -19,6 +19,9 @@ pub(super) struct NodeEntry {
     pub(super) node: Entity<NodeSession>,
     /// Containers to enter (a tmux window each) once the node is attached.
     pub(super) queued: Vec<Container>,
+    /// Its last window was closed from its tab: when the session ends, the
+    /// node closes too rather than leaving a reconnect tab behind.
+    pub(super) close_on_end: bool,
     /// Opened by the user, not restored: if its first connect stops at the
     /// host key, the connect overlay prompts for it at once.
     pub(super) prompt_trust: bool,
@@ -263,6 +266,7 @@ impl Workspace {
         self.nodes.push(NodeEntry {
             node,
             queued: Vec::new(),
+            close_on_end: false,
             prompt_trust,
             focused: HashMap::new(),
             rects: HashMap::new(),
@@ -388,6 +392,10 @@ impl Workspace {
                 self.rebuild(Some, window, cx);
             }
             NodeEvent::StateChanged => {
+                if self.nodes[index].close_on_end && node.read(cx).state.can_reconnect() {
+                    self.remove_node(index, window, cx);
+                    return;
+                }
                 self.on_state_changed(index, window, cx);
                 self.rebuild(Some, window, cx);
             }
@@ -894,6 +902,11 @@ impl Workspace {
                 self.remove_node(node, window, cx)
             }
             TabKey::Window { node, window: id } => {
+                // Its last window: the session ends with it, and the node
+                // goes too.
+                if self.nodes[node].node.read(cx).windows().len() <= 1 {
+                    self.nodes[node].close_on_end = true;
+                }
                 self.nodes[node]
                     .node
                     .update(cx, |node, _| node.kill_window(id));

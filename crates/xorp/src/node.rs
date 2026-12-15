@@ -215,6 +215,7 @@ fn grid_size(rect: xorp_tmux::Rect) -> TermSize {
 enum Pending {
     NewWindow,
     Split,
+    KillWindow,
 }
 
 /// What [`NodeSession`] does for a client event: [`Mirror`]'s output.
@@ -247,6 +248,8 @@ enum Action {
     Ended(Option<String>),
     /// A command the user gave failed: tmux's message, shown briefly.
     Notice(String),
+    /// Read tmux's window list again.
+    Refresh,
 }
 
 /// The app's view of the node's windows and panes, kept from client events:
@@ -410,6 +413,11 @@ impl Mirror {
                 let first = lines.first().map(String::as_str).unwrap_or("");
                 let pending = self.pending.remove(&token);
                 out.extend(reply_notice(pending, ok, &lines).map(Action::Notice));
+                // A killed window is dropped from the list even if tmux
+                // doesn't announce it.
+                if pending == Some(Pending::KillWindow) && ok {
+                    out.push(Action::Refresh);
+                }
                 let announce = match (pending, ok) {
                     (Some(Pending::NewWindow), true) => parse_new_window_reply(first)
                         .map(|(window, pane)| NodeEvent::NewWindow(window, pane)),
@@ -838,9 +846,7 @@ impl NodeSession {
 
     /// Closes tmux window `window` and every pane in it.
     pub fn kill_window(&mut self, window: WindowId) {
-        if let Some(link) = &mut self.link {
-            link.send(&[kill_window(window)]);
-        }
+        self.send_with_reply(&kill_window(window), Pending::KillWindow);
     }
 
     /// Makes `pane` tmux's active pane, following the app's focus.
@@ -1094,6 +1100,12 @@ impl NodeSession {
                 self.panes.remove(&pane);
             }
             Action::Emit(event) => cx.emit(event),
+            Action::Refresh => {
+                if let Some(link) = &mut self.link {
+                    let bytes = link.client.refresh();
+                    link.channel.write(bytes);
+                }
+            }
             Action::Notice(message) => {
                 eprintln!("xorp: {}: {message}", self.host);
                 cx.emit(NodeEvent::Notice(message));
@@ -1503,6 +1515,19 @@ mod tests {
                 &ws,
             ),
             vec![Action::Notice("no space for new pane".into())]
+        );
+        // A killed window: the list is read again, as tmux may not say.
+        m.expect(6, Pending::KillWindow);
+        assert_eq!(
+            m.apply(
+                ClientEvent::Reply {
+                    token: 6,
+                    ok: true,
+                    lines: vec![],
+                },
+                &ws,
+            ),
+            vec![Action::Refresh]
         );
         assert!(m.pending.is_empty());
     }

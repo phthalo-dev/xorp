@@ -144,6 +144,16 @@ impl ControlClient {
         (out.events, out.commands)
     }
 
+    /// Commands to read the window and pane lists again; windows gone from
+    /// the new list come back as `ClientEvent::WindowClosed`. For when tmux
+    /// may not have announced a change, such as a window killed by command.
+    pub fn refresh(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        self.command(&list_windows(), Expect::ListWindows, &mut out);
+        self.request_panes(&mut out);
+        out
+    }
+
     /// One command line (without newline); its reply is discarded.
     ///
     /// `command` must be a single tmux command: no newline and no unquoted
@@ -302,7 +312,9 @@ impl ControlClient {
                 self.command(&list_windows(), Expect::ListWindows, &mut out.commands);
                 self.request_panes(&mut out.commands);
             }
-            Notification::WindowClose(id) => {
+            // Some tmux versions announce a window killed in this session
+            // as unlinked; any window in the list is this session's.
+            Notification::WindowClose(id) | Notification::UnlinkedWindowClose(id) => {
                 let before = self.windows.len();
                 self.windows.retain(|w| w.id != id);
                 if self.windows.len() != before {
