@@ -56,12 +56,24 @@ pub enum RowStatus {
     None,
 }
 
+/// What a row stands for, for its icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    Server,
+    Node,
+    Vm,
+    Container,
+    StorageGroup,
+    Storage,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub key: RowKey,
+    pub kind: RowKind,
     pub depth: u8,
     pub label: String,
-    /// Muted secondary text: figures, a guest's type, a server's state.
+    /// Muted secondary text: figures, a template mark, a server's state.
     pub detail: String,
     pub status: RowStatus,
     pub expandable: bool,
@@ -185,7 +197,15 @@ fn server_tree(server: &TreeServer<'_>) -> Item {
     let dimmed = server.stale || server.cert_problem;
     let children = node_items(server, dimmed);
     Item {
-        row: row(RowKey::Server(id), 0, server.label, detail, status, dimmed),
+        row: row(
+            RowKey::Server(id),
+            RowKind::Server,
+            0,
+            server.label,
+            detail,
+            status,
+            dimmed,
+        ),
         text: server.label.to_owned(),
         children,
     }
@@ -193,6 +213,7 @@ fn server_tree(server: &TreeServer<'_>) -> Item {
 
 fn row(
     key: RowKey,
+    kind: RowKind,
     depth: u8,
     label: &str,
     detail: String,
@@ -201,6 +222,7 @@ fn row(
 ) -> Row {
     Row {
         key,
+        kind,
         depth,
         label: label.to_owned(),
         detail,
@@ -258,6 +280,7 @@ fn node_items(server: &TreeServer<'_>, dimmed: bool) -> Vec<Item> {
                 children.push(Item {
                     row: row(
                         key,
+                        RowKind::StorageGroup,
                         2,
                         STORAGE_LABEL,
                         String::new(),
@@ -291,7 +314,7 @@ fn node_items(server: &TreeServer<'_>, dimmed: bool) -> Vec<Item> {
                 node: name.to_owned(),
             };
             Item {
-                row: row(key, 1, name, detail, status, dimmed),
+                row: row(key, RowKind::Node, 1, name, detail, status, dimmed),
                 text: name.to_owned(),
                 children,
             }
@@ -354,19 +377,19 @@ fn guest_item(server: &str, r: &Resource, tree: &TreeServer<'_>, dimmed: bool) -
         }
     };
     let kind = match kind {
-        GuestKind::Qemu => "VM",
-        GuestKind::Lxc => "CT",
+        GuestKind::Qemu => RowKind::Vm,
+        GuestKind::Lxc => RowKind::Container,
     };
     let detail = if *template {
-        format!("{kind} template")
+        "template".to_owned()
     } else {
-        kind.to_owned()
+        String::new()
     };
     let key = RowKey::Guest {
         server: server.to_owned(),
         vmid: *vmid,
     };
-    let mut row = row(key, 2, &label, detail, status, dimmed || *template);
+    let mut row = row(key, kind, 2, &label, detail, status, dimmed || *template);
     row.session = tree.sessions.contains(vmid);
     Some(Item {
         row,
@@ -405,7 +428,7 @@ fn storage_item(server: &str, r: &Resource, dimmed: bool) -> Option<Item> {
         storage: storage.clone(),
     };
     Some(Item {
-        row: row(key, 3, storage, detail, status, dimmed),
+        row: row(key, RowKind::Storage, 3, storage, detail, status, dimmed),
         text: storage.clone(),
         children: Vec::new(),
     })
@@ -775,8 +798,15 @@ mod tests {
         assert_eq!(by("100 web").status, RowStatus::Stopped);
         assert_eq!(by("101 mail").status, RowStatus::Paused);
         assert_eq!(by("102 db").status, RowStatus::Running);
-        assert_eq!(by("102 db").detail, "CT");
-        assert_eq!(by("100 web").detail, "VM");
+        // The icon says VM or container; no text for it.
+        assert_eq!(by("102 db").detail, "");
+        assert_eq!(by("100 web").detail, "");
+        assert_eq!(by("102 db").kind, RowKind::Container);
+        assert_eq!(by("100 web").kind, RowKind::Vm);
+        assert_eq!(by("Lab").kind, RowKind::Server);
+        assert_eq!(by("pve1").kind, RowKind::Node);
+        assert_eq!(by("local").kind, RowKind::Storage);
+        assert_eq!(by(STORAGE_LABEL).kind, RowKind::StorageGroup);
         assert!(by("Lab").expandable && by("Lab").expanded);
         assert_eq!(by("Lab").status, RowStatus::Online);
         assert!(!by("102 db").expandable);
@@ -841,7 +871,7 @@ mod tests {
         let rows = flatten(&servers, &all_expanded(&servers), "");
         let tmpl = rows.iter().find(|r| r.key == g(9000)).unwrap();
         assert!(tmpl.dimmed);
-        assert_eq!(tmpl.detail, "VM template");
+        assert_eq!(tmpl.detail, "template");
         assert!(rows.iter().filter(|r| r.key != g(9000)).all(|r| !r.dimmed));
         let group = rows.iter().find(|r| r.key == sg("pve1")).unwrap();
         assert!(group.expandable && !group.expanded);
