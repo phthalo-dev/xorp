@@ -3718,7 +3718,9 @@ mod workspace_tests {
             Some(TabKey::Window { window, .. }) => *window,
             other => panic!("expected a tmux tab, got {other:?}"),
         });
-        let button = vcx.debug_bounds("tab-close-0").expect("close button laid out");
+        let button = vcx
+            .debug_bounds("tab-close-0")
+            .expect("close button laid out");
         vcx.simulate_click(button.center(), gpui::Modifiers::none());
         let written = tmux.settle(&mut vcx);
         assert!(
