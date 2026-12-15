@@ -42,6 +42,7 @@ use gpui::{
     uniform_list,
 };
 
+use crate::icons::{Icon, icon};
 use crate::keymap::{
     OpenActionMenu, SIDEBAR_CONTEXT, SidebarBackspace, SidebarCollapse, SidebarDetails,
     SidebarDown, SidebarEnter, SidebarEscape, SidebarExpand, SidebarUp,
@@ -49,14 +50,19 @@ use crate::keymap::{
 use crate::servers::{ServerState, Servers};
 use crate::theme::ActiveThemeExt;
 use crate::tree::{
-    Row, RowKey, RowStatus, TreeAction, TreeServer, find_row, flatten, keep_selection, on_enter,
-    on_left, on_right, seed_expanded, toggle,
+    Row, RowKey, RowKind, RowStatus, TreeAction, TreeServer, find_row, flatten, keep_selection,
+    on_enter, on_left, on_right, seed_expanded, toggle,
 };
 
 pub const ROW_HEIGHT: f32 = 24.;
 /// By a guest's row while it has an SSH session open.
-const SESSION_GLYPH: &str = ">_";
 const INDENT: f32 = 14.;
+/// Space before the first level's chevron.
+const ROW_PAD: f32 = 6.;
+/// The chevron's column; nesting lines run down its middle.
+const CHEVRON_SLOT: f32 = 12.;
+/// The status dot on a row's icon, inside its ring.
+const STATUS_DOT: f32 = 6.;
 const FILTER_HEIGHT: f32 = 34.;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -529,14 +535,33 @@ impl Sidebar {
                     // Dimmer than the label; no role below text_disabled.
                     detail_fg = detail_fg.opacity(0.6);
                 }
-                let disclosure = div()
+                // The row's current background, for the status dot's ring.
+                let row_bg = if is_selected {
+                    if focused {
+                        c.element_selected
+                    } else {
+                        c.element_background
+                    }
+                } else {
+                    c.panel_background
+                };
+                let group = SharedString::from(format!("sidebar-row-{i}"));
+                let chevron = div()
                     .id(("disclosure", i))
+                    .debug_selector(move || format!("sidebar-chevron-{i}"))
                     .flex_none()
-                    .w(px(12.))
-                    .text_size(px(10.))
-                    .text_color(muted)
+                    .w(px(CHEVRON_SLOT))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .when(row.expandable, |d| {
-                        d.child(if row.expanded { "▾" } else { "▸" })
+                        let glyph = if row.expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        };
+                        d.child(icon(glyph, c.icon_muted).size(px(10.)))
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -546,43 +571,72 @@ impl Sidebar {
                                 }),
                             )
                     });
-                let dot = div().flex_none().size(px(7.)).rounded_full().when_some(
-                    self.status_color(row.status, cx),
-                    |d, color| {
-                        d.bg(if row.dimmed {
-                            // A dimmed row fades its status; no role for that.
+                let icon_fg = if row.dimmed { c.text_disabled } else { c.icon };
+                let dot = self.status_color(row.status, cx).map(|color| {
+                    div()
+                        .debug_selector(move || format!("sidebar-status-{i}"))
+                        .absolute()
+                        .right(px(-2.))
+                        .bottom(px(-2.))
+                        .size(px(STATUS_DOT + 3.))
+                        .rounded_full()
+                        .border(px(1.5))
+                        .border_color(row_bg)
+                        .when(!is_selected, |d| {
+                            d.group_hover(group.clone(), |s| s.border_color(c.ghost_element_hover))
+                        })
+                        // A dimmed row fades its status; no role for that.
+                        .bg(if row.dimmed {
                             color.opacity(0.5)
                         } else {
                             color
                         })
-                    },
-                );
+                });
+                let kind_icon = div()
+                    .debug_selector(move || format!("sidebar-icon-{i}"))
+                    .relative()
+                    .flex_none()
+                    .size(px(14.))
+                    .ml(px(4.))
+                    .child(icon(row_icon(row.kind, row.expanded), icon_fg))
+                    .children(dot);
+                // One line per level above the row, under that level's
+                // chevron.
+                let guides = (0..row.depth).map(|level| {
+                    div()
+                        .debug_selector(move || format!("sidebar-guide-{i}-{level}"))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left(px(
+                            ROW_PAD + INDENT * f32::from(level) + CHEVRON_SLOT / 2. - 0.5
+                        ))
+                        .w(px(1.))
+                        .bg(c.panel_indent_guide)
+                });
                 let tooltip = self.server_error(&row.key, cx);
                 let item = div()
                     .id(("sidebar-row", i))
                     .debug_selector(|| format!("sidebar-row-{i}"))
+                    .group(group.clone())
+                    .relative()
                     .h(px(ROW_HEIGHT))
                     .w_full()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .pl(px(6. + INDENT * f32::from(row.depth)))
+                    .pl(px(ROW_PAD + INDENT * f32::from(row.depth)))
                     .pr(px(8.))
                     .text_size(px(13.))
                     .text_color(fg)
-                    .when(is_selected, |d| {
-                        d.bg(if focused {
-                            c.element_selected
-                        } else {
-                            c.element_background
-                        })
-                    })
+                    .when(is_selected, |d| d.bg(row_bg))
                     .when(!is_selected, |d| d.hover(|s| s.bg(c.ghost_element_hover)))
-                    .child(disclosure)
-                    .child(dot)
+                    .children(guides)
+                    .child(chevron)
+                    .child(kind_icon)
                     .child(
                         div()
                             .flex_none()
+                            .ml(px(6.))
                             .max_w(self.width * 0.6)
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -593,15 +647,16 @@ impl Sidebar {
                     .when(row.session, |d| {
                         d.child(
                             div()
+                                .debug_selector(move || format!("sidebar-session-{i}"))
                                 .flex_none()
-                                .text_size(px(10.))
-                                .text_color(detail_fg)
-                                .child(SESSION_GLYPH),
+                                .ml(px(6.))
+                                .child(icon(Icon::Terminal, detail_fg).size(px(12.))),
                         )
                     })
                     .child(
                         div()
                             .flex_1()
+                            .ml(px(6.))
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -630,6 +685,19 @@ impl Sidebar {
                 Some(item.into_any_element())
             })
             .collect()
+    }
+}
+
+/// The icon for a row of `kind`; the storage group's folder opens with it.
+pub(crate) fn row_icon(kind: RowKind, expanded: bool) -> Icon {
+    match kind {
+        RowKind::Server => Icon::Network,
+        RowKind::Node => Icon::Server,
+        RowKind::Vm => Icon::Monitor,
+        RowKind::Container => Icon::Box,
+        RowKind::StorageGroup if expanded => Icon::FolderOpen,
+        RowKind::StorageGroup => Icon::Folder,
+        RowKind::Storage => Icon::Database,
     }
 }
 
@@ -728,6 +796,22 @@ impl Render for Sidebar {
             .text_color(c.text)
             .children(filter)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn each_kind_has_its_icon() {
+        assert_eq!(row_icon(RowKind::Server, true), Icon::Network);
+        assert_eq!(row_icon(RowKind::Node, true), Icon::Server);
+        assert_eq!(row_icon(RowKind::Vm, false), Icon::Monitor);
+        assert_eq!(row_icon(RowKind::Container, false), Icon::Box);
+        assert_eq!(row_icon(RowKind::Storage, false), Icon::Database);
+        assert_eq!(row_icon(RowKind::StorageGroup, false), Icon::Folder);
+        assert_eq!(row_icon(RowKind::StorageGroup, true), Icon::FolderOpen);
     }
 }
 

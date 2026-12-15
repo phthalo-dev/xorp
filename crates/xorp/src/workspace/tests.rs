@@ -1690,6 +1690,94 @@ mod workspace_tests {
         vcx.run_until_parked();
     }
 
+    /// The drawn bounds of sidebar element `name`, if any.
+    fn sidebar_bounds(name: String, vcx: &mut VisualTestContext) -> Option<gpui::Bounds<Pixels>> {
+        vcx.debug_bounds(Box::leak(name.into_boxed_str()))
+    }
+
+    fn row_index(env: &Env, key: &RowKey, vcx: &mut VisualTestContext) -> usize {
+        vcx.run_until_parked();
+        let sidebar = env.ws.read_with(vcx, |ws, _| ws.sidebar.clone());
+        sidebar
+            .read_with(vcx, |s, _| s.rows().iter().position(|r| r.key == *key))
+            .expect("the row exists")
+    }
+
+    /// Each row shows its kind's icon; a guest's status dot sits on the
+    /// icon's bottom-right corner; a row with no status has no dot.
+    #[test]
+    fn sidebar_rows_show_icons_with_status_dots() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab_with(&env, vec![storage_at("local", 25)], &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let guest = row_index(&env, &guest_key(101), &mut vcx);
+        let icon = sidebar_bounds(format!("sidebar-icon-{guest}"), &mut vcx).expect("icon drawn");
+        let dot = sidebar_bounds(format!("sidebar-status-{guest}"), &mut vcx).expect("dot drawn");
+        let centre = dot.center();
+        assert!(
+            centre.x > icon.center().x && centre.y > icon.center().y,
+            "{dot:?} on {icon:?}"
+        );
+        assert!(centre.x <= icon.right() + px(2.) && centre.y <= icon.bottom() + px(2.));
+        let group = row_index(
+            &env,
+            &RowKey::StorageGroup {
+                server: "s1".into(),
+                node: "pve1".into(),
+            },
+            &mut vcx,
+        );
+        assert!(sidebar_bounds(format!("sidebar-icon-{group}"), &mut vcx).is_some());
+        assert!(sidebar_bounds(format!("sidebar-status-{group}"), &mut vcx).is_none());
+    }
+
+    /// Nesting lines: one per level above the row, under that level's
+    /// chevron; none on a top-level row.
+    #[test]
+    fn sidebar_rows_draw_nesting_lines() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let guest = row_index(&env, &guest_key(101), &mut vcx);
+        let row = sidebar_bounds(format!("sidebar-row-{guest}"), &mut vcx).unwrap();
+        for level in 0..2 {
+            let line = sidebar_bounds(format!("sidebar-guide-{guest}-{level}"), &mut vcx)
+                .expect("a line per level");
+            let want = row.left() + px(6. + 14. * level as f32 + 6.);
+            assert!(
+                (line.center().x - want).abs() <= px(1.),
+                "{line:?} vs {want:?}"
+            );
+        }
+        assert!(sidebar_bounds(format!("sidebar-guide-{guest}-2"), &mut vcx).is_none());
+        let server = row_index(&env, &RowKey::Server("s1".into()), &mut vcx);
+        assert!(sidebar_bounds(format!("sidebar-guide-{server}-0"), &mut vcx).is_none());
+    }
+
+    /// A press on a row's chevron opens or closes it and selects it.
+    #[test]
+    fn sidebar_chevron_toggles_its_row() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        set_lab(&env, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let sidebar = env.ws.read_with(&vcx, |ws, _| ws.sidebar.clone());
+        let count = |vcx: &mut VisualTestContext| sidebar.read_with(vcx, |s, _| s.rows().len());
+        let before = count(&mut vcx);
+        let node = row_index(&env, &node_row(), &mut vcx);
+        let chevron = sidebar_bounds(format!("sidebar-chevron-{node}"), &mut vcx).unwrap();
+        vcx.simulate_mouse_down(chevron.center(), MouseButton::Left, gpui::Modifiers::none());
+        vcx.simulate_mouse_up(chevron.center(), MouseButton::Left, gpui::Modifiers::none());
+        vcx.run_until_parked();
+        assert!(count(&mut vcx) < before, "the node closed");
+        assert_eq!(
+            sidebar.read_with(&vcx, |s, _| s.selected().cloned()),
+            Some(node_row())
+        );
+    }
+
     fn node_row() -> RowKey {
         RowKey::Node {
             server: "s1".into(),
@@ -3030,6 +3118,9 @@ mod workspace_tests {
                 vmid: 101
             }]
         );
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let i = row_index(&env, &marked[0], &mut vcx);
+        assert!(sidebar_bounds(format!("sidebar-session-{i}"), &mut vcx).is_some());
     }
 
     /// The Summary draws: the Docker host's addresses, SSH and figures;
