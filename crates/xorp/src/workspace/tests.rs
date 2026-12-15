@@ -3144,6 +3144,25 @@ mod workspace_tests {
         draw(&mut cx);
     }
 
+    /// The Docker host's Summary: LAN and Tailscale rows; Show all opens
+    /// every address.
+    #[test]
+    fn summary_shows_lan_and_tailscale_rows() {
+        let mut cx = TestAppContext::single();
+        let (env, _calls) = open_recording(with_lab(&[]), |_| None, &mut cx);
+        docker_resources(&env, &mut cx);
+        docker_overview(&env, &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("summary-lan-0").is_some());
+        assert!(vcx.debug_bounds("summary-tailscale-0").is_some());
+        assert!(vcx.debug_bounds("summary-addr-0").is_none());
+        view(&env, 101, &mut cx).update(&mut cx, |v, cx| v.toggle_show_all(cx));
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("summary-addr-0").is_some());
+    }
+
     #[test]
     fn second_ssh_focuses() {
         let mut cx = TestAppContext::single();

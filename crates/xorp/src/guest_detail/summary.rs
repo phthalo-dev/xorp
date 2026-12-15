@@ -1,11 +1,12 @@
-//! A guest overview's Summary section: its addresses first (each copies
-//! on click and has its own SSH), then SSH to this guest with the user and
-//! address it logs in with, then the guest's status figures.
+//! A guest overview's Summary section: SSH to this guest with the user and
+//! address it logs in with, then the guest's figures, its LAN and Tailscale
+//! addresses after its status (each copies on click and has its own SSH),
+//! every address one click further.
 //!
 //! The pure text helpers come first; [`GuestDetail::summary_body`] draws
 //! the section.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr};
 use std::time::Duration;
 
 use gpui::{
@@ -17,7 +18,9 @@ use proxmox_api::{GuestInterface, GuestKind};
 
 use super::view::{GuestDetail, GuestDetailEvent};
 use crate::button::ButtonStyle;
-use crate::guest_addr::{AddrFailure, AddrSource, AddrState, GuestAddr, config_addrs, ranked};
+use crate::guest_addr::{
+    AddrFailure, AddrSource, AddrState, GuestAddr, Primary, config_addrs, primary, ranked,
+};
 use crate::sidebar::Tooltip;
 use crate::theme::ActiveThemeExt;
 use crate::tree_shell::START_GUEST_FIRST;
@@ -27,7 +30,6 @@ pub const NO_AGENT_TEXT: &str =
 pub const STOPPED_TEXT: &str = "Start the guest to see its addresses.";
 pub const NONE_FOUND_TEXT: &str = "No addresses found.";
 pub const FROM_CONFIG: &str = " (from config)";
-pub const SHOW_ALL: &str = "Show all";
 pub const SHOW_FEWER: &str = "Show fewer";
 pub const SSH_BUTTON: &str = "SSH to this guest";
 pub const SET_ADDRESS: &str = "Set SSH address…";
@@ -63,25 +65,37 @@ pub fn login_as_text(user: &str) -> String {
     format!("Log in as {user}…")
 }
 
-/// The address line as drawn: its addresses, the why-line instead of
-/// them, and the toggle between the default and every address.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AddrLine {
-    pub addrs: Vec<GuestAddr>,
-    pub why: Option<String>,
-    /// `Show all` or `Show fewer`, when there is more than the default.
-    pub toggle: Option<&'static str>,
+/// The toggle that opens every address: `n` in all.
+pub fn show_all_text(n: usize) -> String {
+    format!("Show all addresses ({n})")
 }
 
-/// The address line for `state` ([`crate::guest_detail::DetailData::addrs`]),
-/// from the live answer and the config's addresses: with `show_all`, the
-/// ones the default hides (loopback, link-local, bridges) too.
-pub fn addr_line(
+/// The Summary's address rows as drawn: the LAN and Tailscale rows, the
+/// why-line when nothing is shown, every address when opened, and the
+/// toggle between.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddrRows {
+    pub lan: Option<GuestAddr>,
+    pub tailscale: Option<GuestAddr>,
+    pub why: Option<String>,
+    /// Every address (loopback, link-local and bridges too); empty unless
+    /// opened.
+    pub list: Vec<GuestAddr>,
+    /// `Show all addresses (N)` or `Show fewer`, when the list holds more
+    /// than the rows.
+    pub toggle: Option<String>,
+}
+
+/// The address rows for `state` ([`crate::guest_detail::DetailData::addrs`]),
+/// from the live answer and the config's addresses; `node` is the Proxmox
+/// node's IPv4, to tell the LAN address; `show_all` opens the list.
+pub fn addr_rows(
     state: &AddrState,
     live: Option<&Result<Vec<GuestInterface>, AddrFailure>>,
     config: &[GuestAddr],
+    node: Option<Ipv4Addr>,
     show_all: bool,
-) -> AddrLine {
+) -> AddrRows {
     let shown = match state {
         AddrState::Addrs(addrs) => addrs.clone(),
         _ => Vec::new(),
@@ -90,31 +104,27 @@ pub fn addr_line(
         (AddrState::Addrs(_) | AddrState::NoneFound, Some(Ok(ifaces))) => {
             ranked(ifaces, config, true)
         }
-        _ => Vec::new(),
+        _ => shown.clone(),
     };
-    if all.len() <= shown.len() {
-        return AddrLine {
-            why: why_line(state)
-                .filter(|_| shown.is_empty())
-                .map(str::to_owned),
-            addrs: shown,
-            toggle: None,
-        };
-    }
-    if show_all {
-        AddrLine {
-            addrs: all,
-            why: None,
-            toggle: Some(SHOW_FEWER),
+    let Primary { lan, tailscale } = primary(&shown, node);
+    let in_rows = usize::from(lan.is_some()) + usize::from(tailscale.is_some());
+    let open = show_all && all.len() > in_rows;
+    let toggle = (all.len() > in_rows).then(|| {
+        if open {
+            SHOW_FEWER.to_owned()
+        } else {
+            show_all_text(all.len())
         }
-    } else {
-        AddrLine {
-            why: why_line(state)
-                .filter(|_| shown.is_empty())
-                .map(str::to_owned),
-            addrs: shown,
-            toggle: Some(SHOW_ALL),
-        }
+    });
+    let why = why_line(state)
+        .filter(|_| in_rows == 0 && !open)
+        .map(str::to_owned);
+    AddrRows {
+        lan,
+        tailscale,
+        why,
+        list: if open { all } else { Vec::new() },
+        toggle,
     }
 }
 
@@ -205,7 +215,13 @@ impl GuestDetail {
             .map(|c| config_addrs(data.kind, &c.entries))
             .unwrap_or_default();
         let state = data.addrs();
-        let line = addr_line(&state, data.live.as_ref(), &config, self.show_all);
+        // The node's IPv4, to tell the guest's LAN address by.
+        let node_ip = self
+            .servers
+            .read(cx)
+            .ssh_address(&data.server, &data.node)
+            .and_then(|a| a.parse::<Ipv4Addr>().ok());
+        let rows = addr_rows(&state, data.live.as_ref(), &config, node_ip, self.show_all);
         let running = data.running();
         let (vmid, kind, node) = (data.vmid, data.kind, data.node.clone());
         let status = data.status.clone();
@@ -229,60 +245,81 @@ impl GuestDetail {
                 .child(text)
         };
 
-        let mut addrs = div().flex().flex_wrap().items_center().gap(px(8.));
-        for (i, addr) in line.addrs.iter().enumerate() {
+        // An address: click copies it; its SSH button logs in there.
+        let addr_item = |id: &'static str, i: usize, addr: &GuestAddr, text: String| {
             let ip = addr.ip;
-            addrs = addrs.child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .id((id, i))
+                        .debug_selector(move || format!("{id}-{i}"))
+                        .cursor_pointer()
+                        .font_family("Menlo")
+                        .hover(|s| s.text_color(c.text_accent))
+                        .child(text)
+                        .on_click(cx.listener(move |v, _, _, cx| v.copy_addr(ip, cx))),
+                )
+                .when(copied == Some(ip), |d| {
+                    d.child(div().text_size(px(11.)).text_color(muted).child("Copied"))
+                })
+                .child(
+                    div()
+                        .id((SharedString::from(format!("{id}-ssh")), i))
+                        .px(px(5.))
+                        .rounded(px(3.))
+                        .text_size(px(11.))
+                        .border_1()
+                        .border_color(c.border_variant)
+                        .when(running, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(c.element_hover))
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(GuestDetailEvent::Ssh(Some(ip)))
+                                }))
+                        })
+                        .when(!running, |d| d.text_color(muted))
+                        .child("SSH"),
+                )
+        };
+        let mut addr_facts: Vec<(&'static str, AnyElement)> = Vec::new();
+        if let Some(lan) = &rows.lan {
+            let item = addr_item("summary-lan", 0, lan, lan.ip.to_string());
+            addr_facts.push(("LAN", item.into_any_element()));
+        }
+        if let Some(ts) = &rows.tailscale {
+            let item = addr_item("summary-tailscale", 0, ts, ts.ip.to_string());
+            addr_facts.push(("Tailscale", item.into_any_element()));
+        }
+        if let Some(why) = &rows.why {
+            addr_facts.push((
+                "Addresses",
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .px(px(8.))
-                    .py(px(3.))
-                    .rounded(px(4.))
-                    .bg(c.element_hover)
-                    .child(
-                        div()
-                            .id(("summary-addr", i))
-                            .cursor_pointer()
-                            .font_family("Menlo")
-                            .child(addr_text(addr))
-                            .on_click(cx.listener(move |v, _, _, cx| v.copy_addr(ip, cx))),
-                    )
-                    .when(copied == Some(ip), |d| {
-                        d.child(div().text_size(px(11.)).text_color(muted).child("Copied"))
-                    })
-                    .child(
-                        div()
-                            .id(("summary-addr-ssh", i))
-                            .px(px(5.))
-                            .rounded(px(3.))
-                            .text_size(px(11.))
-                            .border_1()
-                            .border_color(c.border_variant)
-                            .when(running, |d| {
-                                d.cursor_pointer()
-                                    .hover(|s| s.bg(c.element_hover))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(GuestDetailEvent::Ssh(Some(ip)))
-                                    }))
-                            })
-                            .when(!running, |d| d.text_color(muted))
-                            .child("SSH"),
-                    ),
-            );
+                    .debug_selector(|| "summary-addresses-why".to_owned())
+                    .text_color(muted)
+                    .child(why.clone())
+                    .into_any_element(),
+            ));
+        } else if matches!(state, AddrState::Loading) {
+            addr_facts.push((
+                "Addresses",
+                div().text_color(muted).child("…").into_any_element(),
+            ));
         }
-        if let Some(why) = line.why {
-            addrs = addrs.child(div().text_color(muted).child(why));
-        }
-        if matches!(state, AddrState::Loading) {
-            addrs = addrs.child(div().text_color(muted).child("…"));
-        }
-        if let Some(toggle) = line.toggle {
-            addrs = addrs.child(
-                link("summary-show-all", toggle.to_owned())
-                    .on_click(cx.listener(|v, _, _, cx| v.toggle_show_all(cx))),
-            );
+        if rows.toggle.is_some() || !rows.list.is_empty() {
+            let mut more = div().flex().flex_col().gap(px(4.));
+            for (i, addr) in rows.list.iter().enumerate() {
+                more = more.child(addr_item("summary-addr", i, addr, addr_text(addr)));
+            }
+            if let Some(toggle) = rows.toggle.clone() {
+                more = more.child(
+                    link("summary-show-all", toggle)
+                        .on_click(cx.listener(|v, _, _, cx| v.toggle_show_all(cx))),
+                );
+            }
+            addr_facts.push(("", more.into_any_element()));
         }
 
         let disabled = ssh_disabled_reason(running);
@@ -334,29 +371,31 @@ impl GuestDetail {
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(GuestDetailEvent::SetAddress))),
             );
 
-        let mut facts: Vec<(&'static str, String)> = Vec::new();
+        let mut facts: Vec<(&'static str, AnyElement)> = Vec::new();
+        let text = |t: String| t.into_any_element();
         let status_word = status
             .as_ref()
             .map(|s| s.status.clone())
             .unwrap_or_else(|| if running { "running" } else { "stopped" }.to_owned());
-        facts.push(("Status", status_word));
+        facts.push(("Status", text(status_word)));
+        facts.extend(addr_facts);
         if let Some(s) = &status {
             if let Some(uptime) = s.uptime.filter(|_| running) {
-                facts.push(("Uptime", uptime_text(uptime)));
+                facts.push(("Uptime", text(uptime_text(uptime))));
             }
             if let Some(cpu) = s.cpu.filter(|_| running) {
-                facts.push(("CPU", cpu_text(cpu, s.cpus)));
+                facts.push(("CPU", text(cpu_text(cpu, s.cpus))));
             }
             if let (Some(mem), Some(maxmem)) = (s.mem, s.maxmem) {
-                facts.push(("Memory", memory_text(mem, maxmem)));
+                facts.push(("Memory", text(memory_text(mem, maxmem))));
             }
         }
         if !node.is_empty() {
-            facts.push(("Node", node));
+            facts.push(("Node", text(node)));
         }
-        facts.push(("Guest", kind_text(vmid, kind)));
+        facts.push(("Guest", text(kind_text(vmid, kind))));
         if let (GuestKind::Qemu, Some(s)) = (kind, &status) {
-            facts.push(("Guest agent", agent_text(s.agent).to_owned()));
+            facts.push(("Guest agent", text(agent_text(s.agent).to_owned())));
         }
         let figures = div()
             .flex()
@@ -366,8 +405,8 @@ impl GuestDetail {
                 div()
                     .flex()
                     .gap(px(12.))
-                    .child(div().w(px(110.)).text_color(muted).child(name))
-                    .child(value)
+                    .child(div().flex_none().w(px(110.)).text_color(muted).child(name))
+                    .child(div().min_w_0().child(value))
             }));
 
         div()
@@ -377,7 +416,6 @@ impl GuestDetail {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(addrs)
             .child(ssh_row)
             .child(figures)
             .into_any_element()
@@ -445,17 +483,18 @@ mod tests {
         assert_eq!(why_line(&AddrState::Loading), None);
         assert_eq!(why_line(&AddrState::Addrs(vec![cfg("10.0.0.5")])), None);
 
-        // Through the line: a why-line only when nothing is listed.
+        // Through the rows: a why-line only when nothing is shown.
         for state in [
             AddrState::NoAgent,
             AddrState::Stopped,
             AddrState::NoneFound,
             AddrState::Forbidden(refused.into()),
         ] {
-            let line = addr_line(&state, None, &[], false);
-            assert_eq!(line.why.as_deref(), why_line(&state));
-            assert!(line.addrs.is_empty());
-            assert_eq!(line.toggle, None);
+            let rows = addr_rows(&state, None, &[], None, false);
+            assert_eq!(rows.why.as_deref(), why_line(&state));
+            assert_eq!((rows.lan, rows.tailscale), (None, None));
+            assert!(rows.list.is_empty());
+            assert_eq!(rows.toggle, None);
         }
 
         // Only hidden addresses: none found, and Show all lists them.
@@ -463,13 +502,13 @@ mod tests {
             ifc("lo", &["127.0.0.1"]),
             ifc("docker0", &["172.17.0.1"]),
         ]);
-        let hidden = addr_line(&AddrState::NoneFound, Some(&live), &[], false);
+        let hidden = addr_rows(&AddrState::NoneFound, Some(&live), &[], None, false);
         assert_eq!(hidden.why.as_deref(), Some("No addresses found."));
-        assert_eq!(hidden.toggle, Some("Show all"));
-        let all = addr_line(&AddrState::NoneFound, Some(&live), &[], true);
+        assert_eq!(hidden.toggle.as_deref(), Some("Show all addresses (2)"));
+        let all = addr_rows(&AddrState::NoneFound, Some(&live), &[], None, true);
         assert_eq!(all.why, None);
-        assert_eq!(all.toggle, Some("Show fewer"));
-        assert_eq!(all.addrs.len(), 2);
+        assert_eq!(all.toggle.as_deref(), Some("Show fewer"));
+        assert_eq!(all.list.len(), 2);
 
         // Texts.
         assert_eq!(addr_text(&cfg("10.0.0.5")), "10.0.0.5 (net0) (from config)");
@@ -502,10 +541,10 @@ mod tests {
         );
     }
 
-    /// Review Focus #5's Docker host: the default line leads with the
-    /// Tailscale address, and Show all adds the bridges and loopback.
+    /// The Docker host: LAN and Tailscale rows; Show all lists all six,
+    /// bridges and loopback included.
     #[test]
-    fn docker_host_line_and_toggle() {
+    fn docker_host_rows_and_toggle() {
         let live = Ok(vec![
             ifc("lo", &["127.0.0.1"]),
             ifc("eth0", &["192.168.1.40", "fe80::1", "2001:db8::40"]),
@@ -513,18 +552,29 @@ mod tests {
             ifc("tailscale0", &["100.101.2.3"]),
         ]);
         let state = AddrState::Addrs(ranked(live.as_ref().unwrap(), &[], false));
-        let line = addr_line(&state, Some(&live), &[], false);
-        let ips: Vec<String> = line.addrs.iter().map(|a| a.ip.to_string()).collect();
-        assert_eq!(ips, ["100.101.2.3", "192.168.1.40", "2001:db8::40"]);
-        assert_eq!(line.toggle, Some(SHOW_ALL));
-        assert_eq!(line.why, None);
-        let all = addr_line(&state, Some(&live), &[], true);
-        assert_eq!(all.addrs.len(), 6);
-        assert_eq!(all.toggle, Some(SHOW_FEWER));
-        // Nothing hidden: no toggle.
+        let rows = addr_rows(&state, Some(&live), &[], None, false);
+        let ip = |a: &Option<GuestAddr>| a.as_ref().map(|a| a.ip.to_string());
+        assert_eq!(ip(&rows.lan).as_deref(), Some("192.168.1.40"));
+        assert_eq!(ip(&rows.tailscale).as_deref(), Some("100.101.2.3"));
+        assert!(rows.list.is_empty());
+        assert_eq!(rows.why, None);
+        assert_eq!(rows.toggle.as_deref(), Some("Show all addresses (6)"));
+        let all = addr_rows(&state, Some(&live), &[], None, true);
+        assert_eq!(all.list.len(), 6);
+        assert_eq!(all.toggle.as_deref(), Some(SHOW_FEWER));
+        // Nothing beyond the row: no toggle.
         let plain = Ok(vec![ifc("eth0", &["192.168.1.40"])]);
         let state = AddrState::Addrs(ranked(plain.as_ref().unwrap(), &[], false));
-        assert_eq!(addr_line(&state, Some(&plain), &[], false).toggle, None);
+        assert_eq!(
+            addr_rows(&state, Some(&plain), &[], None, false).toggle,
+            None
+        );
+        // Only IPv6: no rows, no why-line, but the list is offered.
+        let v6 = Ok(vec![ifc("eth0", &["2001:db8::40"])]);
+        let state = AddrState::Addrs(ranked(v6.as_ref().unwrap(), &[], false));
+        let rows = addr_rows(&state, Some(&v6), &[], None, false);
+        assert_eq!((rows.lan, rows.tailscale, rows.why), (None, None, None));
+        assert_eq!(rows.toggle.as_deref(), Some("Show all addresses (1)"));
     }
 
     #[test]
