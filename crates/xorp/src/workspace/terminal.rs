@@ -9,6 +9,9 @@ use crate::sidebar::Tooltip;
 /// The session menu's last item.
 pub(super) const CONNECT_VIA_SSH: &str = "Connect via SSH…";
 const SESSION_MENU_WIDTH: f32 = 220.;
+/// Space between the Terminal panel's edges and its text, as in Zed.
+const TERMINAL_PAD_X: f32 = 10.;
+const TERMINAL_PAD_TOP: f32 = 4.;
 /// The empty Terminal panel's text.
 const NO_SESSION_TEXT: &str = "No shell open. + connects via SSH.";
 
@@ -1489,32 +1492,52 @@ impl Workspace {
                     ws.open_session_menu(e.position, window, cx);
                 }),
             );
-        // The row's background and its one line run the full width, under
-        // the buttons too.
+        // Zed's tab row: each tab is outlined, the active one opens onto the
+        // terminal below (no line under it), and the buttons sit in their
+        // own outlined cell at the end.
+        let buttons = div()
+            .flex_none()
+            .h_full()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(6.))
+            .border_l_1()
+            .border_b_1()
+            .border_color(c.border)
+            .child(plus)
+            .child(more);
         let strip = div()
             .debug_selector(|| "terminal-strip".into())
             .flex_none()
             .h(px(TAB_BAR_HEIGHT))
             .w_full()
             .flex()
-            .items_center()
-            .gap(px(2.))
-            .pr(px(4.))
             .bg(c.tab_bar_background)
-            .border_b_1()
-            .border_color(c.border_variant)
             .child(div().flex_1().min_w_0().h_full().child(tab_bar))
-            .child(plus)
-            .child(more);
+            .child(buttons);
 
+        // The terminal's own colour fills the whole area, padding and the
+        // part-cell remainder round the panes included, so no other surface
+        // shows at its edges. The sizer measures the padded inside.
         let content = div()
             .relative()
             .flex_1()
             .min_h_0()
             .overflow_hidden()
-            .child(self.terminal_body(window, cx))
+            .bg(c.terminal_background)
+            .pt(px(TERMINAL_PAD_TOP))
+            .px(px(TERMINAL_PAD_X))
+            .child(
+                div()
+                    .debug_selector(|| "terminal-content".into())
+                    .relative()
+                    .size_full()
+                    .overflow_hidden()
+                    .child(self.terminal_body(window, cx))
+                    .child(self.sizer(cx)),
+            )
             .children(self.node_notice(cx))
-            .child(self.sizer(cx))
             .children(self.drag.is_some().then(|| self.drag_tracker(cx)));
 
         div()

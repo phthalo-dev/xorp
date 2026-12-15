@@ -4119,6 +4119,21 @@ mod workspace_tests {
         }
     }
 
+    /// The terminal's text area sits inside the panel's padding: 10 px
+    /// from each side, 4 px under the tab row.
+    #[test]
+    fn terminal_content_is_padded() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        vcx.run_until_parked();
+        let strip = vcx.debug_bounds("terminal-strip").expect("strip drawn");
+        let content = vcx.debug_bounds("terminal-content").expect("content drawn");
+        assert_eq!(content.left(), strip.left() + px(10.));
+        assert_eq!(content.right(), strip.right() - px(10.));
+        assert_eq!(content.top(), strip.bottom() + px(4.));
+    }
+
     /// Dragging the bottom dock's edge across several cells sizes tmux
     /// once, on release, at the final size.
     #[test]

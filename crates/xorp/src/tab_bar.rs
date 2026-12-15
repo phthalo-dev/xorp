@@ -7,15 +7,15 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Div, FontWeight, InteractiveElement, MouseButton, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    App, Div, InteractiveElement, MouseButton, ParentElement, Stateful, StatefulInteractiveElement,
+    Styled, Window, div, prelude::FluentBuilder, px,
 };
 use xorp_tmux::WindowId;
 
 use crate::theme::resolve::ThemeColors;
 
 /// Height of the tab bar.
-pub const TAB_BAR_HEIGHT: f32 = 30.;
+pub const TAB_BAR_HEIGHT: f32 = 32.;
 
 /// One tab. `node` is the node's index in the workspace, in the order nodes
 /// were added.
@@ -184,27 +184,27 @@ pub struct TabView {
     pub dimmed: bool,
 }
 
-/// A row of tabs, subtle in the Zed manner: the active tab on the theme's
-/// active-tab background, the others muted on the tab bar, no heavy
-/// borders. It fills its row's height; the row's container draws the
-/// bottom line, so it runs under whatever sits beside the tabs. `on_select`
-/// gets the clicked tab's index.
+/// A row of tabs in the Zed manner: each tab outlined on its right, the
+/// inactive ones muted on the tab bar with a line under them, the active one
+/// on the theme's active-tab background with no line under it, so it opens
+/// onto the content below. A filler after the tabs carries the line on to
+/// the row's end. `on_select` gets the clicked tab's index.
 pub fn render_tab_bar(
     tabs: Vec<TabView>,
     colors: &ThemeColors,
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     let on_select = Rc::new(on_select);
+    let line = colors.border;
     div()
         .id("tab-bar")
         .flex_none()
         .h_full()
         .w_full()
         .flex()
-        .items_end()
         .overflow_x_scroll()
         .bg(colors.tab_bar_background)
-        .text_size(px(12.5))
+        .text_size(px(13.))
         .children(tabs.into_iter().enumerate().map(|(i, tab)| {
             let on_select = on_select.clone();
             let fg = if tab.dimmed {
@@ -219,19 +219,19 @@ pub fn render_tab_bar(
                 .flex_none()
                 .h_full()
                 .max_w(px(240.))
-                .px(px(14.))
+                .px(px(16.))
                 .flex()
                 .items_center()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .text_color(fg)
-                .when(tab.active, |d| {
-                    d.bg(colors.tab_active_background)
-                        .font_weight(FontWeight::MEDIUM)
-                })
+                .border_r_1()
+                .border_color(line)
+                .when(tab.active, |d| d.bg(colors.tab_active_background))
                 .when(!tab.active, |d| {
                     d.bg(colors.tab_inactive_background)
+                        .border_b_1()
                         .hover(|s| s.bg(colors.ghost_element_hover))
                 })
                 .cursor_pointer()
@@ -240,6 +240,14 @@ pub fn render_tab_bar(
                 })
                 .child(tab.label)
         }))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .border_b_1()
+                .border_color(line),
+        )
 }
 
 #[cfg(test)]

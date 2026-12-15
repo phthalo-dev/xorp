@@ -61,7 +61,8 @@ fn open_main_window(cx: &mut App) {
             titlebar: Some(TitlebarOptions {
                 title: Some(APP_TITLE.into()),
                 appears_transparent: true,
-                traffic_light_position: Some(point(px(12.), px(11.))),
+                // Zed's offset: the buttons centre in a 34 px bar.
+                traffic_light_position: Some(point(px(9.), px(9.))),
             }),
             // The title bar moves the window itself (`start_window_move`), so
             // AppKit neither drags from it nor delays its clicks.
