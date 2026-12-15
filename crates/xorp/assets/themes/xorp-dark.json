@@ -27,6 +27,7 @@
         "border.focused": "#528bff",
         "border.selected": "#528bff",
         "panel.focused_border": "#528bff",
+        "panel.indent_guide": "#4b5263",
         "border.disabled": "#3e445180",
         "text": "#abb2bf",
         "icon": "#abb2bf",

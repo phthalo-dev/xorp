@@ -650,6 +650,21 @@ pub(crate) mod tests {
         assert_close(t.colors.title_bar_inactive_background, lit(0x445566, 1.));
     }
 
+    /// The bundled themes' nesting lines stand out from the panel.
+    #[test]
+    fn bundled_indent_guides_are_visible() {
+        for theme in [xorp_dark(), xorp_light()] {
+            let c = &theme.colors;
+            let line = c.panel_background.blend(c.panel_indent_guide);
+            assert!(
+                (line.l - c.panel_background.l).abs() >= 0.06,
+                "{}: {line:?} on {:?}",
+                theme.name,
+                c.panel_background
+            );
+        }
+    }
+
     #[test]
     fn indent_guide_falls_back_to_border_variant() {
         let t = resolve(

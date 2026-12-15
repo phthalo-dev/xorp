@@ -49,6 +49,7 @@ use crate::keymap::{
 };
 use crate::servers::{ServerState, Servers};
 use crate::theme::ActiveThemeExt;
+use crate::theme::resolve::ThemeColors;
 use crate::tree::{
     Row, RowKey, RowKind, RowStatus, TreeAction, TreeServer, find_row, flatten, keep_selection,
     on_enter, on_left, on_right, seed_expanded, toggle,
@@ -535,16 +536,7 @@ impl Sidebar {
                     // Dimmer than the label; no role below text_disabled.
                     detail_fg = detail_fg.opacity(0.6);
                 }
-                // The row's current background, for the status dot's ring.
-                let row_bg = if is_selected {
-                    if focused {
-                        c.element_selected
-                    } else {
-                        c.element_background
-                    }
-                } else {
-                    c.panel_background
-                };
+                let row_bg = row_background(c, is_selected, focused);
                 let group = SharedString::from(format!("sidebar-row-{i}"));
                 let chevron = div()
                     .id(("disclosure", i))
@@ -581,15 +573,14 @@ impl Sidebar {
                         .size(px(STATUS_DOT + 3.))
                         .rounded_full()
                         .border(px(1.5))
-                        .border_color(row_bg)
-                        .when(!is_selected, |d| {
-                            d.group_hover(group.clone(), |s| s.border_color(c.ghost_element_hover))
-                        })
-                        // A dimmed row fades its status; no role for that.
-                        .bg(if row.dimmed {
-                            color.opacity(0.5)
-                        } else {
-                            color
+                        .border_color(row_bg.rest)
+                        .bg(dot_fill(color, row_bg.rest, row.dimmed))
+                        .group_hover(group.clone(), |s| {
+                            s.border_color(row_bg.hover).bg(dot_fill(
+                                color,
+                                row_bg.hover,
+                                row.dimmed,
+                            ))
                         })
                 });
                 let kind_icon = div()
@@ -628,7 +619,13 @@ impl Sidebar {
                     .pr(px(8.))
                     .text_size(px(13.))
                     .text_color(fg)
-                    .when(is_selected, |d| d.bg(row_bg))
+                    .when(is_selected, |d| {
+                        d.bg(if focused {
+                            c.element_selected
+                        } else {
+                            c.element_background
+                        })
+                    })
                     .when(!is_selected, |d| d.hover(|s| s.bg(c.ghost_element_hover)))
                     .children(guides)
                     .child(chevron)
@@ -685,6 +682,40 @@ impl Sidebar {
                 Some(item.into_any_element())
             })
             .collect()
+    }
+}
+
+/// A row's background at rest and under the pointer, flattened onto the
+/// panel so the status dot's ring can match it exactly (a translucent ring
+/// would tint with the dot's own colour).
+pub(crate) struct RowBackground {
+    pub rest: Hsla,
+    pub hover: Hsla,
+}
+
+pub(crate) fn row_background(c: &ThemeColors, selected: bool, focused: bool) -> RowBackground {
+    let panel = c.panel_background;
+    let rest = match (selected, focused) {
+        (true, true) => panel.blend(c.element_selected),
+        (true, false) => panel.blend(c.element_background),
+        (false, _) => panel,
+    };
+    // A selected row keeps its colour under the pointer.
+    let hover = if selected {
+        rest
+    } else {
+        panel.blend(c.ghost_element_hover)
+    };
+    RowBackground { rest, hover }
+}
+
+/// The status dot's colour; a dimmed row's is faded onto the row, opaque,
+/// so the icon beneath doesn't show through.
+pub(crate) fn dot_fill(status: Hsla, row: Hsla, dimmed: bool) -> Hsla {
+    if dimmed {
+        row.blend(status.opacity(0.5))
+    } else {
+        row.blend(status)
     }
 }
 
@@ -812,6 +843,29 @@ mod icon_tests {
         assert_eq!(row_icon(RowKind::Storage, false), Icon::Database);
         assert_eq!(row_icon(RowKind::StorageGroup, false), Icon::Folder);
         assert_eq!(row_icon(RowKind::StorageGroup, true), Icon::FolderOpen);
+    }
+
+    /// The dot's ring and fill are opaque in every row state of both
+    /// bundled themes, so neither the dot's colour nor the icon shows
+    /// through the ring or a faded dot.
+    #[test]
+    fn status_dot_colours_are_opaque() {
+        use crate::theme::resolve::{xorp_dark, xorp_light};
+        for theme in [xorp_dark(), xorp_light()] {
+            let c = &theme.colors;
+            for (selected, focused) in [(false, false), (true, false), (true, true)] {
+                let bg = row_background(c, selected, focused);
+                assert_eq!(bg.rest.a, 1.0, "{selected} {focused}");
+                assert_eq!(bg.hover.a, 1.0, "{selected} {focused}");
+                for dimmed in [false, true] {
+                    assert_eq!(dot_fill(c.status_online, bg.rest, dimmed).a, 1.0);
+                }
+            }
+            let selected = row_background(c, true, true);
+            assert_eq!(selected.rest, c.panel_background.blend(c.element_selected));
+            let plain = row_background(c, false, false);
+            assert_eq!(plain.hover, c.panel_background.blend(c.ghost_element_hover));
+        }
     }
 }
 
