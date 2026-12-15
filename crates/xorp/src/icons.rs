@@ -13,10 +13,18 @@ pub enum Icon {
     ChevronDown,
     Ellipsis,
     Close,
+    ChevronRight,
+    Network,
+    Server,
+    Monitor,
+    Box,
+    Folder,
+    FolderOpen,
+    Database,
 }
 
 impl Icon {
-    pub const ALL: [Icon; 7] = [
+    pub const ALL: [Icon; 15] = [
         Icon::PanelLeft,
         Icon::Terminal,
         Icon::ListChecks,
@@ -24,6 +32,14 @@ impl Icon {
         Icon::ChevronDown,
         Icon::Ellipsis,
         Icon::Close,
+        Icon::ChevronRight,
+        Icon::Network,
+        Icon::Server,
+        Icon::Monitor,
+        Icon::Box,
+        Icon::Folder,
+        Icon::FolderOpen,
+        Icon::Database,
     ];
 
     /// The asset path GPUI resolves through [`Assets`].
@@ -36,6 +52,14 @@ impl Icon {
             Icon::ChevronDown => "icons/chevron-down.svg",
             Icon::Ellipsis => "icons/ellipsis.svg",
             Icon::Close => "icons/x.svg",
+            Icon::ChevronRight => "icons/chevron-right.svg",
+            Icon::Network => "icons/network.svg",
+            Icon::Server => "icons/server.svg",
+            Icon::Monitor => "icons/monitor.svg",
+            Icon::Box => "icons/box.svg",
+            Icon::Folder => "icons/folder.svg",
+            Icon::FolderOpen => "icons/folder-open.svg",
+            Icon::Database => "icons/database.svg",
         }
     }
 
@@ -48,6 +72,14 @@ impl Icon {
             Icon::ChevronDown => include_bytes!("../assets/icons/chevron-down.svg"),
             Icon::Ellipsis => include_bytes!("../assets/icons/ellipsis.svg"),
             Icon::Close => include_bytes!("../assets/icons/x.svg"),
+            Icon::ChevronRight => include_bytes!("../assets/icons/chevron-right.svg"),
+            Icon::Network => include_bytes!("../assets/icons/network.svg"),
+            Icon::Server => include_bytes!("../assets/icons/server.svg"),
+            Icon::Monitor => include_bytes!("../assets/icons/monitor.svg"),
+            Icon::Box => include_bytes!("../assets/icons/box.svg"),
+            Icon::Folder => include_bytes!("../assets/icons/folder.svg"),
+            Icon::FolderOpen => include_bytes!("../assets/icons/folder-open.svg"),
+            Icon::Database => include_bytes!("../assets/icons/database.svg"),
         }
     }
 }

@@ -73,6 +73,8 @@ pub struct ThemeColors {
 
     pub panel_background: Hsla,
     pub panel_focused_border: Hsla,
+    /// The sidebar's nesting lines.
+    pub panel_indent_guide: Hsla,
 
     pub tab_bar_background: Hsla,
     pub tab_active_background: Hsla,
@@ -175,6 +177,7 @@ pub fn resolve(content: &ThemeContent, base: &Theme) -> Theme {
     });
 
     let title_bar_background = zed("title_bar.background", b.title_bar_background);
+    let border_variant = zed("border.variant", b.border_variant);
 
     Theme {
         name: content.name.clone().into(),
@@ -189,7 +192,7 @@ pub fn resolve(content: &ThemeContent, base: &Theme) -> Theme {
             ),
 
             border: zed("border", b.border),
-            border_variant: zed("border.variant", b.border_variant),
+            border_variant,
             border_focused: zed("border.focused", b.border_focused),
             border_selected: zed("border.selected", b.border_selected),
             border_disabled: zed("border.disabled", b.border_disabled),
@@ -217,6 +220,7 @@ pub fn resolve(content: &ThemeContent, base: &Theme) -> Theme {
 
             panel_background: zed("panel.background", b.panel_background),
             panel_focused_border: zed("panel.focused_border", b.panel_focused_border),
+            panel_indent_guide: zed("panel.indent_guide", border_variant),
 
             tab_bar_background: zed("tab_bar.background", b.tab_bar_background),
             tab_active_background: zed("tab.active_background", b.tab_active_background),
@@ -356,6 +360,7 @@ fn placeholder(c: Hsla) -> Theme {
             ghost_element_selected: c,
             panel_background: c,
             panel_focused_border: c,
+            panel_indent_guide: c,
             tab_bar_background: c,
             tab_active_background: c,
             tab_inactive_background: c,
@@ -643,6 +648,23 @@ pub(crate) mod tests {
             t.colors.title_bar_background
         );
         assert_close(t.colors.title_bar_inactive_background, lit(0x445566, 1.));
+    }
+
+    #[test]
+    fn indent_guide_falls_back_to_border_variant() {
+        let t = resolve(
+            &content("dark", r##"{"border.variant": "#112233"}"##),
+            &xorp_dark(),
+        );
+        assert_eq!(t.colors.panel_indent_guide, t.colors.border_variant);
+        let t = resolve(
+            &content(
+                "dark",
+                r##"{"border.variant": "#112233", "panel.indent_guide": "#445566"}"##,
+            ),
+            &xorp_dark(),
+        );
+        assert_close(t.colors.panel_indent_guide, lit(0x445566, 1.));
     }
 
     #[test]
