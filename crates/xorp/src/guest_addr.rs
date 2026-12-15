@@ -133,6 +133,65 @@ fn rank(ip: &IpAddr) -> u8 {
     }
 }
 
+/// The two addresses the Summary leads with.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Primary {
+    /// The main private IPv4 on the local network.
+    pub lan: Option<GuestAddr>,
+    pub tailscale: Option<GuestAddr>,
+}
+
+/// Interfaces whose addresses aren't the guest's LAN address: loopback,
+/// container and VM bridges, VPN tunnels, Home Assistant's own network.
+fn internal_iface(name: &str) -> bool {
+    name == "lo"
+        || name == "hassio"
+        || [
+            "docker",
+            "br-",
+            "veth",
+            "virbr",
+            "cni",
+            "flannel",
+            "tailscale",
+            "wg",
+            "tun",
+            "zt",
+        ]
+        .iter()
+        .any(|p| name.starts_with(p))
+}
+
+/// The LAN and Tailscale addresses among `addrs` (in their order). The LAN
+/// address is a private IPv4 on an interface that isn't internal,
+/// preferring one in the same /24 as the node's address `node`: the agent
+/// gives no netmask, and home networks are almost always /24.
+pub fn primary(addrs: &[GuestAddr], node: Option<Ipv4Addr>) -> Primary {
+    let v4 = |a: &GuestAddr| match a.ip {
+        IpAddr::V4(ip) => Some(ip),
+        IpAddr::V6(_) => None,
+    };
+    let tailscale = addrs
+        .iter()
+        .find(|a| v4(a).is_some_and(|ip| is_tailscale(&ip)))
+        .cloned();
+    let lans: Vec<&GuestAddr> = addrs
+        .iter()
+        .filter(|a| !internal_iface(&a.iface))
+        .filter(|a| v4(a).is_some_and(|ip| ip.is_private() && !is_tailscale(&ip)))
+        .collect();
+    let same_net = |a: &&&GuestAddr| {
+        node.zip(v4(a))
+            .is_some_and(|(n, ip)| n.octets()[..3] == ip.octets()[..3])
+    };
+    let lan = lans
+        .iter()
+        .find(same_net)
+        .or(lans.first())
+        .map(|a| (*a).clone());
+    Primary { lan, tailscale }
+}
+
 /// Live addresses ranked (Tailscale, RFC 1918, other v4, v6), then config
 /// addresses not already seen live.
 pub fn ranked(live: &[GuestInterface], config: &[GuestAddr], show_all: bool) -> Vec<GuestAddr> {
@@ -271,6 +330,71 @@ mod tests {
     fn kv(k: &str, v: &str) -> Vec<(String, String)> {
         vec![(k.into(), v.into())]
     }
+    fn ip_of(a: &Option<GuestAddr>) -> Option<String> {
+        a.as_ref().map(|a| a.ip.to_string())
+    }
+
+    fn shown(live: &[GuestInterface]) -> Vec<GuestAddr> {
+        ranked(live, &[], false)
+    }
+
+    /// The user's Home Assistant VM: one LAN address among Home
+    /// Assistant's own network and a Thread radio's IPv6.
+    #[test]
+    fn primary_home_assistant() {
+        let live = vec![
+            ifc(
+                "enp0s18",
+                &["192.168.1.139", "fd4e:d2d2:4aa9:46c3:d4ac:1dad:fe10:2e66"],
+            ),
+            ifc("hassio", &["172.30.32.1", "fd0c:ac1e:2100::1"]),
+            ifc("wpan0", &["fdc4:4d20:7bd7:9167:0:ff:fe00:fc11"]),
+        ];
+        let p = primary(&shown(&live), Some(Ipv4Addr::new(192, 168, 1, 10)));
+        assert_eq!(ip_of(&p.lan).as_deref(), Some("192.168.1.139"));
+        assert_eq!(p.lan.unwrap().iface, "enp0s18");
+        assert_eq!(p.tailscale, None);
+    }
+
+    /// The node's network wins; without it, interface order.
+    #[test]
+    fn primary_prefers_the_node_network() {
+        let live = vec![ifc("eth0", &["10.0.0.5"]), ifc("eth1", &["192.168.1.40"])];
+        let p = primary(&shown(&live), Some(Ipv4Addr::new(192, 168, 1, 10)));
+        assert_eq!(ip_of(&p.lan).as_deref(), Some("192.168.1.40"));
+        let p = primary(&shown(&live), None);
+        assert_eq!(ip_of(&p.lan).as_deref(), Some("10.0.0.5"));
+    }
+
+    #[test]
+    fn primary_skips_internal_interfaces() {
+        let live = vec![
+            ifc("hassio", &["172.30.32.1"]),
+            ifc("docker0", &["172.17.0.1"]),
+        ];
+        let p = primary(&ranked(&live, &[], true), None);
+        assert_eq!(p, Primary::default());
+    }
+
+    #[test]
+    fn primary_tailscale_and_lan() {
+        let live = vec![
+            ifc("tailscale0", &["100.101.2.3"]),
+            ifc("eth0", &["192.168.1.40"]),
+        ];
+        let p = primary(&shown(&live), None);
+        assert_eq!(ip_of(&p.tailscale).as_deref(), Some("100.101.2.3"));
+        assert_eq!(ip_of(&p.lan).as_deref(), Some("192.168.1.40"));
+    }
+
+    /// A stopped guest's static address is its LAN address.
+    #[test]
+    fn primary_from_config() {
+        let config = config_addrs(GuestKind::Qemu, &kv("ipconfig0", "ip=192.168.1.50/24"));
+        let p = primary(&config, None);
+        assert_eq!(ip_of(&p.lan).as_deref(), Some("192.168.1.50"));
+    }
+
     fn docker_host() -> Vec<GuestInterface> {
         vec![
             ifc("lo", &["127.0.0.1"]),
