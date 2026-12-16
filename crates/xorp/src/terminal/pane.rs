@@ -50,8 +50,6 @@ use crate::theme::{ActiveThemeExt, TerminalTheme};
 /// Size the PTY is opened with; the first layout corrects it.
 pub const INITIAL_SIZE: TermSize = TermSize { cols: 80, rows: 24 };
 const SCROLLBACK_LINES: usize = 10_000;
-/// Opacity of the black veil over a dimmed screen.
-const DIM: f32 = 0.45;
 
 /// What the pane tells its owner.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,9 +112,6 @@ pub struct TerminalPane {
     model: TerminalModel,
     io: PaneIo,
     sizing: GridSizing,
-    /// A black veil over the screen (not over the find bar), set by the owner
-    /// while not connected.
-    dimmed: bool,
     find: Option<FindState>,
     focus_handle: FocusHandle,
     grid: Rc<Cell<Option<GridLayout>>>,
@@ -149,7 +144,6 @@ impl TerminalPane {
             model: TerminalModel::new(size, SCROLLBACK_LINES),
             sizing: GridSizing::FromBounds.after(&io),
             io,
-            dimmed: false,
             find: None,
             focus_handle,
             grid: Rc::new(Cell::new(None)),
@@ -229,14 +223,6 @@ impl TerminalPane {
 
     pub fn size(&self) -> TermSize {
         self.size
-    }
-
-    /// Veil the screen (the find bar stays clear), as while disconnected.
-    pub fn set_dimmed(&mut self, dimmed: bool, cx: &mut Context<Self>) {
-        if self.dimmed != dimmed {
-            self.dimmed = dimmed;
-            cx.notify();
-        }
     }
 
     /// Close the find bar, if open.
@@ -764,16 +750,6 @@ impl Render for TerminalPane {
         .left_0()
         .size_full();
 
-        let veil = self.dimmed.then(|| {
-            div()
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full()
-                // A scrim over the whole screen: no theme role for it.
-                .bg(gpui::black().opacity(DIM))
-        });
-
         div()
             .relative()
             .size_full()
@@ -805,7 +781,6 @@ impl Render for TerminalPane {
             .on_scroll(cx.listener(Self::on_scroll))
             .child(TerminalElement::new(snapshot, theme.clone(), focused))
             .child(layout)
-            .children(veil)
             .children(
                 self.find
                     .as_ref()

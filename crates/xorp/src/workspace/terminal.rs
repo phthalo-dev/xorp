@@ -12,6 +12,8 @@ const SESSION_MENU_WIDTH: f32 = 220.;
 /// Space between the Terminal panel's edges and its text, as in Zed.
 const TERMINAL_PAD_X: f32 = 10.;
 const TERMINAL_PAD_TOP: f32 = 4.;
+/// Opacity of the black veil over a session's screen while it is down.
+const DOWN_VEIL: f32 = 0.45;
 /// The empty Terminal panel's text.
 const NO_SESSION_TEXT: &str = "No shell open. + connects via SSH.";
 
@@ -1306,27 +1308,83 @@ impl Workspace {
             self.button("reconnect", "Reconnect ⌘R", cx)
                 .on_click(cx.listener(move |ws, _, window, cx| ws.reconnect_node(node, window, cx)))
         });
+        Some(down_bar(
+            &text,
+            change_user
+                .into_iter()
+                .chain(button)
+                .map(IntoElement::into_any_element)
+                .collect(),
+            c,
+        ))
+    }
+
+    /// A plain shell's banner while it isn't connected: Back to connect and
+    /// Reconnect when it offers them.
+    fn plain_banner(
+        &self,
+        shell: &Entity<PlainShell>,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        let theme = cx.theme().clone();
+        let c = &theme.colors;
+        let (text, actions) = {
+            let s = shell.read(cx);
+            (s.banner_text()?, s.offers_actions())
+        };
+        let button = |id: &'static str, label: &'static str| {
+            crate::button::button(id, label, crate::button::ButtonStyle::Accent, true, c)
+                // Keep the press from starting a selection underneath.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+        let buttons = if actions {
+            let back = shell.clone();
+            let again = shell.clone();
+            vec![
+                button("back-to-connect", "Back to connect ⌘⇧N")
+                    .on_click(move |_, _, cx| back.update(cx, |s, cx| s.request_connect_screen(cx)))
+                    .into_any_element(),
+                button("reconnect", "Reconnect ⌘R")
+                    .on_click(move |_, window, cx| {
+                        again.update(cx, |s, cx| s.start_reconnect(window, cx))
+                    })
+                    .into_any_element(),
+            ]
+        } else {
+            Vec::new()
+        };
+        Some(down_bar(&text, buttons, c))
+    }
+
+    /// While the active tab's session is down (disconnected or
+    /// reconnecting): a veil over the whole terminal area, padding
+    /// included, and its banner along the bottom edge to edge.
+    fn down_overlay(&self, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let banner = match self.active_key()? {
+            TabKey::Window { node, .. } => self.banner(node, cx)?,
+            TabKey::Plain { node } => {
+                let shell = self.nodes[node].node.read(cx).plain_shell()?;
+                self.plain_banner(&shell, cx)?
+            }
+            TabKey::Status { .. } => return None,
+        };
         Some(
             div()
                 .absolute()
-                .bottom_0()
+                .top_0()
                 .left_0()
-                .right_0()
-                .px(px(10.))
-                .py(px(6.))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .bg(c.elevated_surface_background)
-                .text_color(c.text)
-                .text_size(px(13.))
+                .size_full()
                 .child(
                     div()
-                        .flex_1()
-                        .children(text.lines().map(|l| div().child(l.to_owned()))),
+                        .debug_selector(|| "terminal-veil".into())
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        // A scrim over the old screen: no theme role for it.
+                        .bg(gpui::black().opacity(DOWN_VEIL)),
                 )
-                .children(change_user)
-                .children(button)
+                .child(banner)
                 .into_any_element(),
         )
     }
@@ -1581,6 +1639,7 @@ impl Workspace {
                     .child(self.terminal_body(window, cx))
                     .child(self.sizer(cx)),
             )
+            .children(self.down_overlay(cx))
             .children(self.node_notice(cx))
             .children(self.drag.is_some().then(|| self.drag_tracker(cx)));
 
@@ -1614,12 +1673,7 @@ impl Workspace {
         let theme = cx.theme().clone();
         let c = &theme.colors;
         match self.active_key() {
-            Some(TabKey::Window { node, window: id }) => div()
-                .relative()
-                .size_full()
-                .child(self.window_body(node, id, window, cx))
-                .children(self.banner(node, cx))
-                .into_any_element(),
+            Some(TabKey::Window { node, window: id }) => self.window_body(node, id, window, cx),
             Some(TabKey::Plain { node }) => match self.nodes[node].node.read(cx).plain_shell() {
                 Some(shell) => shell.into_any_element(),
                 None => self.status_body(node, cx),
@@ -1741,4 +1795,35 @@ impl Workspace {
                 .into_any_element(),
         )
     }
+}
+
+/// The bar along the Terminal panel's bottom edge while a session is down:
+/// `text` (one line per line) and its buttons.
+fn down_bar(
+    text: &str,
+    buttons: Vec<gpui::AnyElement>,
+    c: &crate::theme::resolve::ThemeColors,
+) -> gpui::AnyElement {
+    div()
+        .debug_selector(|| "terminal-banner".into())
+        .absolute()
+        .bottom_0()
+        .left_0()
+        .right_0()
+        .px(px(10.))
+        .py(px(6.))
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .bg(c.elevated_surface_background)
+        .text_color(c.text)
+        .text_size(px(13.))
+        .cursor(gpui::CursorStyle::Arrow)
+        .child(
+            div()
+                .flex_1()
+                .children(text.lines().map(|l| div().child(l.to_owned()))),
+        )
+        .children(buttons)
+        .into_any_element()
 }

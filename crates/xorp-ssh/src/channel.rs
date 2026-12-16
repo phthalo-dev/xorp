@@ -102,6 +102,14 @@ impl FakePty {
     pub fn output(&self, data: &[u8]) {
         let _ = self.events.try_send(PtyEvent::Data(data.to_vec()));
     }
+
+    /// The channel drops, as on a lost connection.
+    pub fn lose(&self, reason: &str) {
+        let _ = self.events.try_send(PtyEvent::Closed {
+            exit_status: None,
+            reason: Some(reason.to_owned()),
+        });
+    }
 }
 
 /// Open a session channel. With `pty` a PTY of that size is requested;

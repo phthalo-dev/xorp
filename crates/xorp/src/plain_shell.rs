@@ -1,10 +1,10 @@
 //! `PlainShell`: M1's connection lifecycle around one `TerminalPane` over a
-//! PTY. It runs the output pump, owns the status, the disconnected banner,
-//! reconnect, the host key prompt and "back to connect"; the pane does the
-//! rest (screen, input, selection, find, links).
+//! PTY. It runs the output pump, owns the status, reconnect, the host key
+//! prompt and "back to connect"; the pane does the rest (screen, input,
+//! selection, find, links).
 //!
-//! When the session ends the last screen stays visible, dimmed, under a
-//! "Disconnected" banner. Reconnect (⌘R or the banner button) opens a new PTY
+//! When the session ends the last screen stays visible; the Terminal panel
+//! veils it under a "Disconnected" banner ([`PlainShell::banner_text`]). Reconnect (⌘R or the banner button) opens a new PTY
 //! to the same `HostSpec` and gives the pane a fresh model and the new
 //! channel. If the host key is now unknown or changed, the shared host key
 //! prompt opens over the terminal for exactly the presented key. "Back to
@@ -21,9 +21,8 @@
 
 use async_channel::Receiver;
 use gpui::{
-    App, AppContext, Context, CursorStyle, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, StyleRefinement, Styled, Task, Window, div, px,
+    App, AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Render, StyleRefinement, Styled, Task, Window, div, px,
 };
 use xorp_ssh::{HostSpec, PtyChannel, PtyEvent, SshError};
 
@@ -128,7 +127,7 @@ impl PlainShell {
 
     /// Only from `Disconnected` with no prompt open; shows `Connecting`
     /// until the attempt ends.
-    fn start_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn start_reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.is_disconnected() {
             return;
         }
@@ -223,7 +222,7 @@ impl PlainShell {
     }
 
     /// Only while disconnected: a live session is never dropped this way.
-    fn request_connect_screen(&mut self, cx: &mut Context<Self>) {
+    pub fn request_connect_screen(&mut self, cx: &mut Context<Self>) {
         if self.is_disconnected() {
             cx.emit(TerminalEvent::BackToConnect {
                 host: self.host.clone(),
@@ -246,12 +245,27 @@ impl PlainShell {
         self.notice = notice;
     }
 
-    /// The screen is dimmed whenever the session is not connected.
+    /// The Terminal panel veils the screen and shows [`Self::banner_text`]
+    /// whenever the session is not connected.
     pub fn set_status(&mut self, s: TerminalStatus, cx: &mut Context<Self>) {
-        let dimmed = s != TerminalStatus::Connected;
         self.status = s;
-        self.pane.update(cx, |pane, cx| pane.set_dimmed(dimmed, cx));
         cx.notify();
+    }
+
+    /// The line the Terminal panel shows over the screen while not
+    /// connected; `None` while connected.
+    pub fn banner_text(&self) -> Option<String> {
+        match &self.status {
+            TerminalStatus::Connected => None,
+            TerminalStatus::Connecting => Some("Connecting…".to_string()),
+            TerminalStatus::Disconnected(reason) => Some(format!("Disconnected: {reason}")),
+        }
+    }
+
+    /// Back to connect and Reconnect are offered: disconnected, and not
+    /// while the host key prompt is open (it is the way forward).
+    pub fn offers_actions(&self) -> bool {
+        self.is_disconnected()
     }
 }
 
@@ -266,51 +280,6 @@ impl Render for PlainShell {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let c = &theme.colors;
-        let status = match &self.status {
-            TerminalStatus::Connected => None,
-            TerminalStatus::Connecting => Some("Connecting…".to_string()),
-            TerminalStatus::Disconnected(reason) => Some(format!("Disconnected: {reason}")),
-        };
-        // Hidden while the host key prompt is open: it is the way forward.
-        let actions = self.is_disconnected();
-
-        let banner = status.map(|text| {
-            let banner_button = |id: &'static str, label: &'static str| {
-                crate::button::button(id, label, crate::button::ButtonStyle::Accent, true, c)
-                    // Keep the press from starting a selection underneath.
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            };
-            let buttons = actions.then(|| {
-                [
-                    banner_button("back-to-connect", "Back to connect ⌘⇧N")
-                        .on_click(cx.listener(|shell, _, _, cx| shell.request_connect_screen(cx))),
-                    banner_button("reconnect", "Reconnect ⌘R").on_click(
-                        cx.listener(|shell, _, window, cx| shell.start_reconnect(window, cx)),
-                    ),
-                ]
-            });
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .px(px(10.))
-                .py(px(6.))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .bg(c.elevated_surface_background)
-                .text_color(c.text)
-                .text_size(px(13.))
-                .cursor(CursorStyle::Arrow)
-                .child(
-                    div()
-                        .flex_1()
-                        .children(text.lines().map(|l| div().child(l.to_owned()))),
-                )
-                .children(buttons.into_iter().flatten())
-        });
-
         // With a notice, a column: the notice's line, then the terminal.
         let body = match &self.notice {
             None => self.pane.clone().into_any_element(),
@@ -355,7 +324,6 @@ impl Render for PlainShell {
             .on_action(cx.listener(Self::reconnect))
             .on_action(cx.listener(Self::add_server))
             .child(body)
-            .children(banner)
             .children(self.host_key.as_ref().map(PendingTrust::prompt))
     }
 }

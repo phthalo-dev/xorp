@@ -3816,6 +3816,34 @@ mod workspace_tests {
         tmux
     }
 
+    /// A lost session: the veil and the Disconnected bar cover the whole
+    /// terminal area, its padding included, so no undimmed edge shows.
+    #[test]
+    fn disconnected_veil_and_bar_span_the_terminal_area() {
+        let mut cx = TestAppContext::single();
+        let env = open(with_lab(&[]), &mut cx);
+        let mut vcx = VisualTestContext::from_window(env.window.into(), &cx);
+        let mut tmux = fake_node(&env, &mut vcx);
+        tmux.pty.lose("connection lost");
+        tmux.settle(&mut vcx);
+        assert!(matches!(
+            env.ws
+                .read_with(&vcx, |ws, cx| ws.nodes[0].node.read(cx).state.clone()),
+            NodeState::Disconnected { .. }
+        ));
+        let strip = vcx.debug_bounds("terminal-strip").expect("strip drawn");
+        let content = vcx.debug_bounds("terminal-content").unwrap();
+        let veil = vcx.debug_bounds("terminal-veil").expect("veil drawn");
+        assert_eq!(veil.left(), strip.left());
+        assert_eq!(veil.right(), strip.right());
+        assert_eq!(veil.top(), strip.bottom());
+        assert!(veil.bottom() >= content.bottom());
+        let bar = vcx.debug_bounds("terminal-banner").expect("bar drawn");
+        assert_eq!(bar.left(), strip.left());
+        assert_eq!(bar.right(), strip.right());
+        assert_eq!(bar.bottom(), veil.bottom());
+    }
+
     /// A tab's close button on a live tmux tab closes that tmux window,
     /// and the press doesn't select the tab first.
     #[test]

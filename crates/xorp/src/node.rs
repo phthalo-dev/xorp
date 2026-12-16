@@ -1081,7 +1081,6 @@ impl NodeSession {
                         p.replace_model(cx);
                         p.set_grid_size(size, cx);
                         p.set_io(tmux(pane));
-                        p.set_dimmed(false, cx);
                         cx.notify();
                     });
                 }
@@ -1118,14 +1117,14 @@ impl NodeSession {
         }
     }
 
-    /// The channel is gone: panes keep their screens, dimmed, and drop input.
+    /// The channel is gone: panes keep their screens and drop input; the
+    /// Terminal panel veils them while the node is down.
     fn detach_panes(&mut self, cx: &mut Context<Self>) {
         self.link = None;
         self.mirror.detach();
         for pane in self.panes.values() {
             pane.update(cx, |p, cx| {
                 p.set_io(PaneIo::Detached);
-                p.set_dimmed(true, cx);
                 cx.notify();
             });
         }
